@@ -2,7 +2,13 @@
 
 qBittorrent archive manager (Rust).
 
-When a torrent is fully downloaded **and** share ratio reaches the threshold (default `1.0`):
+Seeding/share policy is managed by **qBittorrent** (ratio / seeding time).  
+qb-manager only archives when download is complete and qB has stopped seeding:
+
+- qB 5.x: `state=stoppedUP`
+- qB 4.x alias: `state=pausedUP`
+
+Then:
 
 1. Remove the torrent from qBittorrent (`deleteFiles=false`)
 2. Delete files smaller than 128MB

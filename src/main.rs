@@ -51,8 +51,8 @@ fn run() -> Result<()> {
     info!(download_dir = %cfg.paths.download_dir.display(), "download_dir");
     info!(dest_dir = %cfg.paths.dest_dir.display(), "dest_dir");
     info!(
-        min_ratio = cfg.rules.min_ratio,
         min_file_size_mb = cfg.rules.min_file_size_mb,
+        archive_states = "stoppedUP|pausedUP",
         "rules"
     );
     info!(
@@ -99,12 +99,7 @@ fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
     let mut eligible = 0usize;
     for mut t in torrents {
         let host_path = cfg.map_to_host(std::path::Path::new(&t.content_path));
-        if !is_eligible(
-            &t,
-            cfg.rules.min_ratio,
-            &cfg.paths.download_dir,
-            &host_path,
-        ) {
+        if !is_eligible(&t, &cfg.paths.download_dir, &host_path) {
             continue;
         }
         // Process on host filesystem path.

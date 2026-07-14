@@ -40,8 +40,6 @@ pub struct PathMapEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RulesConfig {
-    #[serde(default = "default_min_ratio")]
-    pub min_ratio: f64,
     #[serde(default = "default_min_file_size_mb")]
     pub min_file_size_mb: u64,
     #[serde(default = "default_video_exts")]
@@ -61,10 +59,6 @@ pub struct DaemonConfig {
 
 fn default_api_key() -> String {
     "".to_string()
-}
-
-fn default_min_ratio() -> f64 {
-    1.0
 }
 
 fn default_min_file_size_mb() -> u64 {
@@ -140,9 +134,6 @@ impl Config {
     fn validate(&self) -> Result<()> {
         if self.qbittorrent.endpoint.is_empty() {
             bail!("qbittorrent.endpoint is required");
-        }
-        if self.rules.min_ratio < 0.0 {
-            bail!("rules.min_ratio must be >= 0");
         }
         if self.daemon.poll_interval_secs == 0 {
             bail!("daemon.poll_interval_secs must be >= 1");

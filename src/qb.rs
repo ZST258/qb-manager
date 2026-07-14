@@ -175,16 +175,21 @@ impl QbClient {
     }
 }
 
+/// qB 5.x: stoppedUP; qB 4.x alias: pausedUP.
+/// Seeding policy (ratio / days) is owned by qBittorrent; we only archive after it stops seeding.
+pub fn is_archive_state(state: &str) -> bool {
+    matches!(state, "stoppedUP" | "pausedUP")
+}
+
 pub fn is_eligible(
     t: &Torrent,
-    min_ratio: f64,
     download_dir: &std::path::Path,
     host_content_path: &std::path::Path,
 ) -> bool {
     if t.progress < 1.0 {
         return false;
     }
-    if t.ratio < min_ratio {
+    if !is_archive_state(&t.state) {
         return false;
     }
     if is_blocked_state(&t.state) {
@@ -217,6 +222,7 @@ fn is_blocked_state(state: &str) -> bool {
             | "error"
             | "missingFiles"
             | "metaDL"
+            | "forcedMetaDL"
             | "allocating"
     )
 }

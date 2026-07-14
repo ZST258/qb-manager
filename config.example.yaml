@@ -15,7 +15,8 @@ paths:
       to: "/opt/qbittorrent/downloads"
 
 rules:
-  min_ratio: 1.0
+  # Seeding/share policy is managed by qBittorrent (ratio / seeding time).
+  # qb-manager only archives when state is stoppedUP (qB 5.x) or pausedUP (qB 4.x).
   min_file_size_mb: 128
   video_exts: [".mp4", ".mkv", ".avi", ".wmv", ".ts"]
   # Optional extra regexes stripped before code extraction.
