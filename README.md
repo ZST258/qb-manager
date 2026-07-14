@@ -25,6 +25,16 @@ Separate from archive. When enabled:
 Before delete, a JSON line is appended to `dead_torrent.audit_log` (magnet, added_on, reason, …).  
 If audit write fails, delete is skipped.
 
+### Telegram notify
+
+Optional outbound alerts via Bot API (`notify` section):
+
+- dead torrent removed
+- archive / audit errors
+- repeated poll failures
+
+Set `notify.enabled: true` with `bot_token` and `chat_id`. Commands like `/addtask` are planned later.
+
 ## Build
 
 ```bash

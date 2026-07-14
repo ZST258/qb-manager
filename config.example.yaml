@@ -35,3 +35,17 @@ dead_torrent:
   meta_dead_after_hours: 12
   delete_files: true
   audit_log: "/var/log/qb-manager/dead-torrents.jsonl"
+
+# Telegram notifications (outbound only in this version)
+notify:
+  enabled: false
+  telegram:
+    bot_token: "YOUR_BOT_TOKEN"
+    chat_id: "YOUR_CHAT_ID"
+  events:
+    dead_torrent: true
+    archive_error: true
+    poll_error: true
+    archive_success: false
+  batch_dead_per_poll: true
+  poll_error_threshold: 3

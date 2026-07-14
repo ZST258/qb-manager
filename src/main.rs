@@ -1,6 +1,7 @@
 mod code;
 mod config;
 mod dead;
+mod notify;
 mod process;
 mod qb;
 
@@ -17,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::dead::{append_audit, build_record, classify_dead, now_unix, path_ok_for_dead};
+use crate::notify::Notifier;
 use crate::process::process_torrent;
 use crate::qb::{is_eligible, QbClient};
 
@@ -66,6 +68,14 @@ fn run() -> Result<()> {
         "dead_torrent"
     );
     info!(
+        enabled = cfg.notify.enabled,
+        chat_id = %cfg.notify.telegram.chat_id,
+        dead = cfg.notify.events.dead_torrent,
+        archive_error = cfg.notify.events.archive_error,
+        poll_error = cfg.notify.events.poll_error,
+        "notify"
+    );
+    info!(
         poll_interval_secs = cfg.daemon.poll_interval_secs,
         dry_run = cfg.daemon.dry_run,
         "daemon"
@@ -80,6 +90,11 @@ fn run() -> Result<()> {
         .context("install signal handler")?;
     }
 
+    let mut notifier = Notifier::from_config(&cfg);
+    if notifier.is_enabled() {
+        notifier.notify_startup();
+    }
+
     let mut client = QbClient::new(&cfg)?;
     match client.version() {
         Ok(v) => info!(version = %v, "connected to qBittorrent"),
@@ -87,8 +102,12 @@ fn run() -> Result<()> {
     }
 
     while running.load(Ordering::SeqCst) {
-        if let Err(e) = poll_once(&cfg, &mut client) {
-            error!(error = %format!("{e:#}"), "poll failed");
+        match poll_once(&cfg, &mut client, &notifier) {
+            Ok(()) => notifier.on_poll_ok(),
+            Err(e) => {
+                error!(error = %format!("{e:#}"), "poll failed");
+                notifier.on_poll_err(&format!("{e:#}"));
+            }
         }
 
         let steps = cfg.daemon.poll_interval_secs.max(1);
@@ -104,11 +123,12 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
+fn poll_once(cfg: &Config, client: &mut QbClient, notifier: &Notifier) -> Result<()> {
     let torrents = client.list_torrents()?;
     let mut archived = 0usize;
     let mut dead = 0usize;
     let now = now_unix();
+    let mut dead_lines: Vec<String> = Vec::new();
 
     for mut t in torrents {
         // 1) Archive completed + seeding stopped by qB
@@ -126,7 +146,9 @@ fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
             );
 
             if let Err(e) = client.delete_torrent(&t.hash, false, cfg.daemon.dry_run) {
-                error!(hash = %t.hash, error = %format!("{e:#}"), "archive delete torrent failed");
+                let err = format!("{e:#}");
+                error!(hash = %t.hash, error = %err, "archive delete torrent failed");
+                notifier.notify_archive_error(&t.hash, &t.name, &err);
                 continue;
             }
 
@@ -135,8 +157,15 @@ fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
             }
 
             match process_torrent(cfg, &t) {
-                Ok(dest) => info!(hash = %t.hash, dest = %dest.display(), "archived"),
-                Err(e) => error!(hash = %t.hash, error = %format!("{e:#}"), "archive process failed"),
+                Ok(dest) => {
+                    info!(hash = %t.hash, dest = %dest.display(), "archived");
+                    notifier.notify_archive_success(&t.hash, &t.name, &dest.display().to_string());
+                }
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    error!(hash = %t.hash, error = %err, "archive process failed");
+                    notifier.notify_archive_error(&t.hash, &t.name, &err);
+                }
             }
             continue;
         }
@@ -166,22 +195,44 @@ fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
             );
 
             if let Err(e) = append_audit(&cfg.dead_torrent.audit_log, &record) {
+                let err = format!("{e:#}");
                 error!(
                     hash = %t.hash,
-                    error = %format!("{e:#}"),
+                    error = %err,
                     "audit log failed; skip delete to avoid unlogged removal"
                 );
+                notifier.notify_archive_error(&t.hash, &t.name, &format!("audit failed: {err}"));
                 continue;
             }
 
             if let Err(e) =
                 client.delete_torrent(&t.hash, cfg.dead_torrent.delete_files, cfg.daemon.dry_run)
             {
-                error!(hash = %t.hash, error = %format!("{e:#}"), "dead torrent delete failed");
+                let err = format!("{e:#}");
+                error!(hash = %t.hash, error = %err, "dead torrent delete failed");
+                notifier.notify_archive_error(&t.hash, &t.name, &format!("dead delete failed: {err}"));
                 continue;
             }
             info!(hash = %t.hash, reason = reason.as_str(), "dead torrent removed");
+
+            let line = format!(
+                "{} | {} | prog={:.3} | state={} | hash={}",
+                reason.as_str(),
+                truncate(&t.name, 80),
+                t.progress,
+                t.state,
+                &t.hash[..t.hash.len().min(12)]
+            );
+            if notifier.batch_dead {
+                dead_lines.push(line);
+            } else {
+                notifier.notify_dead_one(&line);
+            }
         }
+    }
+
+    if !dead_lines.is_empty() {
+        notifier.notify_dead_batch(&dead_lines);
     }
 
     if archived == 0 && dead == 0 {
@@ -190,4 +241,12 @@ fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
         info!(archived, dead, "poll done");
     }
     Ok(())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
 }

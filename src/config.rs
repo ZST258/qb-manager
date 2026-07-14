@@ -11,6 +11,8 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub dead_torrent: DeadTorrentConfig,
+    #[serde(default)]
+    pub notify: NotifyConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +76,67 @@ pub struct DeadTorrentConfig {
     pub delete_files: bool,
     #[serde(default = "default_dead_audit_log")]
     pub audit_log: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NotifyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub events: NotifyEvents,
+    #[serde(default = "default_true")]
+    pub batch_dead_per_poll: bool,
+    #[serde(default = "default_poll_error_threshold")]
+    pub poll_error_threshold: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NotifyEvents {
+    #[serde(default = "default_true")]
+    pub dead_torrent: bool,
+    #[serde(default = "default_true")]
+    pub archive_error: bool,
+    #[serde(default = "default_true")]
+    pub poll_error: bool,
+    #[serde(default)]
+    pub archive_success: bool,
+}
+
+impl Default for NotifyEvents {
+    fn default() -> Self {
+        Self {
+            dead_torrent: true,
+            archive_error: true,
+            poll_error: true,
+            archive_success: false,
+        }
+    }
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            telegram: TelegramConfig::default(),
+            events: NotifyEvents::default(),
+            batch_dead_per_poll: true,
+            poll_error_threshold: default_poll_error_threshold(),
+        }
+    }
+}
+
+fn default_poll_error_threshold() -> u32 {
+    3
 }
 
 fn default_api_key() -> String {
@@ -194,7 +257,24 @@ impl Config {
         if self.dead_torrent.audit_log.as_os_str().is_empty() {
             bail!("dead_torrent.audit_log is required");
         }
+        if self.notify.enabled {
+            if self.notify.telegram.bot_token.trim().is_empty() {
+                bail!("notify.enabled but telegram.bot_token is empty");
+            }
+            if self.notify.telegram.chat_id.trim().is_empty() {
+                bail!("notify.enabled but telegram.chat_id is empty");
+            }
+            if self.notify.poll_error_threshold == 0 {
+                bail!("notify.poll_error_threshold must be >= 1");
+            }
+        }
         Ok(())
+    }
+
+    pub fn notify_ready(&self) -> bool {
+        self.notify.enabled
+            && !self.notify.telegram.bot_token.trim().is_empty()
+            && !self.notify.telegram.chat_id.trim().is_empty()
     }
 
     pub fn min_file_size_bytes(&self) -> u64 {
