@@ -27,13 +27,45 @@ If audit write fails, delete is skipped.
 
 ### Telegram notify
 
-Optional outbound alerts via Bot API (`notify` section):
+Optional alerts via Bot API (`notify` section):
 
 - dead torrent removed
 - archive / audit errors
 - repeated poll failures
+- **codec incompatible** (cannot Direct Play): message includes buttons
+  - `删除种子+文件` — remove torrent + files from qB
+  - `忽略` — stop further alerts for this hash
 
-Set `notify.enabled: true` with `bot_token` and `chat_id`. Commands like `/addtask` are planned later.
+Set `notify.enabled: true` with `bot_token` and `chat_id`.
+
+### Direct Play codec check
+
+Requires host `ffprobe`. Default allowlist: video `h264/avc`, audio `aac/mp3`.
+
+Daemon scans completed torrents and alerts on Telegram when incompatible.
+
+#### qBittorrent Docker external program
+
+qB runs **inside Docker** and cannot call host `/usr/local/bin/qb-manager`.
+
+Use the container script (mounted as `/scripts`):
+
+```text
+# Options → Downloads → Run external program on torrent finished
+/scripts/check-format.sh "%I"
+```
+
+This appends the hash to `/downloads/.codec-check-queue`.  
+Host `qb-manager` drains the queue every few seconds and runs `ffprobe` + Telegram alert.
+
+#### Host CLI (manual)
+
+```bash
+qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
+qb-manager --config /etc/qb-manager/config.yaml check-format --path /path/to/content
+```
+
+Exit codes: `0` OK · `2` incompatible · `3` no media · `1` error
 
 ## Build
 

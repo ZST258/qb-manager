@@ -47,5 +47,28 @@ notify:
     archive_error: true
     poll_error: true
     archive_success: false
+    codec_incompatible: true
   batch_dead_per_poll: true
   poll_error_threshold: 3
+
+# Direct Play check (H.264 + AAC/MP3). Alerts via Telegram with delete/ignore buttons.
+codec_check:
+  enabled: true
+  allowed_video_codecs: [h264, avc]
+  allowed_audio_codecs: [aac, mp3]
+  require_audio: true
+  ffprobe_path: "ffprobe"
+  state_file: "/var/lib/qb-manager/codec-alerts.json"
+  scan_completed_in_daemon: true
+  # Host path; qB container writes hashes to /downloads/.codec-check-queue
+  queue_file: "/opt/qbittorrent/downloads/.codec-check-queue"
+
+# qBittorrent runs inside Docker and CANNOT execute host /usr/local/bin/qb-manager.
+# Use container script (mounted at /scripts) as external program instead:
+#   On torrent finished:
+#     /scripts/check-format.sh "%I"
+# It appends the hash to /downloads/.codec-check-queue; host qb-manager drains it.
+#
+# Optional host CLI still works for manual checks:
+#   /usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
+# exit codes: 0=ok, 2=incompatible, 3=no media yet, 1=error

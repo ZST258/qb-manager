@@ -1,0 +1,465 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoProbe {
+    pub path: String,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub ok: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckReport {
+    pub hash: String,
+    pub name: String,
+    pub content_path: String,
+    pub videos: Vec<VideoProbe>,
+    pub bad: Vec<VideoProbe>,
+    pub status: CheckStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Ok,
+    Incompatible,
+    NoMedia,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct CodecState {
+    /// hash -> status (alerted / ignored / deleted)
+    pub entries: HashMap<String, CodecStateEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodecStateEntry {
+    pub status: String,
+    pub name: String,
+    pub content_path: String,
+    pub bad_summary: String,
+    pub updated_at: u64,
+}
+
+impl CodecState {
+    pub fn load(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create state dir {}", parent.display()))?;
+        }
+        let raw = serde_json::to_string_pretty(self).context("serialize codec state")?;
+        fs::write(path, raw).with_context(|| format!("write state {}", path.display()))
+    }
+
+    pub fn get(&self, hash: &str) -> Option<&CodecStateEntry> {
+        self.entries.get(hash)
+    }
+
+    pub fn set(
+        &mut self,
+        hash: &str,
+        status: &str,
+        name: &str,
+        content_path: &str,
+        bad_summary: &str,
+    ) {
+        self.entries.insert(
+            hash.to_string(),
+            CodecStateEntry {
+                status: status.to_string(),
+                name: name.to_string(),
+                content_path: content_path.to_string(),
+                bad_summary: bad_summary.to_string(),
+                updated_at: now_unix(),
+            },
+        );
+    }
+
+    pub fn remove(&mut self, hash: &str) {
+        self.entries.remove(hash);
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn short_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+pub fn find_hash_by_short(state: &CodecState, short: &str) -> Option<String> {
+    if short.is_empty() {
+        return None;
+    }
+    // exact full hash first
+    if state.entries.contains_key(short) {
+        return Some(short.to_string());
+    }
+    let mut matches: Vec<String> = state
+        .entries
+        .keys()
+        .filter(|h| h.starts_with(short))
+        .cloned()
+        .collect();
+    if matches.len() == 1 {
+        return matches.pop();
+    }
+    None
+}
+
+pub fn is_video_ext(path: &Path, exts: &[String]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let e = format!(".{}", e.to_ascii_lowercase());
+            exts.iter().any(|x| x == &e)
+        })
+        .unwrap_or(false)
+}
+
+pub fn collect_videos(root: &Path, cfg: &Config) -> Result<Vec<PathBuf>> {
+    let min_size = cfg.min_file_size_bytes();
+    let mut out = Vec::new();
+    if !root.exists() {
+        return Ok(out);
+    }
+    if root.is_file() {
+        if is_video_ext(root, &cfg.rules.video_exts) {
+            if let Ok(meta) = fs::metadata(root) {
+                if meta.len() >= min_size {
+                    out.push(root.to_path_buf());
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, path = %dir.display(), "read_dir failed");
+                continue;
+            }
+        };
+        for ent in read.flatten() {
+            let path = ent.path();
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && is_video_ext(&path, &cfg.rules.video_exts) {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if meta.len() >= min_size {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub fn probe_file(cfg: &Config, path: &Path) -> VideoProbe {
+    let path_s = path.to_string_lossy().into_owned();
+    match probe_file_inner(cfg, path) {
+        Ok(mut p) => {
+            p.path = path_s;
+            p
+        }
+        Err(e) => VideoProbe {
+            path: path_s,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            ok: false,
+            reason: format!("probe failed: {e:#}"),
+        },
+    }
+}
+
+fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
+    let ffprobe = cfg.codec_check.ffprobe_path.trim();
+    if ffprobe.is_empty() {
+        bail!("ffprobe_path is empty");
+    }
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type,codec_name,width,height",
+            "-of",
+            "json",
+            path.to_str().context("path utf8")?,
+        ])
+        .output()
+        .with_context(|| format!("run {ffprobe}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffprobe exit {}: {}", output.status, stderr.trim());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("parse ffprobe json")?;
+    let streams = v
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut video_codec = None;
+    let mut audio_codec = None;
+    let mut width = None;
+    let mut height = None;
+    for s in streams {
+        let ctype = s
+            .get("codec_type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cname = s
+            .get("codec_name")
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_ascii_lowercase());
+        if ctype == "video" && video_codec.is_none() {
+            video_codec = cname;
+            width = s.get("width").and_then(|x| x.as_u64()).map(|x| x as u32);
+            height = s.get("height").and_then(|x| x.as_u64()).map(|x| x as u32);
+        } else if ctype == "audio" && audio_codec.is_none() {
+            audio_codec = cname;
+        }
+    }
+
+    let allowed_v: Vec<String> = cfg
+        .codec_check
+        .allowed_video_codecs
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let allowed_a: Vec<String> = cfg
+        .codec_check
+        .allowed_audio_codecs
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut reasons = Vec::new();
+    let v_ok = match &video_codec {
+        Some(v) if allowed_v.iter().any(|a| a == v) => true,
+        Some(v) => {
+            reasons.push(format!("video={v} not allowed"));
+            false
+        }
+        None => {
+            reasons.push("no video stream".into());
+            false
+        }
+    };
+    let a_ok = match &audio_codec {
+        Some(a) if allowed_a.iter().any(|x| x == a) => true,
+        Some(a) => {
+            reasons.push(format!("audio={a} not allowed"));
+            false
+        }
+        None => {
+            if cfg.codec_check.require_audio {
+                reasons.push("no audio stream".into());
+                false
+            } else {
+                true
+            }
+        }
+    };
+    let ok = v_ok && a_ok;
+    let reason = if ok {
+        "ok".into()
+    } else {
+        reasons.join("; ")
+    };
+
+    Ok(VideoProbe {
+        path: String::new(),
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        ok,
+        reason,
+    })
+}
+
+pub fn check_path(cfg: &Config, content_path: &Path, hash: &str, name: &str) -> Result<CheckReport> {
+    let videos_paths = collect_videos(content_path, cfg)?;
+    if videos_paths.is_empty() {
+        return Ok(CheckReport {
+            hash: hash.to_string(),
+            name: name.to_string(),
+            content_path: content_path.to_string_lossy().into_owned(),
+            videos: vec![],
+            bad: vec![],
+            status: CheckStatus::NoMedia,
+        });
+    }
+    let mut videos = Vec::new();
+    let mut bad = Vec::new();
+    for p in videos_paths {
+        let probe = probe_file(cfg, &p);
+        debug!(
+            path = %probe.path,
+            ok = probe.ok,
+            video = ?probe.video_codec,
+            audio = ?probe.audio_codec,
+            reason = %probe.reason,
+            "probed video"
+        );
+        if !probe.ok {
+            bad.push(probe.clone());
+        }
+        videos.push(probe);
+    }
+    let status = if bad.is_empty() {
+        CheckStatus::Ok
+    } else {
+        CheckStatus::Incompatible
+    };
+    Ok(CheckReport {
+        hash: hash.to_string(),
+        name: name.to_string(),
+        content_path: content_path.to_string_lossy().into_owned(),
+        videos,
+        bad,
+        status,
+    })
+}
+
+pub fn format_report(report: &CheckReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("name={}", report.name));
+    lines.push(format!("hash={}", report.hash));
+    lines.push(format!("path={}", report.content_path));
+    lines.push(format!("status={:?}", report.status));
+    lines.push(format!(
+        "videos={} bad={}",
+        report.videos.len(),
+        report.bad.len()
+    ));
+    for (i, v) in report.bad.iter().enumerate() {
+        let res = match (v.width, v.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ => "?".into(),
+        };
+        lines.push(format!(
+            "{}. [{}+{}] {} | {} | {}",
+            i + 1,
+            v.video_codec.as_deref().unwrap_or("?"),
+            v.audio_codec.as_deref().unwrap_or("?"),
+            res,
+            v.reason,
+            v.path
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn bad_summary(report: &CheckReport) -> String {
+    report
+        .bad
+        .iter()
+        .map(|v| {
+            format!(
+                "{}+{}:{}",
+                v.video_codec.as_deref().unwrap_or("?"),
+                v.audio_codec.as_deref().unwrap_or("?"),
+                Path::new(&v.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&v.path)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+pub fn format_telegram_alert(report: &CheckReport) -> String {
+    let mut msg = format!(
+        "[qb-manager] 不可 Direct Play\nname={}\nhash={}\npath={}\n",
+        truncate(&report.name, 120),
+        report.hash,
+        truncate(&report.content_path, 160)
+    );
+    msg.push_str("files:\n");
+    for (i, v) in report.bad.iter().enumerate().take(12) {
+        let res = match (v.width, v.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ => "?".into(),
+        };
+        let file = Path::new(&v.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&v.path);
+        msg.push_str(&format!(
+            "{}. {}  {}+{}  {}\n",
+            i + 1,
+            truncate(file, 60),
+            v.video_codec.as_deref().unwrap_or("?"),
+            v.audio_codec.as_deref().unwrap_or("?"),
+            res
+        ));
+    }
+    if report.bad.len() > 12 {
+        msg.push_str(&format!("… and {} more\n", report.bad.len() - 12));
+    }
+    msg.push_str("点下方按钮选择处理方式");
+    msg
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+pub fn log_report(report: &CheckReport) {
+    info!(
+        hash = %report.hash,
+        name = %report.name,
+        status = ?report.status,
+        videos = report.videos.len(),
+        bad = report.bad.len(),
+        "codec check"
+    );
+}

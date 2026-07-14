@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::codec::short_hash;
 use crate::config::Config;
 
 pub struct Notifier {
@@ -14,10 +15,25 @@ pub struct Notifier {
     pub events_archive_error: bool,
     pub events_poll_error: bool,
     pub events_archive_success: bool,
+    pub events_codec_incompatible: bool,
     pub batch_dead: bool,
     pub poll_error_threshold: u32,
     poll_fail_streak: u32,
     dry_run: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallbackAction {
+    pub id: String,
+    pub data: String,
+    pub message_id: Option<i64>,
+    pub chat_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum CodecAction {
+    Delete { hash_short: String },
+    Ignore { hash_short: String },
 }
 
 impl Notifier {
@@ -26,7 +42,7 @@ impl Notifier {
         Self {
             enabled: cfg.notify_ready(),
             client: Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("notify http client"),
             bot_token: n.telegram.bot_token.trim().to_string(),
@@ -35,6 +51,7 @@ impl Notifier {
             events_archive_error: n.events.archive_error,
             events_poll_error: n.events.poll_error,
             events_archive_success: n.events.archive_success,
+            events_codec_incompatible: n.events.codec_incompatible,
             batch_dead: n.batch_dead_per_poll,
             poll_error_threshold: n.poll_error_threshold.max(1),
             poll_fail_streak: 0,
@@ -46,6 +63,10 @@ impl Notifier {
         self.enabled
     }
 
+    pub fn chat_id(&self) -> &str {
+        &self.chat_id
+    }
+
     pub fn send(&self, text: &str) {
         if !self.enabled {
             return;
@@ -54,25 +75,28 @@ impl Notifier {
             info!(%text, "dry_run: skip telegram notify");
             return;
         }
-        if let Err(e) = self.send_telegram(text) {
+        if let Err(e) = self.send_telegram(text, None) {
             warn!(error = %format!("{e:#}"), "telegram notify failed");
         }
     }
 
-    fn send_telegram(&self, text: &str) -> Result<()> {
+    fn api_url(&self, method: &str) -> String {
+        format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
+    }
+
+    fn send_telegram(&self, text: &str, reply_markup: Option<Value>) -> Result<()> {
         let text = truncate_tg(text, 4000);
-        let url = format!(
-            "https://api.telegram.org/bot{}/sendMessage",
-            self.bot_token
-        );
-        let body = json!({
+        let mut body = json!({
             "chat_id": self.chat_id,
             "text": text,
             "disable_web_page_preview": true,
         });
+        if let Some(rm) = reply_markup {
+            body["reply_markup"] = rm;
+        }
         let resp = self
             .client
-            .post(&url)
+            .post(self.api_url("sendMessage"))
             .json(&body)
             .send()
             .context("telegram sendMessage request")?;
@@ -81,8 +105,7 @@ impl Notifier {
         if !status.is_success() {
             bail!("telegram HTTP {status}: {body_text}");
         }
-        // API may return 200 with ok:false
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_text) {
+        if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
             if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
                 bail!("telegram api error: {body_text}");
             }
@@ -127,6 +150,26 @@ impl Notifier {
         ));
     }
 
+    pub fn notify_codec_incompatible(&self, hash: &str, text: &str) {
+        if !self.enabled || !self.events_codec_incompatible {
+            return;
+        }
+        if self.dry_run {
+            info!(%text, "dry_run: skip codec telegram notify");
+            return;
+        }
+        let sh = short_hash(hash);
+        let keyboard = json!({
+            "inline_keyboard": [[
+                {"text": "删除种子+文件", "callback_data": format!("cfdel:{sh}")},
+                {"text": "忽略", "callback_data": format!("cfign:{sh}")}
+            ]]
+        });
+        if let Err(e) = self.send_telegram(text, Some(keyboard)) {
+            warn!(error = %format!("{e:#}"), "codec telegram notify failed");
+        }
+    }
+
     pub fn on_poll_ok(&mut self) {
         self.poll_fail_streak = 0;
     }
@@ -152,6 +195,147 @@ impl Notifier {
             return;
         }
         self.send("[qb-manager] 通知已启用，服务已启动");
+    }
+
+    /// Poll Telegram getUpdates (long poll timeout 0 for quick drain).
+    pub fn poll_callbacks(&self, offset: &mut i64) -> Vec<CallbackAction> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        match self.poll_callbacks_inner(offset) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "telegram getUpdates failed");
+                Vec::new()
+            }
+        }
+    }
+
+    fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+        let url = self.api_url("getUpdates");
+        let body = json!({
+            "offset": *offset,
+            "timeout": 0,
+            "allowed_updates": ["callback_query"],
+        });
+        let resp = self
+            .client
+            .post(url)
+            .json(&body)
+            .send()
+            .context("getUpdates request")?;
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("getUpdates HTTP {status}: {text}");
+        }
+        let v: Value = serde_json::from_str(&text).context("parse getUpdates")?;
+        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            bail!("getUpdates not ok: {text}");
+        }
+        let mut out = Vec::new();
+        let results = v
+            .get("result")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for upd in results {
+            if let Some(id) = upd.get("update_id").and_then(|x| x.as_i64()) {
+                *offset = id + 1;
+            }
+            let cq = match upd.get("callback_query") {
+                Some(c) => c,
+                None => continue,
+            };
+            let data = cq
+                .get("data")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let id = cq
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let chat_id = cq
+                .pointer("/message/chat/id")
+                .and_then(|x| x.as_i64().map(|n| n.to_string()).or_else(|| x.as_str().map(|s| s.to_string())))
+                .unwrap_or_default();
+            let message_id = cq.pointer("/message/message_id").and_then(|x| x.as_i64());
+            // only accept from configured chat
+            if chat_id != self.chat_id {
+                warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
+                let _ = self.answer_callback(&id, Some("unauthorized chat"));
+                continue;
+            }
+            out.push(CallbackAction {
+                id,
+                data,
+                message_id,
+                chat_id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<()> {
+        if !self.enabled || callback_id.is_empty() {
+            return Ok(());
+        }
+        let mut body = json!({ "callback_query_id": callback_id });
+        if let Some(t) = text {
+            body["text"] = json!(truncate_tg(t, 180));
+            body["show_alert"] = json!(false);
+        }
+        let resp = self
+            .client
+            .post(self.api_url("answerCallbackQuery"))
+            .json(&body)
+            .send()
+            .context("answerCallbackQuery")?;
+        if !resp.status().is_success() {
+            let t = resp.text().unwrap_or_default();
+            bail!("answerCallbackQuery failed: {t}");
+        }
+        Ok(())
+    }
+
+    pub fn edit_message(&self, message_id: i64, text: &str) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let body = json!({
+            "chat_id": self.chat_id,
+            "message_id": message_id,
+            "text": truncate_tg(text, 4000),
+            "disable_web_page_preview": true,
+        });
+        let resp = self
+            .client
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send()
+            .context("editMessageText")?;
+        let status = resp.status();
+        let t = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("editMessageText HTTP {status}: {t}");
+        }
+        Ok(())
+    }
+
+    pub fn parse_codec_action(data: &str) -> Option<CodecAction> {
+        if let Some(rest) = data.strip_prefix("cfdel:") {
+            return Some(CodecAction::Delete {
+                hash_short: rest.to_string(),
+            });
+        }
+        if let Some(rest) = data.strip_prefix("cfign:") {
+            return Some(CodecAction::Ignore {
+                hash_short: rest.to_string(),
+            });
+        }
+        None
     }
 }
 

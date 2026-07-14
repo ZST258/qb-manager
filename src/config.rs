@@ -13,6 +13,8 @@ pub struct Config {
     pub dead_torrent: DeadTorrentConfig,
     #[serde(default)]
     pub notify: NotifyConfig,
+    #[serde(default)]
+    pub codec_check: CodecCheckConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +112,8 @@ pub struct NotifyEvents {
     pub poll_error: bool,
     #[serde(default)]
     pub archive_success: bool,
+    #[serde(default = "default_true")]
+    pub codec_incompatible: bool,
 }
 
 impl Default for NotifyEvents {
@@ -119,6 +123,44 @@ impl Default for NotifyEvents {
             archive_error: true,
             poll_error: true,
             archive_success: false,
+            codec_incompatible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CodecCheckConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_allowed_video")]
+    pub allowed_video_codecs: Vec<String>,
+    #[serde(default = "default_allowed_audio")]
+    pub allowed_audio_codecs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_audio: bool,
+    #[serde(default = "default_ffprobe_path")]
+    pub ffprobe_path: String,
+    #[serde(default = "default_codec_state_file")]
+    pub state_file: PathBuf,
+    #[serde(default = "default_true")]
+    pub scan_completed_in_daemon: bool,
+    /// Host path of queue file written by qB container external program.
+    /// Container writes hashes into /downloads/.codec-check-queue (mapped to download_dir).
+    #[serde(default = "default_codec_queue_file")]
+    pub queue_file: PathBuf,
+}
+
+impl Default for CodecCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowed_video_codecs: default_allowed_video(),
+            allowed_audio_codecs: default_allowed_audio(),
+            require_audio: true,
+            ffprobe_path: default_ffprobe_path(),
+            state_file: default_codec_state_file(),
+            scan_completed_in_daemon: true,
+            queue_file: default_codec_queue_file(),
         }
     }
 }
@@ -174,6 +216,26 @@ fn default_dead_audit_log() -> PathBuf {
     PathBuf::from("/var/log/qb-manager/dead-torrents.jsonl")
 }
 
+fn default_allowed_video() -> Vec<String> {
+    ["h264", "avc"].into_iter().map(str::to_string).collect()
+}
+
+fn default_allowed_audio() -> Vec<String> {
+    ["aac", "mp3"].into_iter().map(str::to_string).collect()
+}
+
+fn default_ffprobe_path() -> String {
+    "ffprobe".to_string()
+}
+
+fn default_codec_state_file() -> PathBuf {
+    PathBuf::from("/var/lib/qb-manager/codec-alerts.json")
+}
+
+fn default_codec_queue_file() -> PathBuf {
+    PathBuf::from("/opt/qbittorrent/downloads/.codec-check-queue")
+}
+
 impl Default for DeadTorrentConfig {
     fn default() -> Self {
         Self {
@@ -221,6 +283,21 @@ impl Config {
                 }
             })
             .collect();
+        self.codec_check.allowed_video_codecs = self
+            .codec_check
+            .allowed_video_codecs
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.codec_check.allowed_audio_codecs = self
+            .codec_check
+            .allowed_audio_codecs
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.codec_check.ffprobe_path = self.codec_check.ffprobe_path.trim().to_string();
         Ok(())
     }
 
@@ -266,6 +343,17 @@ impl Config {
             }
             if self.notify.poll_error_threshold == 0 {
                 bail!("notify.poll_error_threshold must be >= 1");
+            }
+        }
+        if self.codec_check.enabled {
+            if self.codec_check.allowed_video_codecs.is_empty() {
+                bail!("codec_check.allowed_video_codecs must not be empty");
+            }
+            if self.codec_check.ffprobe_path.is_empty() {
+                bail!("codec_check.ffprobe_path is required");
+            }
+            if self.codec_check.state_file.as_os_str().is_empty() {
+                bail!("codec_check.state_file is required");
             }
         }
         Ok(())

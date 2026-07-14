@@ -177,6 +177,18 @@ impl QbClient {
         Ok(list)
     }
 
+    pub fn torrent_by_hash(&mut self, hash: &str) -> Result<Option<Torrent>> {
+        let url = self.url("api/v2/torrents/info")?;
+        let resp = self.send(self.client.get(url).query(&[("hashes", hash)]))?;
+        let status = resp.status();
+        let body = resp.text().context("read torrents body")?;
+        if !status.is_success() {
+            bail!("torrents/info by hash failed: HTTP {status}: {body}");
+        }
+        let list: Vec<Torrent> = serde_json::from_str(&body).context("parse torrents/info json")?;
+        Ok(list.into_iter().next())
+    }
+
     pub fn delete_torrent(&mut self, hash: &str, delete_files: bool, dry_run: bool) -> Result<()> {
         if dry_run {
             info!(
