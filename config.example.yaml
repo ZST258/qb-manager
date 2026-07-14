@@ -27,3 +27,11 @@ daemon:
   poll_interval_secs: 300
   # Set true for first run to only log actions
   dry_run: false
+
+# Dead torrents: delete only (no archive/move). Audit log is written BEFORE delete.
+dead_torrent:
+  enabled: true
+  download_dead_after_days: 3
+  meta_dead_after_hours: 12
+  delete_files: true
+  audit_log: "/var/log/qb-manager/dead-torrents.jsonl"

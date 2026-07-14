@@ -15,6 +15,16 @@ Then:
 3. Normalize bare video files into a folder named by extracted code (e.g. `SSIS-082`)
 4. Move the folder to `dest_dir`
 
+### Dead torrents
+
+Separate from archive. When enabled:
+
+- Incomplete download stalled for `download_dead_after_days` (default 3) with 0 seeds and 0 dlspeed → delete
+- Magnet without metadata for `meta_dead_after_hours` (default 12) → delete
+
+Before delete, a JSON line is appended to `dead_torrent.audit_log` (magnet, added_on, reason, …).  
+If audit write fails, delete is skipped.
+
 ## Build
 
 ```bash

@@ -9,6 +9,8 @@ pub struct Config {
     pub paths: PathsConfig,
     pub rules: RulesConfig,
     pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub dead_torrent: DeadTorrentConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +59,23 @@ pub struct DaemonConfig {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeadTorrentConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Incomplete download stalled this long → dead.
+    #[serde(default = "default_download_dead_days")]
+    pub download_dead_after_days: u64,
+    /// Magnet without metadata this long → dead.
+    #[serde(default = "default_meta_dead_hours")]
+    pub meta_dead_after_hours: u64,
+    /// Delete incomplete files from disk when removing dead torrents.
+    #[serde(default = "default_true")]
+    pub delete_files: bool,
+    #[serde(default = "default_dead_audit_log")]
+    pub audit_log: PathBuf,
+}
+
 fn default_api_key() -> String {
     "".to_string()
 }
@@ -74,6 +93,34 @@ fn default_video_exts() -> Vec<String> {
 
 fn default_poll_interval() -> u64 {
     300
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_download_dead_days() -> u64 {
+    3
+}
+
+fn default_meta_dead_hours() -> u64 {
+    12
+}
+
+fn default_dead_audit_log() -> PathBuf {
+    PathBuf::from("/var/log/qb-manager/dead-torrents.jsonl")
+}
+
+impl Default for DeadTorrentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            download_dead_after_days: default_download_dead_days(),
+            meta_dead_after_hours: default_meta_dead_hours(),
+            delete_files: true,
+            audit_log: default_dead_audit_log(),
+        }
+    }
 }
 
 impl Config {
@@ -137,6 +184,15 @@ impl Config {
         }
         if self.daemon.poll_interval_secs == 0 {
             bail!("daemon.poll_interval_secs must be >= 1");
+        }
+        if self.dead_torrent.download_dead_after_days == 0 {
+            bail!("dead_torrent.download_dead_after_days must be >= 1");
+        }
+        if self.dead_torrent.meta_dead_after_hours == 0 {
+            bail!("dead_torrent.meta_dead_after_hours must be >= 1");
+        }
+        if self.dead_torrent.audit_log.as_os_str().is_empty() {
+            bail!("dead_torrent.audit_log is required");
         }
         Ok(())
     }

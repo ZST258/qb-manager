@@ -1,5 +1,6 @@
 mod code;
 mod config;
+mod dead;
 mod process;
 mod qb;
 
@@ -15,6 +16,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
+use crate::dead::{append_audit, build_record, classify_dead, now_unix, path_ok_for_dead};
 use crate::process::process_torrent;
 use crate::qb::{is_eligible, QbClient};
 
@@ -54,6 +56,14 @@ fn run() -> Result<()> {
         min_file_size_mb = cfg.rules.min_file_size_mb,
         archive_states = "stoppedUP|pausedUP",
         "rules"
+    );
+    info!(
+        enabled = cfg.dead_torrent.enabled,
+        download_dead_after_days = cfg.dead_torrent.download_dead_after_days,
+        meta_dead_after_hours = cfg.dead_torrent.meta_dead_after_hours,
+        delete_files = cfg.dead_torrent.delete_files,
+        audit_log = %cfg.dead_torrent.audit_log.display(),
+        "dead_torrent"
     );
     info!(
         poll_interval_secs = cfg.daemon.poll_interval_secs,
@@ -96,42 +106,88 @@ fn run() -> Result<()> {
 
 fn poll_once(cfg: &Config, client: &mut QbClient) -> Result<()> {
     let torrents = client.list_torrents()?;
-    let mut eligible = 0usize;
+    let mut archived = 0usize;
+    let mut dead = 0usize;
+    let now = now_unix();
+
     for mut t in torrents {
+        // 1) Archive completed + seeding stopped by qB
         let host_path = cfg.map_to_host(std::path::Path::new(&t.content_path));
-        if !is_eligible(&t, &cfg.paths.download_dir, &host_path) {
+        if is_eligible(&t, &cfg.paths.download_dir, &host_path) {
+            t.content_path = host_path.to_string_lossy().into_owned();
+            archived += 1;
+            info!(
+                hash = %t.hash,
+                name = %t.name,
+                ratio = t.ratio,
+                state = %t.state,
+                content_path = %t.content_path,
+                "archive eligible"
+            );
+
+            if let Err(e) = client.delete_torrent(&t.hash, false, cfg.daemon.dry_run) {
+                error!(hash = %t.hash, error = %format!("{e:#}"), "archive delete torrent failed");
+                continue;
+            }
+
+            if !cfg.daemon.dry_run {
+                thread::sleep(Duration::from_millis(500));
+            }
+
+            match process_torrent(cfg, &t) {
+                Ok(dest) => info!(hash = %t.hash, dest = %dest.display(), "archived"),
+                Err(e) => error!(hash = %t.hash, error = %format!("{e:#}"), "archive process failed"),
+            }
             continue;
         }
-        // Process on host filesystem path.
-        t.content_path = host_path.to_string_lossy().into_owned();
-        eligible += 1;
-        info!(
-            hash = %t.hash,
-            name = %t.name,
-            ratio = t.ratio,
-            state = %t.state,
-            content_path = %t.content_path,
-            "eligible torrent"
-        );
 
-        if let Err(e) = client.delete_torrent(&t.hash, cfg.daemon.dry_run) {
-            error!(hash = %t.hash, error = %format!("{e:#}"), "delete torrent failed");
-            continue;
-        }
+        // 2) Dead torrent cleanup
+        if let Some((reason, detail)) = classify_dead(&t, &cfg.dead_torrent, now) {
+            if !path_ok_for_dead(&t, cfg) {
+                continue;
+            }
+            dead += 1;
+            info!(
+                hash = %t.hash,
+                name = %t.name,
+                reason = reason.as_str(),
+                state = %t.state,
+                progress = t.progress,
+                "dead torrent"
+            );
 
-        if !cfg.daemon.dry_run {
-            thread::sleep(Duration::from_millis(500));
-        }
+            let record = build_record(
+                &t,
+                reason,
+                &detail,
+                cfg.dead_torrent.delete_files,
+                cfg.daemon.dry_run,
+                now,
+            );
 
-        match process_torrent(cfg, &t) {
-            Ok(dest) => info!(hash = %t.hash, dest = %dest.display(), "processed"),
-            Err(e) => error!(hash = %t.hash, error = %format!("{e:#}"), "process failed"),
+            if let Err(e) = append_audit(&cfg.dead_torrent.audit_log, &record) {
+                error!(
+                    hash = %t.hash,
+                    error = %format!("{e:#}"),
+                    "audit log failed; skip delete to avoid unlogged removal"
+                );
+                continue;
+            }
+
+            if let Err(e) =
+                client.delete_torrent(&t.hash, cfg.dead_torrent.delete_files, cfg.daemon.dry_run)
+            {
+                error!(hash = %t.hash, error = %format!("{e:#}"), "dead torrent delete failed");
+                continue;
+            }
+            info!(hash = %t.hash, reason = reason.as_str(), "dead torrent removed");
         }
     }
-    if eligible == 0 {
-        info!("no eligible torrents");
+
+    if archived == 0 && dead == 0 {
+        info!("no archive/dead torrents");
     } else {
-        info!(eligible, "poll done");
+        info!(archived, dead, "poll done");
     }
     Ok(())
 }

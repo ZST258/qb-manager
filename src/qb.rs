@@ -20,8 +20,31 @@ pub struct Torrent {
     #[serde(default)]
     pub content_path: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub save_path: String,
+    #[serde(default)]
+    pub added_on: i64,
+    #[serde(default)]
+    pub magnet_uri: String,
+    #[serde(default)]
+    pub has_metadata: bool,
+    #[serde(default)]
+    pub dlspeed: i64,
+    #[serde(default)]
+    pub num_seeds: i64,
+    #[serde(default)]
+    pub num_complete: i64,
+    #[serde(default)]
+    pub amount_left: i64,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub total_size: i64,
+    #[serde(default)]
+    pub tracker: String,
+    #[serde(default)]
+    pub infohash_v1: String,
+    #[serde(default)]
+    pub infohash_v2: String,
 }
 
 pub struct QbClient {
@@ -154,23 +177,28 @@ impl QbClient {
         Ok(list)
     }
 
-    pub fn delete_torrent(&mut self, hash: &str, dry_run: bool) -> Result<()> {
+    pub fn delete_torrent(&mut self, hash: &str, delete_files: bool, dry_run: bool) -> Result<()> {
         if dry_run {
-            info!(%hash, "dry_run: would delete torrent (deleteFiles=false)");
+            info!(
+                %hash,
+                delete_files,
+                "dry_run: would delete torrent"
+            );
             return Ok(());
         }
         let url = self.url("api/v2/torrents/delete")?;
+        let delete_files_s = if delete_files { "true" } else { "false" };
         let resp = self.send(
             self.client
                 .post(url)
-                .form(&[("hashes", hash), ("deleteFiles", "false")]),
+                .form(&[("hashes", hash), ("deleteFiles", delete_files_s)]),
         )?;
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if !status.is_success() {
             bail!("torrents/delete failed: HTTP {status}: {body}");
         }
-        info!(%hash, "removed torrent from qBittorrent (files kept)");
+        info!(%hash, delete_files, "removed torrent from qBittorrent");
         Ok(())
     }
 }
@@ -227,7 +255,7 @@ fn is_blocked_state(state: &str) -> bool {
     )
 }
 
-fn is_under_dir(path: &std::path::Path, root: &std::path::Path) -> bool {
+pub fn is_under_dir(path: &std::path::Path, root: &std::path::Path) -> bool {
     let path = normalize_for_compare(path);
     let root = normalize_for_compare(root);
     path.starts_with(&root)
