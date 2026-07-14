@@ -1,0 +1,235 @@
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, REFERER};
+use reqwest::cookie::Jar;
+use reqwest::Url;
+use serde::Deserialize;
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Torrent {
+    pub hash: String,
+    pub name: String,
+    pub progress: f64,
+    pub ratio: f64,
+    pub state: String,
+    #[serde(default)]
+    pub content_path: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub save_path: String,
+}
+
+pub struct QbClient {
+    client: Client,
+    base: String,
+    api_key: String,
+    username: String,
+    password: String,
+    using_api_key: bool,
+    logged_in: bool,
+}
+
+impl QbClient {
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let base = cfg.qbittorrent.endpoint.trim_end_matches('/').to_string();
+        let api_key = cfg.qbittorrent.api_key.trim().to_string();
+        let using_api_key = !api_key.is_empty();
+
+        let jar = Arc::new(Jar::default());
+        let mut headers = HeaderMap::new();
+        if let Ok(referer) = HeaderValue::from_str(&base) {
+            headers.insert(REFERER, referer);
+        }
+
+        let client = Client::builder()
+            .cookie_provider(jar)
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .context("build http client")?;
+
+        Ok(Self {
+            client,
+            base,
+            api_key,
+            username: cfg.qbittorrent.username.clone(),
+            password: cfg.qbittorrent.password.clone(),
+            using_api_key,
+            logged_in: false,
+        })
+    }
+
+    fn url(&self, path: &str) -> Result<Url> {
+        let path = path.trim_start_matches('/');
+        Url::parse(&format!("{}/{}", self.base, path))
+            .with_context(|| format!("invalid url {}/{}", self.base, path))
+    }
+
+    fn apply_auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        if self.using_api_key {
+            req.header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+        } else {
+            req
+        }
+    }
+
+    fn ensure_session(&mut self) -> Result<()> {
+        if self.using_api_key || self.logged_in {
+            return Ok(());
+        }
+        if self.username.is_empty() {
+            // localhost bypass / no auth
+            self.logged_in = true;
+            return Ok(());
+        }
+
+        let url = self.url("api/v2/auth/login")?;
+        let resp = self
+            .client
+            .post(url)
+            .form(&[
+                ("username", self.username.as_str()),
+                ("password", self.password.as_str()),
+            ])
+            .send()
+            .context("login request")?;
+
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("login failed: HTTP {status}: {body}");
+        }
+        if body.trim() != "Ok." && !body.is_empty() && body.trim() != "Ok" {
+            // older/newer variants; some return Ok. only
+            if !body.to_ascii_lowercase().contains("ok") {
+                bail!("login rejected: {body}");
+            }
+        }
+        self.logged_in = true;
+        info!("logged in with username/password");
+        Ok(())
+    }
+
+    fn send(&mut self, req: reqwest::blocking::RequestBuilder) -> Result<Response> {
+        self.ensure_session()?;
+        let resp = self.apply_auth(req).send().context("http request")?;
+        if resp.status().as_u16() == 403 || resp.status().as_u16() == 401 {
+            // session expired for cookie auth
+            if !self.using_api_key {
+                self.logged_in = false;
+                self.ensure_session()?;
+                // caller should retry once — simplify by failing with hint
+            }
+            bail!("unauthorized (HTTP {}): check api_key / credentials / localhost bypass", resp.status());
+        }
+        Ok(resp)
+    }
+
+    pub fn version(&mut self) -> Result<String> {
+        let url = self.url("api/v2/app/version")?;
+        let resp = self.send(self.client.get(url))?;
+        let status = resp.status();
+        let body = resp.text().context("read version body")?;
+        if !status.is_success() {
+            bail!("app/version failed: HTTP {status}: {body}");
+        }
+        Ok(body.trim().to_string())
+    }
+
+    pub fn list_torrents(&mut self) -> Result<Vec<Torrent>> {
+        let url = self.url("api/v2/torrents/info")?;
+        let resp = self.send(self.client.get(url))?;
+        let status = resp.status();
+        let body = resp.text().context("read torrents body")?;
+        if !status.is_success() {
+            bail!("torrents/info failed: HTTP {status}: {body}");
+        }
+        let list: Vec<Torrent> = serde_json::from_str(&body).context("parse torrents/info json")?;
+        debug!(count = list.len(), "fetched torrents");
+        Ok(list)
+    }
+
+    pub fn delete_torrent(&mut self, hash: &str, dry_run: bool) -> Result<()> {
+        if dry_run {
+            info!(%hash, "dry_run: would delete torrent (deleteFiles=false)");
+            return Ok(());
+        }
+        let url = self.url("api/v2/torrents/delete")?;
+        let resp = self.send(
+            self.client
+                .post(url)
+                .form(&[("hashes", hash), ("deleteFiles", "false")]),
+        )?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("torrents/delete failed: HTTP {status}: {body}");
+        }
+        info!(%hash, "removed torrent from qBittorrent (files kept)");
+        Ok(())
+    }
+}
+
+pub fn is_eligible(
+    t: &Torrent,
+    min_ratio: f64,
+    download_dir: &std::path::Path,
+    host_content_path: &std::path::Path,
+) -> bool {
+    if t.progress < 1.0 {
+        return false;
+    }
+    if t.ratio < min_ratio {
+        return false;
+    }
+    if is_blocked_state(&t.state) {
+        return false;
+    }
+    if t.content_path.is_empty() {
+        warn!(hash = %t.hash, name = %t.name, "skip: empty content_path");
+        return false;
+    }
+    if !is_under_dir(host_content_path, download_dir) {
+        warn!(
+            hash = %t.hash,
+            content_path = %t.content_path,
+            host_path = %host_content_path.display(),
+            download_dir = %download_dir.display(),
+            "skip: mapped content_path not under download_dir"
+        );
+        return false;
+    }
+    true
+}
+
+fn is_blocked_state(state: &str) -> bool {
+    matches!(
+        state,
+        "checkingUP"
+            | "checkingDL"
+            | "checkingResumeData"
+            | "moving"
+            | "error"
+            | "missingFiles"
+            | "metaDL"
+            | "allocating"
+    )
+}
+
+fn is_under_dir(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let path = normalize_for_compare(path);
+    let root = normalize_for_compare(root);
+    path.starts_with(&root)
+}
+
+fn normalize_for_compare(path: &std::path::Path) -> std::path::PathBuf {
+    // Best-effort: absolute-ish string compare without requiring path to exist yet.
+    let s = path.to_string_lossy().replace('\\', "/");
+    let s = s.trim_end_matches('/').to_string();
+    std::path::PathBuf::from(s)
+}

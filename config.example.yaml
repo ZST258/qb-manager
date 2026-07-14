@@ -1,0 +1,28 @@
+qbittorrent:
+  endpoint: "http://127.0.0.1:8080"
+  # Preferred auth for qBittorrent >= 5.2.0
+  api_key: ""
+  # Fallback if api_key is empty:
+  # username: "admin"
+  # password: "adminadmin"
+
+paths:
+  download_dir: "/opt/qbittorrent/downloads"
+  dest_dir: "/path/to/your/library"
+  # qB inside docker sees /downloads; host path is download_dir
+  path_map:
+    - from: "/downloads"
+      to: "/opt/qbittorrent/downloads"
+
+rules:
+  min_ratio: 1.0
+  min_file_size_mb: 128
+  video_exts: [".mp4", ".mkv", ".avi", ".wmv", ".ts"]
+  # Optional extra regexes stripped before code extraction.
+  # Generic domain/@ stripping is built-in (JavSP-style); only add special cases.
+  code_strip_patterns: []
+
+daemon:
+  poll_interval_secs: 300
+  # Set true for first run to only log actions
+  dry_run: false

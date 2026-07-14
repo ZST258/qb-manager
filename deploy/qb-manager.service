@@ -1,0 +1,16 @@
+[Unit]
+Description=qBittorrent archive manager
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+# Avoid ProtectSystem/ReadWritePaths: systemd bind-mounts each path separately,
+# which breaks rename() between same-disk directories (EXDEV / cross-device copy).
+
+[Install]
+WantedBy=multi-user.target
