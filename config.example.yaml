@@ -52,11 +52,15 @@ notify:
   batch_dead_per_poll: true
   poll_error_threshold: 3
 
-# Direct Play check (H.264 + AAC/MP3). Alerts via Telegram with delete/ignore buttons.
+# Direct Play check for Edge Chromium (Jellyfin Web). Remux/transcode disabled clients.
+# Defaults match jellyfin-web browserDeviceProfile for edgeChromium.
+# Alerts via Telegram with delete/ignore buttons.
 codec_check:
   enabled: true
-  allowed_video_codecs: [h264, avc]
-  allowed_audio_codecs: [aac, mp3]
+  allowed_video_codecs: [h264, avc, hevc, h265]
+  allowed_audio_codecs: [aac, mp3, ac3, eac3, opus, flac]
+  # Containers that Edge can Direct Play without remux
+  allowed_containers: [mp4, m4v, mov, mkv]
   require_audio: true
   ffprobe_path: "ffprobe"
   state_file: "/var/lib/qb-manager/codec-alerts.json"
@@ -68,6 +72,21 @@ codec_check:
 # Does NOT send Telegram. Archive-time delete of small files on disk is separate and kept.
 skip_small_files:
   enabled: true
+
+# MP4 Direct Play optimize (copy remux only; after qB remove, before move to dest).
+# - moov faststart, primary A/V map, optional timestamp fix when start_time is wrong.
+# Do NOT remux while torrent is still in qB (breaks hash).
+# CLI: qb-manager faststart --path /emby/pikpak [--dry-run]
+faststart:
+  enabled: true
+  on_archive: true
+  only_if_needed: true
+  map_primary_av_only: true
+  fix_timestamps_if_needed: true
+  ffmpeg_path: "ffmpeg"
+  probe_bytes: 2097152
+  exts: [".mp4", ".m4v", ".mov"]
+  fail_archive_on_error: false
 
 # Duplicate check: same code already in qB list or dest_dir (library).
 # Telegram buttons: 删除任务+文件 / 保留

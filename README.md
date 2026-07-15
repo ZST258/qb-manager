@@ -48,9 +48,46 @@ Set `notify.enabled: true` with `bot_token` and `chat_id`.
 
 ### Direct Play codec check
 
-Requires host `ffprobe`. Default allowlist: video `h264/avc`, audio `aac/mp3`.
+Requires host `ffprobe`. Target client: **Edge Chromium Direct Play** (Jellyfin Web
+with remux/transcode disabled).
+
+Default allowlist:
+
+- video: `h264/avc`, `hevc/h265`
+- audio: `aac`, `mp3`, `ac3`, `eac3`, `opus`, `flac`
+- containers: `mp4`, `m4v`, `mov`, `mkv`
+
+Codec aliases are normalized (`avc1`→`h264`, `hev1`→`hevc`, `ac-3`→`ac3`, …).
 
 Daemon scans completed torrents and alerts on Telegram when incompatible.
+
+### MP4 faststart (Direct Play open speed)
+
+Many releases ship MP4 with `moov` at the **end** of the file. With remux/transcode
+disabled, Edge must fetch the index from EOF before playback starts → long stall on
+large files.
+
+After codec check **Ok** and the torrent is **removed from qB** (files still on disk),
+archive runs a **copy remux** (`ffmpeg -c copy`):
+
+- `-movflags +faststart` (moov at front)
+- `-map 0:v:0 -map 0:a:0` (primary A/V only; drop cover/extra tracks)
+- timestamp fix only when `start_time` looks wrong
+
+Never remux while the torrent is still in qB (would break piece hashes).
+
+#### CLI (library backfill)
+
+```bash
+qb-manager faststart --path /emby/pikpak
+qb-manager faststart --path /emby/pikpak/SSIS-708
+qb-manager faststart --path /path/to/file.mp4
+qb-manager faststart --path /emby/pikpak --dry-run
+```
+
+Exit: `0` ok/skip · `2` some failures · `1` error
+
+Docker scripts (`on-finished.sh`) only queue codec/dup checks; host daemon does remux.
 
 ### Duplicate check
 
@@ -84,12 +121,14 @@ qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
 qb-manager --config /etc/qb-manager/config.yaml check-format --path /path/to/content
 qb-manager --config /etc/qb-manager/config.yaml check-dup --hash <HASH>
 qb-manager --config /etc/qb-manager/config.yaml check-dup --name "SSIS-588.mp4"
+qb-manager --config /etc/qb-manager/config.yaml faststart --path /emby/pikpak
 ```
 
 Exit codes:
 
 - `check-format`: `0` OK · `2` incompatible · `3` no media · `1` error
 - `check-dup`: `0` OK · `2` duplicate · `3` no code · `1` error
+- `faststart`: `0` ok/skip · `2` some failures · `1` error
 ## Build
 
 ```bash

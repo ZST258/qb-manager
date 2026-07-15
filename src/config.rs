@@ -19,6 +19,8 @@ pub struct Config {
     pub dup_check: DupCheckConfig,
     #[serde(default)]
     pub skip_small_files: SkipSmallFilesConfig,
+    #[serde(default)]
+    pub faststart: FaststartConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,10 +141,15 @@ impl Default for NotifyEvents {
 pub struct CodecCheckConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Edge Chromium Direct Play video codecs (Jellyfin browserDeviceProfile).
     #[serde(default = "default_allowed_video")]
     pub allowed_video_codecs: Vec<String>,
+    /// Edge Chromium Direct Play audio codecs (beside video).
     #[serde(default = "default_allowed_audio")]
     pub allowed_audio_codecs: Vec<String>,
+    /// Containers Edge can Direct Play without remux (mp4/mkv family).
+    #[serde(default = "default_allowed_containers")]
+    pub allowed_containers: Vec<String>,
     #[serde(default = "default_true")]
     pub require_audio: bool,
     #[serde(default = "default_ffprobe_path")]
@@ -163,6 +170,7 @@ impl Default for CodecCheckConfig {
             enabled: true,
             allowed_video_codecs: default_allowed_video(),
             allowed_audio_codecs: default_allowed_audio(),
+            allowed_containers: default_allowed_containers(),
             require_audio: true,
             ffprobe_path: default_ffprobe_path(),
             state_file: default_codec_state_file(),
@@ -220,6 +228,52 @@ impl Default for SkipSmallFilesConfig {
     }
 }
 
+/// Copy-remux MP4 for Edge Direct Play: moov front, primary A/V map, optional ts fix.
+/// Only safe after torrent is removed from qB (not while seeding).
+#[derive(Debug, Clone, Deserialize)]
+pub struct FaststartConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Run during archive after qB delete, before move to dest_dir.
+    #[serde(default = "default_true")]
+    pub on_archive: bool,
+    /// Skip when moov already in head and no map/ts work needed.
+    #[serde(default = "default_true")]
+    pub only_if_needed: bool,
+    /// `-map 0:v:0 -map 0:a:0` (drop cover/extra tracks).
+    #[serde(default = "default_true")]
+    pub map_primary_av_only: bool,
+    /// Apply timestamp fixes only when start_time looks wrong.
+    #[serde(default = "default_true")]
+    pub fix_timestamps_if_needed: bool,
+    #[serde(default = "default_ffmpeg_path")]
+    pub ffmpeg_path: String,
+    /// Bytes to scan from file head for `moov`.
+    #[serde(default = "default_probe_bytes")]
+    pub probe_bytes: u64,
+    #[serde(default = "default_faststart_exts")]
+    pub exts: Vec<String>,
+    /// If remux fails, still continue archive when false.
+    #[serde(default)]
+    pub fail_archive_on_error: bool,
+}
+
+impl Default for FaststartConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_archive: true,
+            only_if_needed: true,
+            map_primary_av_only: true,
+            fix_timestamps_if_needed: true,
+            ffmpeg_path: default_ffmpeg_path(),
+            probe_bytes: default_probe_bytes(),
+            exts: default_faststart_exts(),
+            fail_archive_on_error: false,
+        }
+    }
+}
+
 impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
@@ -272,15 +326,43 @@ fn default_dead_audit_log() -> PathBuf {
 }
 
 fn default_allowed_video() -> Vec<String> {
-    ["h264", "avc"].into_iter().map(str::to_string).collect()
+    ["h264", "avc", "hevc", "h265"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn default_allowed_audio() -> Vec<String> {
-    ["aac", "mp3"].into_iter().map(str::to_string).collect()
+    ["aac", "mp3", "ac3", "eac3", "opus", "flac"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn default_allowed_containers() -> Vec<String> {
+    ["mp4", "m4v", "mov", "mkv"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn default_ffprobe_path() -> String {
     "ffprobe".to_string()
+}
+
+fn default_ffmpeg_path() -> String {
+    "ffmpeg".to_string()
+}
+
+fn default_probe_bytes() -> u64 {
+    2 * 1024 * 1024
+}
+
+fn default_faststart_exts() -> Vec<String> {
+    [".mp4", ".m4v", ".mov"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn default_codec_state_file() -> PathBuf {
@@ -364,7 +446,32 @@ impl Config {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        self.codec_check.allowed_containers = self
+            .codec_check
+            .allowed_containers
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
         self.codec_check.ffprobe_path = self.codec_check.ffprobe_path.trim().to_string();
+        self.faststart.ffmpeg_path = self.faststart.ffmpeg_path.trim().to_string();
+        self.faststart.exts = self
+            .faststart
+            .exts
+            .iter()
+            .map(|e| {
+                let e = e.trim().to_ascii_lowercase();
+                if e.starts_with('.') {
+                    e
+                } else {
+                    format!(".{e}")
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if self.faststart.probe_bytes == 0 {
+            self.faststart.probe_bytes = default_probe_bytes();
+        }
         Ok(())
     }
 
@@ -421,6 +528,14 @@ impl Config {
             }
             if self.codec_check.state_file.as_os_str().is_empty() {
                 bail!("codec_check.state_file is required");
+            }
+        }
+        if self.faststart.enabled {
+            if self.faststart.ffmpeg_path.is_empty() {
+                bail!("faststart.ffmpeg_path is required");
+            }
+            if self.faststart.exts.is_empty() {
+                bail!("faststart.exts must not be empty");
             }
         }
         if self.dup_check.enabled {

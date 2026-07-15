@@ -3,6 +3,7 @@ mod codec;
 mod config;
 mod dead;
 mod dup;
+mod faststart;
 mod notify;
 mod process;
 mod qb;
@@ -31,6 +32,7 @@ use crate::dup::{
     format_report as format_dup_report, format_telegram_alert as format_dup_telegram,
     log_report as log_dup_report, match_summary, DupState, DupStatus,
 };
+use crate::faststart::{format_summary as format_faststart_summary, faststart_tree, FaststartAction};
 use crate::notify::{CodecAction, DupAction, Notifier, TgAction};
 use crate::process::process_torrent;
 use crate::qb::{is_eligible, QbClient};
@@ -104,6 +106,15 @@ enum Commands {
         #[arg(long)]
         force_notify: bool,
     },
+    /// Copy-remux MP4 for Direct Play: moov faststart, primary A/V map, optional ts fix
+    Faststart {
+        /// File or directory (e.g. /emby/pikpak or a single .mp4)
+        #[arg(long)]
+        path: PathBuf,
+        /// List actions only; do not write files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn default_config_path() -> PathBuf {
@@ -173,7 +184,43 @@ fn run() -> Result<()> {
             let code = run_check_dup(&cfg, hash, name, force_notify)?;
             std::process::exit(code);
         }
+        Commands::Faststart { path, dry_run } => {
+            let code = run_faststart(&cfg, &path, dry_run)?;
+            std::process::exit(code);
+        }
     }
+}
+
+/// Exit: 0 = all ok/skip, 2 = some failures, 1 = hard error (via Result)
+fn run_faststart(cfg: &Config, path: &Path, dry_run: bool) -> Result<i32> {
+    if !path.exists() {
+        bail!("path does not exist: {}", path.display());
+    }
+    let dry = dry_run || cfg.daemon.dry_run;
+    if dry {
+        info!(path = %path.display(), "faststart dry_run");
+    }
+    let summary = faststart_tree(cfg, path, dry)?;
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    for r in &summary.results {
+        let tag = match r.action {
+            FaststartAction::Skipped => "skip",
+            FaststartAction::Remuxed => {
+                if dry {
+                    "would"
+                } else {
+                    "ok"
+                }
+            }
+            FaststartAction::Failed => "fail",
+        };
+        let _ = writeln!(out, "{tag}\t{}\t{}", r.path.display(), r.detail);
+        let _ = out.flush();
+    }
+    let _ = writeln!(out, "{}", format_faststart_summary(&summary));
+    let _ = out.flush();
+    Ok(summary.exit_code())
 }
 
 /// Exit: 0 = hits, 1 = no match, 2 = error (via Result)
@@ -253,6 +300,14 @@ fn run_daemon(cfg: Config) -> Result<()> {
         audio = ?cfg.codec_check.allowed_audio_codecs,
         state = %cfg.codec_check.state_file.display(),
         "codec_check"
+    );
+    info!(
+        enabled = cfg.faststart.enabled,
+        on_archive = cfg.faststart.on_archive,
+        only_if_needed = cfg.faststart.only_if_needed,
+        map_av = cfg.faststart.map_primary_av_only,
+        fix_ts = cfg.faststart.fix_timestamps_if_needed,
+        "faststart"
     );
     info!(
         enabled = cfg.dup_check.enabled,
@@ -1080,10 +1135,12 @@ fn poll_once(
             );
 
             // codec check before archive (files still on disk)
+            let mut codec_ok_for_faststart = !cfg.codec_check.enabled;
             if cfg.codec_check.enabled {
                 match check_path(cfg, std::path::Path::new(&t.content_path), &t.hash, &t.name) {
                     Ok(report) => {
                         log_report(&report);
+                        codec_ok_for_faststart = report.status == CheckStatus::Ok;
                         if report.status == CheckStatus::Incompatible {
                             let prev = codec_state.get(&t.hash).map(|e| e.status.clone());
                             if prev.as_deref() != Some("ignored")
@@ -1119,6 +1176,46 @@ fn poll_once(
 
             if !cfg.daemon.dry_run {
                 thread::sleep(Duration::from_millis(500));
+            }
+
+            // After leaving qB: copy-remux for Direct Play (safe; not while seeding).
+            if cfg.faststart.enabled
+                && cfg.faststart.on_archive
+                && codec_ok_for_faststart
+                && !t.content_path.is_empty()
+            {
+                let content = std::path::Path::new(&t.content_path);
+                if content.exists() {
+                    match faststart_tree(cfg, content, cfg.daemon.dry_run) {
+                        Ok(sum) => {
+                            info!(
+                                hash = %t.hash,
+                                total = sum.total,
+                                skipped = sum.skipped,
+                                remuxed = sum.remuxed,
+                                failed = sum.failed,
+                                "faststart on archive"
+                            );
+                            if sum.failed > 0 && cfg.faststart.fail_archive_on_error {
+                                let err = format!(
+                                    "faststart failed for {} file(s)",
+                                    sum.failed
+                                );
+                                error!(hash = %t.hash, error = %err, "archive aborted");
+                                notifier.notify_archive_error(&t.hash, &t.name, &err);
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            let err = format!("{e:#}");
+                            warn!(hash = %t.hash, error = %err, "faststart on archive error");
+                            if cfg.faststart.fail_archive_on_error {
+                                notifier.notify_archive_error(&t.hash, &t.name, &err);
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
 
             match process_torrent(cfg, &t) {

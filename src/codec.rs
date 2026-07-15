@@ -15,6 +15,7 @@ pub struct VideoProbe {
     pub path: String,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub container: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub ok: bool,
@@ -199,12 +200,86 @@ pub fn probe_file(cfg: &Config, path: &Path) -> VideoProbe {
             path: path_s,
             video_codec: None,
             audio_codec: None,
+            container: None,
             width: None,
             height: None,
             ok: false,
             reason: format!("probe failed: {e:#}"),
         },
     }
+}
+
+/// Normalize codec names so ffprobe variants match allowlists.
+fn normalize_codec_name(name: &str) -> String {
+    let n = name.trim().to_ascii_lowercase();
+    match n.as_str() {
+        "avc" | "avc1" | "h264" => "h264".into(),
+        "hev1" | "hvc1" | "hevc" | "h265" => "hevc".into(),
+        "ac-3" | "ac3" => "ac3".into(),
+        "ec-3" | "eac3" => "eac3".into(),
+        "mp3" | "mp3float" => "mp3".into(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_allowlist(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| normalize_codec_name(s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// True if ffprobe format_name (comma-separated) matches any allowed container token.
+fn container_allowed(format_name: &str, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let parts: Vec<String> = format_name
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    for a in allowed {
+        let a = a.trim().to_ascii_lowercase();
+        if a.is_empty() {
+            continue;
+        }
+        // exact token or common aliases (mov,mp4,m4a... contains mp4)
+        if parts.iter().any(|p| p == &a || p.contains(&a) || a.contains(p.as_str())) {
+            return true;
+        }
+        // matroska/webm family
+        if a == "mkv" && parts.iter().any(|p| p == "matroska" || p == "mkv") {
+            return true;
+        }
+    }
+    false
+}
+
+fn primary_container_label(format_name: &str) -> String {
+    let parts: Vec<&str> = format_name
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "?".into();
+    }
+    // prefer friendly labels
+    for p in &parts {
+        let l = p.to_ascii_lowercase();
+        if l == "mp4" || l == "m4v" || l == "mov" {
+            return l;
+        }
+        if l == "matroska" || l == "mkv" {
+            return "mkv".into();
+        }
+    }
+    parts[0].to_ascii_lowercase()
 }
 
 fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
@@ -217,7 +292,7 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type,codec_name,width,height",
+            "stream=index,codec_type,codec_name,width,height:format=format_name",
             "-of",
             "json",
             path.to_str().context("path utf8")?,
@@ -236,6 +311,18 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
         .cloned()
         .unwrap_or_default();
 
+    let format_name = v
+        .get("format")
+        .and_then(|f| f.get("format_name"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let container = if format_name.is_empty() {
+        None
+    } else {
+        Some(primary_container_label(&format_name))
+    };
+
     let mut video_codec = None;
     let mut audio_codec = None;
     let mut width = None;
@@ -249,27 +336,30 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
         let cname = s
             .get("codec_name")
             .and_then(|x| x.as_str())
-            .map(|x| x.to_ascii_lowercase());
+            .map(normalize_codec_name);
         if ctype == "video" && video_codec.is_none() {
+            // skip cover/attachment-like if no dimensions when another stream may exist
+            let w = s.get("width").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let h = s.get("height").and_then(|x| x.as_u64()).map(|x| x as u32);
+            if w.unwrap_or(0) == 0 && h.unwrap_or(0) == 0 {
+                continue;
+            }
             video_codec = cname;
-            width = s.get("width").and_then(|x| x.as_u64()).map(|x| x as u32);
-            height = s.get("height").and_then(|x| x.as_u64()).map(|x| x as u32);
+            width = w;
+            height = h;
         } else if ctype == "audio" && audio_codec.is_none() {
             audio_codec = cname;
         }
     }
 
-    let allowed_v: Vec<String> = cfg
+    let allowed_v = normalize_allowlist(&cfg.codec_check.allowed_video_codecs);
+    let allowed_a = normalize_allowlist(&cfg.codec_check.allowed_audio_codecs);
+    let allowed_c: Vec<String> = cfg
         .codec_check
-        .allowed_video_codecs
+        .allowed_containers
         .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let allowed_a: Vec<String> = cfg
-        .codec_check
-        .allowed_audio_codecs
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
 
     let mut reasons = Vec::new();
@@ -299,7 +389,21 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
             }
         }
     };
-    let ok = v_ok && a_ok;
+    let c_ok = if allowed_c.is_empty() {
+        true
+    } else if format_name.is_empty() {
+        reasons.push("container unknown".into());
+        false
+    } else if container_allowed(&format_name, &allowed_c) {
+        true
+    } else {
+        reasons.push(format!(
+            "container={} not allowed",
+            container.as_deref().unwrap_or(&format_name)
+        ));
+        false
+    };
+    let ok = v_ok && a_ok && c_ok;
     let reason = if ok {
         "ok".into()
     } else {
@@ -310,6 +414,7 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
         path: String::new(),
         video_codec,
         audio_codec,
+        container,
         width,
         height,
         ok,
@@ -378,10 +483,11 @@ pub fn format_report(report: &CheckReport) -> String {
             _ => "?".into(),
         };
         lines.push(format!(
-            "{}. [{}+{}] {} | {} | {}",
+            "{}. [{}+{}|{}] {} | {} | {}",
             i + 1,
             v.video_codec.as_deref().unwrap_or("?"),
             v.audio_codec.as_deref().unwrap_or("?"),
+            v.container.as_deref().unwrap_or("?"),
             res,
             v.reason,
             v.path
@@ -396,9 +502,10 @@ pub fn bad_summary(report: &CheckReport) -> String {
         .iter()
         .map(|v| {
             format!(
-                "{}+{}:{}",
+                "{}+{}|{}:{}",
                 v.video_codec.as_deref().unwrap_or("?"),
                 v.audio_codec.as_deref().unwrap_or("?"),
+                v.container.as_deref().unwrap_or("?"),
                 Path::new(&v.path)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -411,7 +518,7 @@ pub fn bad_summary(report: &CheckReport) -> String {
 
 pub fn format_telegram_alert(report: &CheckReport) -> String {
     let mut msg = format!(
-        "[qb-manager] 不可 Direct Play\nname={}\nhash={}\npath={}\n",
+        "[qb-manager] 不可 Direct Play (Edge)\nname={}\nhash={}\npath={}\n",
         truncate(&report.name, 120),
         report.hash,
         truncate(&report.content_path, 160)
@@ -427,11 +534,12 @@ pub fn format_telegram_alert(report: &CheckReport) -> String {
             .and_then(|s| s.to_str())
             .unwrap_or(&v.path);
         msg.push_str(&format!(
-            "{}. {}  {}+{}  {}\n",
+            "{}. {}  {}+{}|{}  {}\n",
             i + 1,
             truncate(file, 60),
             v.video_codec.as_deref().unwrap_or("?"),
             v.audio_codec.as_deref().unwrap_or("?"),
+            v.container.as_deref().unwrap_or("?"),
             res
         ));
     }
@@ -462,4 +570,28 @@ pub fn log_report(report: &CheckReport) {
         bad = report.bad.len(),
         "codec check"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_codec_aliases() {
+        assert_eq!(normalize_codec_name("AVC1"), "h264");
+        assert_eq!(normalize_codec_name("h265"), "hevc");
+        assert_eq!(normalize_codec_name("hev1"), "hevc");
+        assert_eq!(normalize_codec_name("ac-3"), "ac3");
+        assert_eq!(normalize_codec_name("ec-3"), "eac3");
+        assert_eq!(normalize_codec_name("aac"), "aac");
+    }
+
+    #[test]
+    fn container_mp4_family() {
+        let allowed = vec!["mp4".into(), "m4v".into(), "mov".into(), "mkv".into()];
+        assert!(container_allowed("mov,mp4,m4a,3gp,3g2,mj2", &allowed));
+        assert!(container_allowed("matroska,webm", &allowed));
+        assert!(!container_allowed("avi", &allowed));
+        assert!(!container_allowed("asf,wmv", &allowed));
+    }
 }
