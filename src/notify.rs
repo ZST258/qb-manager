@@ -16,6 +16,7 @@ pub struct Notifier {
     pub events_poll_error: bool,
     pub events_archive_success: bool,
     pub events_codec_incompatible: bool,
+    pub events_duplicate: bool,
     pub batch_dead: bool,
     pub poll_error_threshold: u32,
     poll_fail_streak: u32,
@@ -36,6 +37,18 @@ pub enum CodecAction {
     Ignore { hash_short: String },
 }
 
+#[derive(Debug, Clone)]
+pub enum DupAction {
+    Delete { hash_short: String },
+    Ignore { hash_short: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum TgAction {
+    Codec(CodecAction),
+    Dup(DupAction),
+}
+
 impl Notifier {
     pub fn from_config(cfg: &Config) -> Self {
         let n = &cfg.notify;
@@ -52,6 +65,7 @@ impl Notifier {
             events_poll_error: n.events.poll_error,
             events_archive_success: n.events.archive_success,
             events_codec_incompatible: n.events.codec_incompatible,
+            events_duplicate: n.events.duplicate,
             batch_dead: n.batch_dead_per_poll,
             poll_error_threshold: n.poll_error_threshold.max(1),
             poll_fail_streak: 0,
@@ -167,6 +181,26 @@ impl Notifier {
         });
         if let Err(e) = self.send_telegram(text, Some(keyboard)) {
             warn!(error = %format!("{e:#}"), "codec telegram notify failed");
+        }
+    }
+
+    pub fn notify_duplicate(&self, hash: &str, text: &str) {
+        if !self.enabled || !self.events_duplicate {
+            return;
+        }
+        if self.dry_run {
+            info!(%text, "dry_run: skip duplicate telegram notify");
+            return;
+        }
+        let sh = short_hash(hash);
+        let keyboard = json!({
+            "inline_keyboard": [[
+                {"text": "删除任务+文件", "callback_data": format!("dupdel:{sh}")},
+                {"text": "保留", "callback_data": format!("dupign:{sh}")}
+            ]]
+        });
+        if let Err(e) = self.send_telegram(text, Some(keyboard)) {
+            warn!(error = %format!("{e:#}"), "duplicate telegram notify failed");
         }
     }
 
@@ -334,6 +368,30 @@ impl Notifier {
             return Some(CodecAction::Ignore {
                 hash_short: rest.to_string(),
             });
+        }
+        None
+    }
+
+    pub fn parse_dup_action(data: &str) -> Option<DupAction> {
+        if let Some(rest) = data.strip_prefix("dupdel:") {
+            return Some(DupAction::Delete {
+                hash_short: rest.to_string(),
+            });
+        }
+        if let Some(rest) = data.strip_prefix("dupign:") {
+            return Some(DupAction::Ignore {
+                hash_short: rest.to_string(),
+            });
+        }
+        None
+    }
+
+    pub fn parse_tg_action(data: &str) -> Option<TgAction> {
+        if let Some(a) = Self::parse_codec_action(data) {
+            return Some(TgAction::Codec(a));
+        }
+        if let Some(a) = Self::parse_dup_action(data) {
+            return Some(TgAction::Dup(a));
         }
         None
     }

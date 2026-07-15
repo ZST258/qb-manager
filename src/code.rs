@@ -229,6 +229,50 @@ pub fn extract_code_with_strip(input: &str, extra_strip: &[String]) -> Option<St
     extract_from_sanitized(&input.to_ascii_uppercase())
 }
 
+/// Normalize a code for duplicate comparison.
+/// Strips common edition suffixes so `ABP-984-UC` and `ABP-984` match.
+pub fn normalize_code(code: &str) -> String {
+    let mut s = code.trim().to_ascii_uppercase();
+    // strip trailing edition markers repeatedly
+    loop {
+        let before = s.clone();
+        for suf in [
+            "-UNCENSORED",
+            "_UNCENSORED",
+            "-NOWATERMARK",
+            "_NOWATERMARK",
+            "-LEAKED",
+            "_LEAKED",
+            "-UC",
+            "_UC",
+            "-C",
+            "_C",
+            "-FHD",
+            "_FHD",
+            "-HD",
+            "_HD",
+        ] {
+            if s.ends_with(suf) {
+                s.truncate(s.len() - suf.len());
+            }
+        }
+        s = s.trim_matches(['-', '_', ' ']).to_string();
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+/// Extract + normalize in one step.
+pub fn extract_normalized_code(input: &str) -> Option<String> {
+    extract_normalized_code_with_strip(input, &[])
+}
+
+pub fn extract_normalized_code_with_strip(input: &str, extra_strip: &[String]) -> Option<String> {
+    extract_code_with_strip(input, extra_strip).map(|c| normalize_code(&c))
+}
+
 /// Folder / file stem used when code cannot be extracted.
 pub fn fallback_name(path: &Path) -> String {
     if path.is_file() || path.extension().is_some() {
@@ -347,5 +391,18 @@ mod tests {
         let s = sanitize_name("hhd800.com@STARS-145_UNCENSORED.mp4", &[]);
         assert!(!s.to_ascii_lowercase().contains("hhd800"));
         assert!(s.to_ascii_uppercase().contains("STARS"));
+    }
+
+    #[test]
+    fn normalize_strips_edition_suffixes() {
+        assert_eq!(normalize_code("ABP-984-UC"), "ABP-984");
+        assert_eq!(normalize_code("ABP-984"), "ABP-984");
+        assert_eq!(normalize_code("SSIS-082_UNCENSORED"), "SSIS-082");
+        assert_eq!(normalize_code("STARS-145-UC"), "STARS-145");
+        assert_eq!(
+            normalize_code(&extract_code("hhd800.com@STARS-145_UNCENSORED.mp4").unwrap()),
+            "STARS-145"
+        );
+        assert_eq!(extract_normalized_code("ABP-984-UC.mp4").as_deref(), Some("ABP-984"));
     }
 }

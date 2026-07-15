@@ -15,6 +15,10 @@ pub struct Config {
     pub notify: NotifyConfig,
     #[serde(default)]
     pub codec_check: CodecCheckConfig,
+    #[serde(default)]
+    pub dup_check: DupCheckConfig,
+    #[serde(default)]
+    pub skip_small_files: SkipSmallFilesConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,6 +118,8 @@ pub struct NotifyEvents {
     pub archive_success: bool,
     #[serde(default = "default_true")]
     pub codec_incompatible: bool,
+    #[serde(default = "default_true")]
+    pub duplicate: bool,
 }
 
 impl Default for NotifyEvents {
@@ -124,6 +130,7 @@ impl Default for NotifyEvents {
             poll_error: true,
             archive_success: false,
             codec_incompatible: true,
+            duplicate: true,
         }
     }
 }
@@ -162,6 +169,54 @@ impl Default for CodecCheckConfig {
             scan_completed_in_daemon: true,
             queue_file: default_codec_queue_file(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DupCheckConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dup_state_file")]
+    pub state_file: PathBuf,
+    #[serde(default = "default_dup_queue_file")]
+    pub queue_file: PathBuf,
+    /// Detect newly added torrents in the daemon poll loop.
+    #[serde(default = "default_true")]
+    pub scan_new_in_daemon: bool,
+    /// Scan interval for new torrents (seconds). Default aligns with archive poll (5 min).
+    #[serde(default = "default_dup_scan_secs")]
+    pub new_torrent_scan_secs: u64,
+    #[serde(default = "default_true")]
+    pub check_library: bool,
+    #[serde(default = "default_true")]
+    pub check_qb: bool,
+}
+
+impl Default for DupCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            state_file: default_dup_state_file(),
+            queue_file: default_dup_queue_file(),
+            scan_new_in_daemon: true,
+            new_torrent_scan_secs: default_dup_scan_secs(),
+            check_library: true,
+            check_qb: true,
+        }
+    }
+}
+
+/// While downloading: set priority=0 for files smaller than min_file_size_mb.
+/// Archive-time delete_small_files is separate and remains enabled.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SkipSmallFilesConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SkipSmallFilesConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -234,6 +289,18 @@ fn default_codec_state_file() -> PathBuf {
 
 fn default_codec_queue_file() -> PathBuf {
     PathBuf::from("/opt/qbittorrent/downloads/.codec-check-queue")
+}
+
+fn default_dup_state_file() -> PathBuf {
+    PathBuf::from("/var/lib/qb-manager/dup-alerts.json")
+}
+
+fn default_dup_queue_file() -> PathBuf {
+    PathBuf::from("/opt/qbittorrent/downloads/.dup-check-queue")
+}
+
+fn default_dup_scan_secs() -> u64 {
+    300
 }
 
 impl Default for DeadTorrentConfig {
@@ -354,6 +421,14 @@ impl Config {
             }
             if self.codec_check.state_file.as_os_str().is_empty() {
                 bail!("codec_check.state_file is required");
+            }
+        }
+        if self.dup_check.enabled {
+            if self.dup_check.state_file.as_os_str().is_empty() {
+                bail!("dup_check.state_file is required");
+            }
+            if self.dup_check.new_torrent_scan_secs == 0 {
+                bail!("dup_check.new_torrent_scan_secs must be >= 1");
             }
         }
         Ok(())

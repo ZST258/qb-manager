@@ -48,6 +48,7 @@ notify:
     poll_error: true
     archive_success: false
     codec_incompatible: true
+    duplicate: true
   batch_dead_per_poll: true
   poll_error_threshold: 3
 
@@ -63,12 +64,33 @@ codec_check:
   # Host path; qB container writes hashes to /downloads/.codec-check-queue
   queue_file: "/opt/qbittorrent/downloads/.codec-check-queue"
 
+# While downloading: set file priority=0 for files smaller than rules.min_file_size_mb.
+# Does NOT send Telegram. Archive-time delete of small files on disk is separate and kept.
+skip_small_files:
+  enabled: true
+
+# Duplicate check: same code already in qB list or dest_dir (library).
+# Telegram buttons: 删除任务+文件 / 保留
+dup_check:
+  enabled: true
+  state_file: "/var/lib/qb-manager/dup-alerts.json"
+  queue_file: "/opt/qbittorrent/downloads/.dup-check-queue"
+  scan_new_in_daemon: true
+  # Align with archive poll (5 minutes)
+  new_torrent_scan_secs: 300
+  check_library: true
+  check_qb: true
+
 # qBittorrent runs inside Docker and CANNOT execute host /usr/local/bin/qb-manager.
-# Use container script (mounted at /scripts) as external program instead:
+# Use container scripts (mounted at /scripts) as external program instead:
 #   On torrent finished:
-#     /scripts/check-format.sh "%I"
-# It appends the hash to /downloads/.codec-check-queue; host qb-manager drains it.
+#     /scripts/on-finished.sh "%I"
+# Queues both codec + dup checks; host qb-manager drains queues.
+# New torrents are also scanned by daemon every new_torrent_scan_secs.
 #
-# Optional host CLI still works for manual checks:
-#   /usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
-# exit codes: 0=ok, 2=incompatible, 3=no media yet, 1=error
+# Host CLI:
+#   qb-manager check-format --hash <HASH>
+#     exit: 0=ok, 2=incompatible, 3=no media, 1=error
+#   qb-manager check-dup --hash <HASH>
+#   qb-manager check-dup --name "SSIS-588.mp4"
+#     exit: 0=ok, 2=duplicate, 3=no code, 1=error

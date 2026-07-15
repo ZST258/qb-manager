@@ -213,6 +213,84 @@ impl QbClient {
         info!(%hash, delete_files, "removed torrent from qBittorrent");
         Ok(())
     }
+
+    /// List files in a torrent (requires metadata).
+    pub fn list_files(&mut self, hash: &str) -> Result<Vec<TorrentFile>> {
+        let url = self.url("api/v2/torrents/files")?;
+        let resp = self.send(self.client.get(url).query(&[("hash", hash)]))?;
+        let status = resp.status();
+        let body = resp.text().context("read torrents/files body")?;
+        if !status.is_success() {
+            bail!("torrents/files failed: HTTP {status}: {body}");
+        }
+        // empty body when no metadata yet
+        if body.trim().is_empty() || body.trim() == "[]" {
+            return Ok(Vec::new());
+        }
+        let list: Vec<TorrentFile> =
+            serde_json::from_str(&body).context("parse torrents/files json")?;
+        Ok(list)
+    }
+
+    /// Set file download priority. priority 0 = do not download.
+    /// `ids` are file indexes (as returned by torrents/files; qB uses index field or array order).
+    pub fn set_file_priority(
+        &mut self,
+        hash: &str,
+        ids: &[usize],
+        priority: u8,
+        dry_run: bool,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let id_list = ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("|");
+        if dry_run {
+            info!(
+                %hash,
+                ids = %id_list,
+                priority,
+                "dry_run: would set file priority"
+            );
+            return Ok(());
+        }
+        let url = self.url("api/v2/torrents/filePrio")?;
+        let prio = priority.to_string();
+        let resp = self.send(
+            self.client
+                .post(url)
+                .form(&[("hash", hash), ("id", id_list.as_str()), ("priority", prio.as_str())]),
+        )?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            bail!("torrents/filePrio failed: HTTP {status}: {body}");
+        }
+        debug!(%hash, ids = %id_list, priority, "set file priority");
+        Ok(())
+    }
+}
+
+/// File entry from GET /api/v2/torrents/files
+#[derive(Debug, Clone, Deserialize)]
+pub struct TorrentFile {
+    /// File index (qB 4.1+ may include this; fallback to array index in callers).
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub name: String,
+    /// Size in bytes
+    #[serde(default)]
+    pub size: i64,
+    /// 0 = do not download, 1 = normal, etc.
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub progress: f64,
 }
 
 /// qB 5.x: stoppedUP; qB 4.x alias: pausedUP.

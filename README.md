@@ -11,9 +11,17 @@ qb-manager only archives when download is complete and qB has stopped seeding:
 Then:
 
 1. Remove the torrent from qBittorrent (`deleteFiles=false`)
-2. Delete files smaller than 128MB
+2. Delete files smaller than 128MB (on-disk cleanup at archive time)
 3. Normalize bare video files into a folder named by extracted code (e.g. `SSIS-082`)
 4. Move the folder to `dest_dir`
+
+### Skip small files while downloading
+
+Every poll (default 300s), for torrents that already have metadata:
+
+- Files with size **&lt; `rules.min_file_size_mb`** (default 128) get qB **priority 0** (do not download)
+- **No Telegram** notification
+- Archive-time step 2 above is **kept** as a disk cleanup fallback
 
 ### Dead torrents
 
@@ -44,29 +52,44 @@ Requires host `ffprobe`. Default allowlist: video `h264/avc`, audio `aac/mp3`.
 
 Daemon scans completed torrents and alerts on Telegram when incompatible.
 
+### Duplicate check
+
+When a new torrent appears (daemon scan every `dup_check.new_torrent_scan_secs`, default **300s**), or via finished-queue / CLI:
+
+1. Extract + normalize code (e.g. `ABP-984-UC` → `ABP-984`)
+2. Match against **other qB torrents** and **`paths.dest_dir`** top-level folders
+3. If duplicate → Telegram with buttons:
+   - `删除任务+文件` — remove **this** torrent + its download files
+   - `保留` — keep and stop further alerts for this hash
+4. No extractable code → skip (no alert)
+
 #### qBittorrent Docker external program
 
 qB runs **inside Docker** and cannot call host `/usr/local/bin/qb-manager`.
 
-Use the container script (mounted as `/scripts`):
+Use the container wrapper (mounted as `/scripts`):
 
 ```text
 # Options → Downloads → Run external program on torrent finished
-/scripts/check-format.sh "%I"
+/scripts/on-finished.sh "%I"
 ```
 
-This appends the hash to `/downloads/.codec-check-queue`.  
-Host `qb-manager` drains the queue every few seconds and runs `ffprobe` + Telegram alert.
+This queues both codec and dup checks (`/downloads/.codec-check-queue`, `/downloads/.dup-check-queue`).  
+Host `qb-manager` drains queues and also scans **newly added** hashes every 5 minutes.
 
 #### Host CLI (manual)
 
 ```bash
 qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
 qb-manager --config /etc/qb-manager/config.yaml check-format --path /path/to/content
+qb-manager --config /etc/qb-manager/config.yaml check-dup --hash <HASH>
+qb-manager --config /etc/qb-manager/config.yaml check-dup --name "SSIS-588.mp4"
 ```
 
-Exit codes: `0` OK · `2` incompatible · `3` no media · `1` error
+Exit codes:
 
+- `check-format`: `0` OK · `2` incompatible · `3` no media · `1` error
+- `check-dup`: `0` OK · `2` duplicate · `3` no code · `1` error
 ## Build
 
 ```bash
@@ -101,6 +124,30 @@ Important fields:
 ```bash
 RUST_LOG=debug ./target/release/qb-manager --config ./config.yaml
 ```
+
+On the server, config defaults to `/etc/qb-manager/config.yaml` (or `$QB_MANAGER_CONFIG`).  
+Short name: `qb` → same binary as `qb-manager`.
+
+### Search (grep)
+
+```bash
+qb grep SSIS          # list all SSIS* in library + qB
+qb grep SSIS-522      # exact / normalized code
+qb grep abp984
+qb grep SSIS --lib-only
+qb grep SSIS -q       # quiet paths only
+```
+
+Exit: `0` hits · `1` no match · other = error
+
+### Duplicate check (short)
+
+```bash
+qb dup SSIS-522
+qb check-dup --name SSIS-522   # legacy
+```
+
+Exit: `0` ok · `2` duplicate · `3` no code · `1` error
 
 ## systemd
 
