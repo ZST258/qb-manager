@@ -2,57 +2,85 @@
 
 [简体中文](README.zh-CN.md) · English
 
-`qb-manager` is a safety-first qBittorrent archive manager for large, slow disks. It watches a
-qBittorrent 4.x/5.x instance, receives download-complete hooks from Docker deployments, and
-performs bounded archive, media, duplicate, and dead-torrent workflows across local and
-rclone-mounted media libraries.
+`qb-manager` is a safety-first archive orchestrator for qBittorrent 4.x/5.x. It is designed for
+large rotational disks and low-IO servers, and manages recoverable archive workflows across local
+and rclone-backed media libraries without interrupting active seeding.
 
-The default configuration is observe-only. A mutation is allowed only when the service is in
-`active` mode and the torrent has every tag in `safety.required_tags` (default: `qb-manager`).
+New installations are observe-only. Mutations require `safety.mode: active` and every tag in
+`safety.required_tags` (default: `qb-manager`).
 
-## Why it exists
+## System overview
 
-- Keep qBittorrent responsive on rotational or low-IO storage: incremental API sync, one HDD-heavy
-  operation by default, cached library indexes, and bounded media probes.
-- Make archive operations recoverable: SQLite WAL state, an exact qBittorrent file manifest,
-  atomic same-filesystem rename, staged cross-filesystem copy, and startup reconciliation.
-- Route download-complete torrents across multiple local or rclone-mounted libraries, with a
-  global target and durable per-torrent overrides. An unavailable target fails closed instead of
-  silently using another library.
-- Make destructive actions reviewable: escaped Telegram HTML cards, an allowed-user list,
-  immediate callback acknowledgement, five-minute two-step confirmation, and live revalidation.
-- Keep Docker hooks reliable: qBittorrent writes one atomic event file to a shared inbox; the host
-  or manager container imports it into SQLite before removing the file.
+![qb-manager system architecture](docs/diagrams/system-architecture.en.svg)
 
-## Safety model
+[Open the editable Draw.io source](docs/diagrams/system-architecture.drawio)
 
-New installations cannot mutate qBittorrent or files.
+- qBittorrent is synchronized incrementally through Web API v2; qB 4.x and 5.x state names are
+  normalized at the boundary.
+- The daemon coordinates library routing, archive recovery, media analysis, duplicate checks,
+  dead-torrent observation, and Telegram notifications.
+- SQLite WAL stores durable hooks, archive jobs, retries, actions, and notification delivery.
+- Local libraries use filesystem transactions. `rclone_mount` libraries use the mount for media
+  access and health checks, but use the rclone CLI for indexing and archive writes.
 
-1. `safety.mode` starts as `observe`.
-2. Archive, dead-torrent, codec, duplicate, skip-small-file, and faststart features start disabled.
-3. Active mutations require all configured tags on the live torrent.
-4. Telegram never deletes a local directory directly. It re-fetches the torrent, validates its
-   tags and canonical path, then asks qBittorrent to delete it.
-5. Archive destination conflicts fail by default; directories are never merged.
-6. Dead-torrent deletion is audited before the qBittorrent API call.
+The default HDD profile permits one heavy disk operation at a time. Library indexes are cached,
+media probes are bounded, and every archive stage is recoverable after restart.
 
-Read [Architecture](docs/architecture.md) for the invariants and failure model.
+## Safety and archive semantics
+
+A torrent is eligible for archive only when all of these conditions hold:
+
+1. Download is complete (`progress >= 1.0` and `amount_left <= 0`).
+2. qBittorrent has stopped seeding it: `stoppedUP` on qB 5.x or `pausedUP` on qB 4.x.
+3. The live torrent has every required management tag.
+4. Its canonical mapped content path is strictly inside `paths.download_dir`.
+5. Its selected library is enabled, archive-enabled, healthy, and writable.
+6. Its qB file manifest has at least one file at or above `rules.min_file_size_mb` whose priority
+   is not `0`.
+
+`uploading`, `stalledUP`, `forcedUP`, `queuedUP`, and `checkingUP` are seeding states, not archive
+completion. A Docker download-complete hook does not change that rule.
+
+When archive and optimizations are enabled, the transaction is:
+
+```text
+validate → detach from qB (deleteFiles=false) → manifest small-file cleanup
+         → conditional Faststart → stage and verify → commit → verified source cleanup
+```
+
+Important destructive settings:
+
+- `rules.min_file_size_mb` always controls exact-manifest deletion during archive. The separate
+  `skip_small_files.enabled` flag only controls download-time qB priority filtering. Set
+  `rules.min_file_size_mb: 0` to preserve every file during archive. If the captured manifest has
+  no file both at/above the threshold and non-priority-`0`, archive is refused before detach and the
+  torrent remains in qB.
+- Faststart runs after detach only when `faststart.enabled`, `faststart.on_archive`, and its codec
+  gate pass. If codec checks are enabled, the compatibility result must be `ok`.
+- The default Faststart extensions are MP4/M4V/MOV. It performs stream copy, not transcoding.
+  With `map_primary_av_only: true`, a remux keeps only the primary video and audio streams; extra
+  audio tracks, subtitles, cover art, and attachments may be dropped.
+- Archive conflicts fail by default and never merge directories. Before detach, an unavailable
+  selected library leaves the torrent attached to qB. From `detaching` onward, the job preserves
+  its current job-owned payload and evidence while retrying the captured backend; qb-manager never
+  silently falls back to another library.
+
+Read [Architecture](docs/architecture.md) for the transaction invariants and concurrency model.
 
 ## Quick start
 
-Requirements: Linux, qBittorrent with Web API v2, and optionally `ffprobe`/`ffmpeg` for media
-features. A cloud archive additionally needs rclone and an existing host-managed rclone mount.
-Prebuilt releases target Linux x86_64 and aarch64; the container image includes rclone.
+Requirements: Linux, qBittorrent Web API v2, and optionally `ffprobe`/`ffmpeg` for media features.
+Cloud archives additionally require rclone and an existing host-managed mount. Release binaries
+target Linux x86_64 and aarch64; the container image includes rclone.
 
 ```bash
-# Create a private, observe-only starter config. Existing files are never overwritten.
+# Create private observe-only config and catalog files; existing files are not overwritten.
 qb-manager init --output ./config.yaml
 
-# Init also creates ./libraries.yaml. Edit its initial local library, then edit
-# endpoint, host paths, path_map, and credential-file paths in config.yaml.
+# Edit endpoint, host paths, path_map, credentials, and the initial library first.
 qb-manager --config ./config.yaml doctor
 
-# Pure read-only plan: no SQLite, hooks, Telegram, qB writes, or filesystem writes.
+# Strictly read-only: no qB, SQLite, hook, Telegram, or filesystem writes.
 qb-manager --config ./config.yaml run --once --dry-run
 
 qb-manager --config ./config.yaml status
@@ -69,23 +97,17 @@ qb jobs list
 qb lib list
 ```
 
-`qb status` separates `downloading`, `seeding`, and `archive_ready`. A 100%-downloaded torrent
-that is still uploading remains `seeding`; it becomes `archive_ready` only after qBittorrent stops
-it (`stoppedUP`, or `pausedUP` on qBittorrent 4.x).
+Every `qb jobs` subcommand is an offline administrative operation: it takes the same exclusive
+state lock as the daemon, so stop the service before running it and restart afterward. `qb status`
+can run online, but its mutually exclusive `downloading`, `seeding`, and `archive_ready` values are
+lifecycle counts for all qB torrents. `archive_ready` checks only completeness and the stopped
+upload state; it does not check archive enablement, required tags, path safety, or library health.
+Do not switch to `active` until `doctor` and the strict dry-run show exactly the intended scope.
 
-Do not change `safety.mode` to `active` until `doctor` and the pure dry-run match your intended
-scope. Tag only the torrents that this service should manage.
+## Media-library routing
 
-## Multiple media libraries
-
-The main v2 configuration points to an independently maintained `libraries.yaml` catalog. Local
-libraries use normal filesystem archive transactions. An `rclone_mount` library uses its mount for
-media access and liveness checks, while the rclone CLI performs indexing, remote staging,
-verification, and commit. The mount itself must be started and monitored outside qb-manager.
-
-The low-I/O cloud proof checks paths and lengths rather than media bytes, so it cannot detect
-same-length corruption; cloud archives also omit empty directories and filesystem metadata—see the
-[rclone integrity boundary](docs/configuration.md#rclone-mounted-libraries).
+The v2 `libraries.yaml` catalog is maintained independently from the main config and can be safely
+managed through the CLI:
 
 ```bash
 qb lib add local local-backup --path /srv/media/backup --name "Local backup"
@@ -93,86 +115,68 @@ qb lib add rclone cloud-backup --mount /srv/rclone/backup \
   --remote 'backup:Media' --rclone-config /etc/rclone/rclone.conf --name "Cloud backup"
 qb lib list
 
-# Change the eventual archive target for every torrent without an override.
+# Change the global destination; existing per-torrent assignments survive.
 qb lib use cloud-backup
 
-# Route one or more downloading/seeding torrents independently.
+# Give one or more live torrents their own destination.
 qb lib assign local-main <full-hash-or-unique-prefix> [<another-torrent>...]
 qb lib assignments
 qb lib unassign <full-hash-or-unique-prefix> [<another-torrent>...]
 
-# Also invalidate every existing per-torrent override.
+# Change the global destination and atomically invalidate all existing assignments.
 qb lib use local-main --all
 ```
 
-`use` and `assign` change where eligible torrents will eventually be archived; they never move
-their current qBittorrent download or seeding paths. Existing overrides survive a normal `use` and
-are invalidated only by `use --all`. Once an archive transaction detaches from qB, its recorded
-target is immutable. If that target is offline or read-only, source data is retained and the job
-waits for recovery or an operator decision—there is no automatic fallback.
+`use`, `use --all`, and `assign` change only the eventual archive route; they never relocate a
+torrent's current download or seeding data. Once the atomic `planned -> detaching` claim succeeds,
+the job's target is frozen for recovery. If that target becomes unavailable, the job preserves its
+current job-owned payload and evidence while retrying; there is no automatic fallback.
 
-See [Configuration](docs/configuration.md#media-library-catalog-and-routing) for every `qb lib`
-command and the remote commit guarantees.
+See [Configuration](docs/configuration.md#media-library-catalog-and-routing) for the complete
+`qb lib` interface and rclone integrity boundary.
 
-## qBittorrent in Docker
+## qBittorrent Docker hook
 
-Mount [scripts/on-finished.sh](scripts/on-finished.sh) into the qBittorrent container and share the
-configured inbox with `qb-manager`:
+Mount [scripts/on-finished.sh](scripts/on-finished.sh) into the qBittorrent container and share its
+inbox with qb-manager:
 
 ```text
 qBittorrent → Options → Downloads → Run external program on torrent finished
 /scripts/on-finished.sh "%I"
 ```
 
-The download-complete hook only validates the hash and atomically writes a versioned JSON event. It
-does not need the `qb-manager` binary or network access. The default container inbox is
-`/downloads/.qb-manager/inbox`; map it to `hooks.finished.inbox_dir` on the manager side.
+The script validates the hash and atomically writes a versioned JSON event; it needs neither the
+qb-manager binary nor network access. The event triggers read-only completion analysis such as
+codec and duplicate checks. It does not stop seeding, detach a torrent, move content, or grant
+archive eligibility. Archiving remains exclusive to the normal stopped-seeding maintenance path.
 
-See [Deployment](docs/deployment.md) for systemd and Compose examples.
+The default container inbox is `/downloads/.qb-manager/inbox`; map it to
+`hooks.finished.inbox_dir`. See [Deployment](docs/deployment.md) for systemd and Compose examples.
 
-## Telegram HTML interface
+## Telegram and operations
 
-Telegram messages use `parse_mode: HTML` and a consistent operational-card layout:
+Telegram uses escaped `parse_mode: HTML` operational cards. Destructive callbacks require an
+allowed user, a separate confirmation card, and final live revalidation. Callback state, offsets,
+and the notification outbox survive restarts; an interrupted deletion is marked for review rather
+than replayed blindly.
 
-- status icon and localized title;
-- instance, torrent name, hash, and destination as structured fields;
-- library ID/type, remote verification result, and a source-retention safety note on failures;
-- escaped `<pre>` details for errors or probe reports;
-- a concise risk note and localized inline buttons.
-
-All torrent names, paths, qB responses, and process errors are HTML-escaped. Destructive buttons
-are available only to `allowed_user_ids` and lead to a separate confirmation card. Callback state
-and Telegram offsets survive restarts; a crash during deletion is marked for review and is never
-blindly replayed.
-
-## Features
-
-- Archive after qB stops seeding (`stoppedUP` on qB 5.x, `pausedUP` on qB 4.x).
-- Multiple local/rclone-mounted libraries with CLI-managed global and per-torrent routing.
-- Durable download-complete hook ingestion with retry, exponential backoff, quarantine, and dead
-  letter.
-- Continuous dead-torrent observation; progress or state recovery resets the timer.
-- Duplicate checks against qB and cached per-library indexes, retaining stale snapshots when a
-  cloud library is temporarily offline.
-- Optional small-file priority filtering through qB before download.
-- Optional Direct Play codec checks and copy-remux faststart, with hard process timeouts.
-- Durable Telegram outbox and idempotent notification keys.
-- Library-aware output for `find`, `status`, and `doctor`; `jobs list --json` exposes immutable
-  library snapshots for recovery, and status/diagnostic commands retain JSON modes.
+Other operational features include continuous dead-torrent observation, per-library duplicate
+indexes with stale-state reporting, bounded Direct Play checks, idempotent notifications, and
+library-aware `find`, `status`, `doctor`, and `jobs list --json` output.
 
 ## Documentation
 
 - [Configuration reference](docs/configuration.md)
 - [Media-library catalog example](libraries.example.yaml)
-- [Deployment: systemd and Docker Compose](docs/deployment.md)
-- [Architecture and performance model](docs/architecture.md)
+- [Deployment with systemd and Docker Compose](docs/deployment.md)
+- [Architecture and low-IO performance model](docs/architecture.md)
 - [Recovery and durable jobs](docs/recovery.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 
-Chinese versions are linked from each document.
+Chinese versions are linked from each core document.
 
-## Build
+## Build and project status
 
 The minimum supported Rust version is 1.88.
 
@@ -182,16 +186,10 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
-For a deployment-specific native build:
+For a deployment-specific native build, run `./scripts/build-native.sh`.
 
-```bash
-./scripts/build-native.sh
-```
-
-## Project status
-
-`0.2.x` introduces the version 2 multi-library catalog. The project is still pre-1.0 and is not
-published as a stable Rust library API. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
+`0.2.x` introduces the v2 multi-library catalog. The project is pre-1.0 and does not promise a
+stable Rust library API. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## License
 

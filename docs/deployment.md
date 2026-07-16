@@ -13,11 +13,46 @@ In either layout, keep the new installation in observe mode through all prefligh
 qb-manager invokes the rclone CLI for cloud archive writes but never starts, stops, mounts, or
 unmounts a remote. Keep mount lifecycle under systemd, Docker, or your existing rclone supervisor.
 
-## Prepare credentials
+[![qb-manager deployment topology](diagrams/deployment-topology.en.svg)](diagrams/deployment-topology.drawio)
 
-After the installer below has created the `qb-manager` service account, create or rotate
-credentials before first public deployment. Do not reuse any token that has ever appeared in Git
-history or logs.
+The [editable Draw.io source](diagrams/deployment-topology.drawio) includes both English and
+Simplified Chinese pages. In this topology, the rclone CLI writes directly to `remote:path`; the
+FUSE mount is a separate read-side path used only for health checks and media consumers. Library
+indexing also uses the rclone CLI against `remote:path`; qb-manager does not manage the mount's
+lifecycle.
+
+## systemd manager with Docker qBittorrent
+
+From a source checkout, build and install with:
+
+```bash
+cargo build --release
+sudo ./scripts/install.sh ./target/release/qb-manager
+```
+
+From an extracted release archive, the binary is already in the archive root:
+
+```bash
+sudo ./scripts/install.sh
+```
+
+Install rclone separately when using an rclone-mounted archive library:
+
+```bash
+sudo apt-get install rclone
+```
+
+The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
+creates the starter main configuration when absent, creates the starter catalog only with a newly
+created state directory, and installs the unit. It deliberately does not start the service. On an
+upgrade it preserves ownership and modes of an existing state directory/catalog, and refuses
+symlinked or non-regular installation targets instead of following them as root.
+
+### Prepare credentials
+
+The installer has now created the `qb-manager` service account. Create or rotate credentials
+before first public deployment. Do not reuse any token that has ever appeared in Git history or
+logs.
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
@@ -30,22 +65,6 @@ sudo chmod 600 /etc/qb-manager/credentials/*
 ```
 
 Regenerate a Telegram bot token with BotFather; it cannot be rotated through this application.
-
-## systemd manager with Docker qBittorrent
-
-Build or unpack a release, then run:
-
-```bash
-cargo build --release
-sudo ./scripts/install.sh ./target/release/qb-manager
-sudo apt-get install rclone   # required only for rclone-mounted archive libraries
-```
-
-The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
-creates the starter main configuration when absent, creates the starter catalog only with a newly
-created state directory, and installs the unit. It deliberately does not start the service. On an
-upgrade it preserves ownership and modes of an existing state directory/catalog, and refuses
-symlinked or non-regular installation targets instead of following them as root.
 
 Grant the service user traversal and read/write access to only the configured download, archive,
 state, and audit locations. Group ACLs are usually preferable to changing ownership of a qB share:
@@ -96,22 +115,42 @@ libraries:
     remote_root: "cloud:Media"
     rclone_config: /etc/qb-manager/credentials/rclone.conf
     rclone_binary: /usr/bin/rclone
-    enabled: true
-    archive_enabled: true
+    # Keep a new cloud library out of routing and indexing until all checks below pass.
+    enabled: false
+    archive_enabled: false
     index_interval_secs: 3600
     transfers: 1
     checkers: 2
     multi_thread_streams: 1
 ```
 
-Ensure `/srv/rclone/cloud` is a real, healthy rclone FUSE mount before starting qb-manager. Configure
-the rclone mount unit independently and order `qb-manager.service` after it in a local systemd
-drop-in when cloud availability is required at boot. A vanished mount is treated as unavailable;
-qb-manager must not write into the exposed underlying directory.
+Ensure `/srv/rclone/cloud` is a real, healthy rclone FUSE mount before enabling `cloud-main`.
+Configure the rclone mount unit independently and order `qb-manager.service` after it in a local
+systemd drop-in when cloud availability is required at boot. A vanished mount is treated as
+unavailable; qb-manager must not write archive data into the exposed underlying directory.
 
 When rclone and qb-manager use different UIDs, configure the host mount with `--allow-other` and
 enable `user_allow_other` in `/etc/fuse.conf`; otherwise the manager/container cannot read the
 mount. Keep the mountpoint and remote credentials restricted to the intended media identities.
+
+Verify a new cloud library while it is still disabled. The first check does not write to the
+remote, although it records health locally. Then allow archive writes while the library remains
+disabled, run an explicit remote create/delete probe, and only then enable it for indexing and
+routing:
+
+```bash
+findmnt -o TARGET,FSTYPE,PROPAGATION /srv/rclone/cloud
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check cloud-main
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib edit cloud-main --archive-enabled true
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check cloud-main --write-test
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib enable cloud-main
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-main
+```
+
+`lib check <id>` checks a selected disabled entry. `--write-test` creates and removes a probe only
+when `archive_enabled` is true; keeping `enabled` false until the probe succeeds prevents the
+daemon from selecting the library. Enabling it does not make it the global target. Use one small
+canary assignment before considering `qb lib use cloud-main` or `qb lib use cloud-main --all`.
 
 Mount the hook into the qB container, for example:
 
@@ -132,6 +171,30 @@ must be able to read, rename, and remove files in that inbox.
 
 ## Operational resource bounds
 
+The example configuration is intentionally conservative for a large HDD and a small two-vCPU
+host:
+
+- `storage_profile: hdd` with `disk_io_concurrency: 1` admits one high-level disk-heavy operation;
+- `probe_concurrency: 1` and `remux_concurrency: 1` run one ffprobe/ffmpeg worker at a time;
+- `transfers: 1`, `checkers: 2`, and `multi_thread_streams: 1` upload one rclone file at a time,
+  allow two metadata checkers, and avoid multi-streaming a large file.
+
+Archive attempts themselves are awaited sequentially by the main maintenance loop. One torrent's
+detach, small-file cleanup, conditional Faststart, backend commit, verification, and source cleanup
+must either complete or return an error before the next torrent starts. A failure keeps its durable
+phase for a later retry; it does not hold the loop forever. Increasing a semaphore does not create
+a pool of concurrent archive jobs. This protects a shared HDD, but a long cross-filesystem or
+rclone attempt delays later qB refresh, hook processing, dead-torrent work, and archive jobs.
+Telegram polling and notification outbox tasks remain independent.
+
+An rclone transaction first uploads a complete payload beneath
+`remote_root/.qb-manager-staging/`, then copies it to a claimed final path. Budget close to two
+times the payload size on the remote during finalization, in addition to the retained local source.
+The staging purge occurs only after the final claim, payload checks, and completion marker succeed,
+and is best-effort; a failed purge can leave the hidden duplicate until an operator verifies and
+removes it. This temporary double-space rule is separate from rclone provider-side accounting and
+versioning overhead.
+
 Each hook import pass examines at most 1,024 directory entries and processes at most 256 `.job`
 files; one hook file must be a regular UTF-8 file no larger than 16 KiB. qBittorrent small/error
 response bodies are limited to 64 KiB and successful torrent/sync/file-list bodies to 64 MiB.
@@ -140,15 +203,14 @@ input fails that operation; valid hook backlog beyond one pass remains for later
 specific input/work bounds, not a guarantee that every daemon data structure has a fixed hard
 maximum.
 
-Monitor both the inbox `quarantine` directory and `qb jobs list`/`dead_letter`. They require
-operator review: remove quarantined files after inspection, and retry a dead-letter item only after
-fixing its cause.
+Monitor the inbox `quarantine` directory and the job counters from online `qb status`. For detailed
+`qb jobs list`/`dead_letter` inspection or retry, first stop the service because every `qb jobs`
+subcommand requires the daemon's exclusive instance lock; restart it afterward. Remove quarantined
+files only after inspection, and retry a dead-letter item only after fixing its cause.
 
-The daemon currently awaits one archive worker in its main polling loop. A long cross-filesystem or
-rclone archive delays subsequent qB refresh, hook processing, and maintenance in that process,
-although Telegram polling/outbox tasks remain independent. A single rclone command times out after
-24 hours; the durable transaction can span multiple commands and retries, so there is no 24-hour
-end-to-end job cap. A crash preserves the recorded phase for recovery.
+A single rclone command times out after 24 hours; the durable transaction can span multiple
+commands and retries, so there is no 24-hour end-to-end job cap. A crash preserves the recorded
+phase for recovery.
 
 ## Dead-torrent audit retention
 
@@ -221,7 +283,7 @@ active_library: local-main
 # cloud-main mount_path: /media/cloud
 # cloud-main remote_root: cloud:Media
 # cloud-main rclone_config: /run/credentials/rclone.conf
-# After the mount/config check passes: cloud-main enabled/archive_enabled: true
+# Keep cloud-main enabled/archive_enabled false until the mount/config/write checks pass.
 ```
 
 The Compose example mounts `/srv/media/local` read/write, imports the host's
@@ -241,6 +303,16 @@ Attach both containers to that network. Set `QB_MANAGER_UID` and `QB_MANAGER_GID
 that can access the download/local binds and read `rclone.conf`. The image runs as UID/GID `10001`
 unless Compose overrides it. The image includes the rclone CLI; the FUSE mount remains a host
 responsibility.
+
+Run the same staged cloud activation through the one-shot container before starting the daemon:
+
+```bash
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib check cloud-main
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib edit cloud-main --archive-enabled true
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib check cloud-main --write-test
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib enable cloud-main
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib refresh cloud-main
+```
 
 ## Preflight and activation
 
@@ -290,7 +362,7 @@ qb lib assign cloud-main <full-hash-or-unique-prefix>
 
 1. Read the changelog and back up config, `libraries.yaml`, and SQLite database/WAL/SHM while
    stopped.
-2. For a v1 single-library install, follow the [version 1 migration](configuration.md#migrating-config_version-1)
+2. For a v1 single-library install, follow the [version 1 migration](configuration.md#migrate-config_version-1)
    while stopped, including the ownership checks.
 3. Run the new binary's `doctor`, `lib check`, and pure dry-run against the resulting configuration.
 4. Replace the binary or image, then watch `status` and logs through one maintenance interval.

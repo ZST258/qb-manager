@@ -5,21 +5,37 @@
 SQLite 默认位于 `/var/lib/qb-manager/state.db`。数据库及其 WAL/SHM 文件应放在持久化
 本地存储；备份时先停止服务，并一起复制这些文件。
 
+[![归档恢复决策流程](diagrams/recovery-decision.zh-CN.svg)](diagrams/recovery-decision.drawio)
+
+[可编辑的 Draw.io 源文件](diagrams/recovery-decision.drawio)同时包含英文和简体中文页面。
+请把决策流程与数据库中持久化的 job 状态一起使用；目录看起来完整并不能单独构成恢复证据。
+
 ## 查看状态
+
+以下在线检查不需要守护进程的实例排它锁：
 
 ```bash
 qb status
-qb jobs list
-qb jobs list --json
 qb lib list
 qb lib assignments
 qb lib check
 ```
 
-三个 job 计数分别表示未解决的下载完成钩子、未结束归档事务和未送达 Telegram 通知。
-任务生命周期统计与此分开，并互斥分为 `downloading`、`seeding`、`archive_ready`；下载
-完成但仍在做种不等于可归档。
-下文出现的字面量 `completed` 是持久化 job 状态名，不是任务生命周期分类。
+`qb status` 的三个 job 计数分别表示未解决的下载完成钩子、未结束归档事务和未送达
+Telegram 通知。任务生命周期统计与此分开，并互斥分为 `downloading`、`seeding`、
+`archive_ready`。其中 `archive_ready` 只根据全部 qB torrent 的下载完整和上传停止状态计算，
+不检查必需标签、归档门禁、路径安全或媒体库健康，也不等于实际会归档的数量。下载完成但仍
+在做种不属于 archive-ready。下文出现的字面量 `completed` 是持久化 job 状态名，不是任务
+生命周期分类。
+
+每个 `qb jobs` 子命令都会获取与守护进程相同的实例排它锁。列出、重试或取消 job 前必须
+停止服务，并在检查路径期间保持停止：
+
+```bash
+sudo systemctl stop qb-manager
+qb jobs list
+qb jobs list --json
+```
 
 ## 下载完成钩子任务
 
@@ -42,38 +58,82 @@ qb jobs retry <钩子或通知-id>
 
 ## 归档任务
 
-正常状态为 `planned`、`detaching`、`detached`、`optimized`、`committed`、`cleaning`、
-`completed`。重试会保留当前阶段，并另外记录错误与退避时间。媒体库等待通知/健康状态
-表示选定目标在任务脱离 qB 前不可用。`needs_attention` 仅用于隔离早期预发布版本中已经
-丢失执行阶段的兼容任务，系统绝不会自动恢复它。记录还会包含媒体库 ID/类型、路由来源和 catalog revision；请用
-`qb jobs list --json` 查看。
+持久化状态机为：
 
-归档事务脱离前，`qb lib use` 或 `qb lib assign` 可以修改下载/做种任务最终使用的目标，
-但不会移动当前 qB 数据。一旦脱离，任务的后端快照和目标不可修改；此时应修复已选媒体
-库，而不是修改 catalog 试图重定向。系统不会自动回退到其它库。
+```text
+planned -> detaching -> detached -> optimized -> committed -> cleaning -> completed
+```
 
-v2 恢复会在优化和提交前、提交后，以及最终清理授权的前后重新查询 qB。若准确哈希已被
-重新加入（常见用途是做种），任务会保留源文件并等待人工复核；在 `cleaning` 中发现重新
-加入时，会先退回 `committed` 再重试。请先明确实时 qB 任务的数据所有权，不要通过编辑
-SQLite 或删除 marker 绕过此门禁。
+- `planned`：qB 仍拥有任务。job ID、源、最初 qB 文件清单和已捕获的 `codec_ok` 已固定；
+  全局路由或单任务指定变化时，只能重新规划媒体库、路由/catalog 字段、后端快照、暂存和
+  目标。
+- `detaching`：这些目标路由字段已被原子认领并冻结；随后才请求 qB 使用
+  `deleteFiles=false` 移除任务。
+- `detached`：已确认 qB 移除任务，但小文件清理和 Faststart 可能尚未完成。
+- `optimized`：本地修改已经结束；后端传输前，任务会在该状态捕获并持久化源载荷布局与
+  清理身份。
+- `committed`：最终目标已经验证，但尚未授权删除源文件。
+- `cleaning`：目标校验和 qB 实时门禁通过后，只允许删除已捕获的源条目。
+- `completed`：提交和授权清理均已持久化完成。`cancelled` 是独立的终态，由运维人员触发。
 
-人工操作前先停止服务，并记录 `qb jobs list --json` 中的三个路径：
+中断的 `detaching` job 会通过准确哈希查询 qB：哈希仍存在则退回 `planned`，且只有路由字段
+可以重新规划；哈希不存在则带着冻结目标进入 `detached`。qB 查询失败时会留在
+`detaching` 等待重试，绝不猜测结果。`qb lib use` 和 `qb lib assign` 都不会移动当前 qB 数据。
+只要 `detaching` 已成功认领路由，修改 catalog 就无法重定向该事务，也不会自动回退到其它
+媒体库；此时应修复记录中的目标。job 会记录媒体库 ID/类型、路由来源、catalog revision、
+不可变后端快照和三个路径，可在离线状态用 `qb jobs list --json` 查看。
+
+归档失败会保留当前安全阶段，并持久化 `last_error`、`attempts` 和 `next_attempt`。30、60、
+120、240、480、960、1,800 秒延迟设置的是**最早**重试资格，之后以 1,800 秒资格间隔无限
+继续。真正恢复只在启动或维护轮次执行，因此默认 300 秒轮询和前面的长串行 job 还会继续
+推迟。归档任务不会进入 `dead_letter`。`needs_attention` 仅用于隔离早期预发布版本中已经
+丢失执行阶段的兼容任务，系统绝不会自动恢复它。detach 前出现媒体库等待健康事件时，
+torrent 会留在 qB，并在后续维护轮次再次检查。
+
+只要存在仍处于优化前的 `planned`、`detaching` 或 `detached` job，就不要修改归档小文件或
+Faststart 策略。之后恢复它的进程会读取当前 `rules.min_file_size_mb` 和 `faststart.*`，但
+最初 qB 清单与创建时的 `codec_ok` 已持久化，路由重规划也不会刷新。归档清理不受
+`skip_small_files.enabled` 控制。规划后提高阈值可能绕过初次非空载荷预检，在 detach 后
+删除全部文件并卡住 job。先让这些 job 全部进入 `optimized`，或者在可取消阶段终态取消并
+永久人工接管，再修改设置。
+
+首次处理会在认领 `detaching` 前执行最后一次实时 GET；qB 确认 delete 后直接进入清理/
+Faststart，中间不再 GET。恢复路径更严格：`detached` 及之后阶段必须在下一次受保护的修改、
+提交或清理前证明准确哈希不存在。哈希被重新加入，或 qB 查询失败而无法证明不存在时，都会
+阻止推进，并在当前持久化阶段保留 job 自有载荷/证据；受阻的 `cleaning` job 会先退回
+`committed`。请先恢复 qB 可用性或明确实时任务的数据所有权，不要通过编辑 SQLite 或删除
+marker 绕过门禁。仅处于 `planned` 且 qB 条目缺失的 job 绝不会被推断为已经 detach。
+
+`archive.enabled: false` 只阻止新 job 和正常 `planned` 扫描，不会停止目标路由认领后的恢复。
+只要安全模式仍为 active，`detaching` 到 `cleaning` 都会使用冻结快照自动继续；修改媒体库
+`archive_enabled` 也只有相同的新任务/脱离前边界。如需确保进行中事务不再推进，应停止服务。
+
+保持服务停止，并记录 `qb jobs list --json` 中的三个路径：
 
 - `source`：原始受管下载路径；
 - `staging`：位于目标侧的私有暂存路径；
 - `destination`：该事务已经固定的最终目标。
 
-本地媒体库任务的常见安全情况：
+本地 job 的 staging 精确位于 `<媒体库根>/.qb-manager.part.<job-id>`，同级 claim 为
+`<媒体库根>/.qb-manager.claim.<job-id>.json`，job 所有的 staging/最终目录内包含
+`.qb-manager-archive.json`。claim 与 marker 会绑定 job ID、torrent 哈希、媒体库/revision、
+相对目标、精确路径/长度/目录布局和捕获的源清理身份；它们是所有权与布局证据，不是媒体
+内容校验和。本地 staging 与最终目标同时存在始终属于歧义状态，自动恢复会停止。
 
-- 只有 destination 存在：仅当隐藏 marker 属于该任务且完整路径/长度布局通过校验时，
-  重启才会继续；
-- 只有 staging 存在：必须有匹配的任务 claim/marker；源仍存在时可以安全清理并重建任务
-  自己的不完整暂存；
-- 只有 source 存在：重启后会继续传输；
-- source 与 destination 都存在：只有 destination marker 匹配且双方完整布局一致时才会
-  开始清理；
-- staging 与 destination 同时存在、marker/claim 缺失或不匹配、源缺失且暂存不完整，或
-  三个路径全部丢失：保留数据库和现有路径，人工调查。
+持久化阶段才是权威依据，不能只凭路径布局跳过阶段。应按顺序应用以下本地媒体库规则：
+
+- `detached` 必须仍有 source。重启后要先完成清单清理与 Faststart，并持久化进入
+  `optimized`；此阶段的 staging 或 destination 不能代替缺失的 source。
+- `optimized` 可以从 source 传输；source 存在时可重建 job 自有的不完整 staging；完整且
+  匹配的 staging 可以提交；匹配并验证通过的最终 destination 可以对账。source 与
+  destination 同时存在时，双方完整布局还必须一致。
+- `committed` 与 `cleaning` 必须有验证通过的最终 destination；只有 source 或只有 staging
+  都不能恢复这些阶段。source 仍存在时，只有其持久化身份与布局通过门禁才允许受控清理；
+  source 已缺失时，也必须先由最终 destination 证明归档已经完成。
+- `completed` 会重新校验最终 marker/布局；只要仍有 staging 就拒绝继续。
+- 任意阶段中，只要 staging 与 destination 同时存在、claim/marker 缺失或不匹配、source
+  缺失且 staging 不完整，或阶段要求的证据全部缺失，都会保留数据库和所有路径并等待人工
+  调查。
 
 固定的本地快照包含 canonical 媒体库根身份。qb-manager 不会重建丢失的根目录；挂载或根
 目录被替换后会拒绝恢复。优化完成后还会持久化源类型，并在 Unix 上记录源根及每个文件、
@@ -82,28 +142,47 @@ SQLite 或删除 marker 绕过此门禁。
 
 rclone 任务在 SQLite 中的 `staging` 与 `destination` 是配置挂载命名空间内的记账路径，
 并不是权威 rclone 远端暂存名。JSON 中的 `target_snapshot_json` 固定记录
-`remote_root`，后端会确定性派生私有远端暂存 key。服务运行时不要删除部分远端暂存树、
-认领标记或完成标记。挂载/remote 恢复后正常重启：任务会修复并重新校验暂存树；只有隐藏
-认领属于完全相同的任务时才会续传部分最终目标。最终路径没有匹配认领时属于刻意保留的
-歧义，必须人工检查；qb-manager 不会接管或清除它。
+`remote_root`，后端会确定性派生 `remote_root/.qb-manager-staging/<key>`。暂存树内匹配的
+`.qb-manager-complete.json` 会把暂存树绑定到 job 及规划器记录的 digest、文件数和总字节；
+它不包含原始路径列表。最终路径会先写入 `.qb-manager-claim.json`；只有该 claim 精确匹配
+才复制载荷，最终 `.qb-manager-complete.json` 是最后写入的提交动作。与本地事务不同，远端
+复制期间 staging 与最终载荷正常情况下会同时存在。
 
-只有最终认领与完成标记都匹配、远端路径/长度校验成功，并独立确认文件数/总字节后才允许
-清理源文件；源仍存在时，rclone 还会将其路径和长度与最终目标核对。载荷 SHA-256 标识
-规范化路径/长度布局，另一个清理 SHA-256 绑定捕获的源身份；二者都不是媒体内容哈希，低 IO
-默认无法发现长度相同的内容损坏。空目录和文件系统元数据不在云端载荷清单范围内。remote
-延迟、离线或与清单不符时，保留本地源文件
-正是预期的安全结果。逻辑提交后，best-effort 暂存 purge 失败只会留下隐藏副本并记录其
-确定性路径。停止服务、确认最终标记后可人工删除该暂存路径；有效最终归档不依赖这次清理。
+服务运行时不要删除部分远端暂存树、认领标记或完成标记。挂载/remote 恢复后正常重启：
+任务会修复并重新校验暂存树；只有隐藏认领属于完全相同的任务时才会续传部分最终目标。
+最终路径没有匹配认领时属于刻意保留的歧义，必须人工检查；qb-manager 不会接管或清除它。
 
-若要停止自动恢复，但不改变 qB 或任何路径：
+验证会随可用证据退化：
+
+- 本地源仍存在时，rclone 会把其原始相对路径/大小与暂存和最终位置比较，qb-manager 再独立
+  核对文件数/总字节；
+- 源缺失但暂存还在时，标记和聚合值会绑定 job，暂存也能与最终位置逐路径比较，但两棵树都
+  不能重新与原始清单路径列表对照；
+- 源和暂存都缺失时，只剩匹配的最终 claim/completion marker 与最终文件数/总字节。
+
+仍需清理源时，只有最终标记匹配、源到最终位置的路径/大小检查成功，且聚合值一致后才会
+授权。载荷 SHA-256 是规划器记录的规范化路径/长度 digest，不会根据远端内容重新计算；另一
+个清理 SHA-256 绑定捕获的源身份，二者都不哈希媒体字节。低 IO 默认无法发现长度相同的内容
+损坏，空目录和文件系统元数据也不在云端载荷清单范围内。remote 延迟、离线或不符合现有
+证明时，保留当前载荷/证据正是预期结果。逻辑提交后，best-effort 暂存 purge 失败只会留下
+隐藏副本并记录其确定性路径。停止服务、确认最终标记后可人工删除该暂存路径；有效最终归档
+不依赖这次清理。
+
+若要终止自动恢复并永久人工接管，但不改变 qB 或任何路径：
 
 ```bash
 qb jobs cancel <完整任务哈希>
 ```
 
-命令会打印所有固定路径，不会删除暂存或源数据。
+取消只允许用于 `planned`、`detached` 和 `optimized`。这是原子状态变更；如果 worker 已进入
+`detaching`、`committed` 或 `cleaning`，取消会安全失败。`detaching` 的结果必须先与 qB
+实时状态协调；`committed` 和 `cleaning` 已跨过目标提交边界，必须继续承担校验/清理职责。
+其它终态或兼容状态也不能取消。命令会打印所有固定路径，不修改 qB，也不删除任何文件。
+取消 `detached` 或 `optimized` 后，任何已经部分清理/重封装的源和暂存路径都由运维人员
+接管，qb-manager 不再自动协调它们。`cancelled` 是终态，不是暂停：当前没有归档 job 的
+resume/retry CLI，正常扫描也不会重启该归档记录，包括相同哈希被取消的 `planned` job。
 
-## 媒体库目录故障
+## 媒体库 catalog 故障
 
 catalog 默认为 `/var/lib/qb-manager/libraries.yaml`，锁文件位于旁边。catalog 与 SQLite
 状态都应位于持久化本地存储，并把 `libraries.yaml` 纳入备份。无效手工编辑会整体拒绝，

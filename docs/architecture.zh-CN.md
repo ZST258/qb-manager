@@ -2,110 +2,194 @@
 
 简体中文 · [English](architecture.md)
 
+`qb-manager` 是一个围绕持久化 SQLite 日志构建的单进程 Rust 服务。下列图表描述当前 v2
+格式的实现边界与失败语义；Rust library crate 属于内部边界，并不承诺稳定公共 API。
+
+![qb-manager 四层系统架构](diagrams/system-architecture.zh-CN.svg)
+
+[可编辑 Draw.io 源文件](diagrams/system-architecture.drawio)
+
 ## 运行模型
 
-`qb-manager` 使用单进程和一个持久化 SQLite 数据库。网络轮询与 Telegram callback
-异步执行；阻塞文件操作和媒体任务会进行限流，并在适当位置移出异步执行器。
+系统分为接口与外部系统、运行时编排、领域工作流、持久化与归档后端四层。qBittorrent 状态
+通过 Web API 增量同步或可选的 Docker 完成钩子 inbox 进入系统；媒体库定义来自
+`libraries.yaml`；任务、重试、操作、观察记录和通知 outbox 保存在 SQLite WAL 中。本地归档
+使用文件系统操作，云归档则直接通过 rclone CLI 写入，而不是通过 FUSE 挂载写入。
 
-```mermaid
-flowchart LR
-    QB[qBittorrent Web API] --> SNAP[增量快照]
-    HOOK[qB Docker 下载完成钩子] --> INBOX[原子 inbox]
-    INBOX --> HOOKS[钩子导入]
-    HOOKS --> DB[(SQLite WAL)]
-    SNAP --> CORE[维护流水线]
-    DB --> CORE
-    CAT[libraries.yaml] --> ROUTE[媒体库注册表 / 路由]
-    ROUTE --> CORE
-    CORE --> ARCH[归档事务]
-    ARCH --> LOCAL[本地文件系统]
-    ARCH --> RCLONE[rclone CLI / remote]
-    CORE --> MEDIA[编码 / 重复 / 小文件]
-    CORE --> OUTBOX[通知 outbox]
-    OUTBOX --> TG[Telegram HTML]
-    TG --> ACTIONS[Telegram 操作]
-    ACTIONS --> DB
-    ACTIONS --> QB
-```
-
-qB 快照默认每 15 秒增量刷新，完整维护每五分钟运行一次。下载完成钩子可立即唤醒轻量路径。
-Telegram 长轮询使用独立任务和通道，因此慢盘操作不会阻塞 callback 的即时确认。
+qB 快照通常每 15 秒刷新一次，完整维护通常每五分钟执行一次。完成钩子可唤醒轻量处理，
+但它只是分析提示，不是归档授权。Telegram `getUpdates` 与 outbox 发送运行在独立任务中。
+callback 会先确认，再通过有界通道交给主循环执行业务操作；因此长时间归档可能延迟操作本身，
+但轮询和已入队通知发送仍可继续。
 
 ## 模块边界
 
 | 模块 | 职责 |
 | --- | --- |
-| `config` | 严格的带版本配置、凭据、路径映射和安全开关 |
-| `library` | 严格 catalog、加锁原子更新，以及本地/rclone 后端定义 |
+| `config` | 严格的带版本 schema、凭据文件、Docker 路径映射和安全门禁 |
+| `library` | 已校验 catalog、加锁原子更新和本地/rclone 后端定义 |
 | `qb` | qBittorrent Web API v2，以及 qB 4.x/5.x 兼容 |
-| `snapshot` | 原子应用 qB 增量同步差异 |
-| `hooks` | 原子 inbox 监听、校验、导入和隔离 |
-| `state` | SQLite 迁移、实例锁、重试、outbox、观察、确认和归档任务 |
-| `archive` | 路由快照、清单捕获、脱离 qB、后端传输、提交和恢复 |
-| `notify` | 本地化、已转义的 HTML 卡片和 Telegram 传输 |
-| `telegram_actions` | 授权、二次确认状态机和删除前实时复核 |
-| `codec` / `faststart` | 有界媒体探测和可选无转码封装优化 |
-| `dup` / `search` / `code` | 逐媒体库缓存索引、编号规范化、重复检测和 CLI 搜索 |
-| `dead` | 连续异常信号判断和审计记录 |
-| `skip_small` | 对受管任务执行 qB 文件优先级过滤 |
+| `snapshot` | 以全有或全无方式应用 qB 增量同步差异 |
+| `hooks` | 原子 inbox 监听、校验、SQLite 导入、重试和隔离 |
+| `state` | SQLite 迁移、实例锁、重试、outbox、观察、操作、指定和归档任务 |
+| `archive` | 资格、路由认领、不可变任务状态、脱离、优化、后端提交和清理 |
+| `archive_backend` | rclone 暂存、claim/完成标记、校验和有界子进程执行 |
+| `notify` / `telegram_actions` | 本地化转义 HTML、传输、授权、确认和破坏性操作实时复核 |
+| `codec` / `faststart` | 有界媒体探测和可选的无转码重封装 |
+| `dup` / `search` / `code` | 逐媒体库索引、编号规范化、重复检测和 CLI 搜索 |
+| `dead` / `skip_small` | 连续死种信号判断和下载期间的 qB 优先级过滤 |
 
-二进制 crate 负责 CLI 和维护流水线编排，可复用行为位于库模块中。Rust 库只是实现边界，
-当前不承诺稳定公共 API。
+二进制 crate 负责 CLI 与守护进程编排。各模块将策略、外部适配器和持久化状态分离，使每个
+边界都能独立编写文档和测试。
 
 ## 媒体库路由
 
-v2 主配置指向独立维护的 `libraries.yaml`。CLI 写入会获取排它锁，并用
-`write + fsync + rename` 替换通过校验的 catalog，读取方不会看到半份更新。每个目录项有
-稳定 ID，以及 `local` 或 `rclone_mount` 后端。手工替换无效时，运行时重载会继续使用上次
-通过校验的快照。
+![媒体库路由与不可变脱离边界](diagrams/library-routing.zh-CN.svg)
 
-路由首先检查当前单任务指定，否则使用 `active_library`。`qb lib use` 会修改全部未单独
-指定的下载/做种任务最终归档位置，但不移动其实时 qB 数据。普通切换保留指定；
-`use --all` 递增 assignment epoch，让旧指定原子失效。脱离 qB 一旦开始，任务会固定保存
-媒体库 ID、catalog revision/digest、后端、路由来源和目标；后续目录修改不能重定向正在
-进行的事务。
+[可编辑 Draw.io 源文件](diagrams/library-routing.drawio)
 
-健康检查关闭失败。选定库离线、只读、禁用，或 rclone 挂载不再是真实挂载时，任务会
-留在 qB 并等待归档，不会自动回退到其它媒体库。
+v2 主配置指向独立维护的 `libraries.yaml`。CLI 写入方获取 catalog 排它锁，校验完整替换内容，
+再以 `write + fsync + rename` 发布；手工替换无效时，运行时重载会继续使用上次有效快照。
+每个条目有稳定 ID，以及 `local` 或 `rclone_mount` 后端。
 
-## 归档事务
+路由首先使用当前 epoch 的单任务指定，否则使用 `active_library`：
 
-只有下载完成且 qB 已停止做种的任务才能归档。下载完成不等于 `archive_ready`：仍在上传
-的任务属于 `seeding`。实时任务必须具有所有管理标签，规范化后的内容路径必须严格位于
-`download_dir` 内部。
+- `qb lib use <id>` 修改全局默认，并保留当前单任务指定。
+- `qb lib use <id> --all` 修改默认、递增 `assignment_epoch`，使旧指定失效。
+- `qb lib assign <id> <torrent...>` 在当前 epoch 写入单任务覆盖。
 
-1. 解析并检查媒体库健康状态，再从 qB 获取准确文件清单。
-2. 选择全新目标；冲突时失败或添加后缀，绝不合并。
-3. 持久化固定路由/后端快照、源、目标、暂存、清单和 `planned` 状态。
-4. preflight 前重新读取并校验准确实时哈希、标签、可归档状态和源路径；真正脱离前立即
-   再做一次相同的实时校验。然后以 CAS 将 `planned` 改为 `detaching`，用
-   `deleteFiles=false` 从 qB 脱离并写入 `detached`。
-5. 只有当前长度仍与 qB 清单一致时才删除配置的小文件；可选执行 faststart；写入
-   `optimized`。传输前持久化优化后源的类型、canonical 根、路径/长度布局，以及 Unix
-   上根、文件、目录各自的 device+inode。
-6. 本地后端先确认现存 canonical 媒体库根仍与固定快照中的 device/inode 一致；绑定任务的
-   隐藏 claim 会记录完整“相对路径+长度”布局（包括目录）。同文件系统使用重命名；跨文件
-   系统先检查空间，再复制、校验并同步到目标侧暂存。
-7. rclone 后端以保守并发上传到任务唯一的远端暂存并校验文件树/长度；随后用绑定任务的
-   隐藏标记认领最终目录，以 remote-to-remote 复制载荷（不复制任何标记），校验已认领的
-   最终载荷，最后才写入最终完成标记。复制中断后，只有最终认领属于同一个固定任务时才
-   会续传；无认领或认领不匹配的部分目标会关闭失败。
-8. 选定后端证明最终 marker/布局后，以 CAS 将 `optimized` 改为 `committed`；再次确认源
-   完整后 CAS 到 `cleaning`，只删除清单拥有的条目，最后 CAS 到 `completed`。
+这些命令不会移动 qB 实时数据，也不会迁移已经归档的媒体。已持久化的 `planned` job 仍可
+重新选择路由，但不会整体重建：单任务指定、活动媒体库、路由来源或 catalog digest 变化时，
+只更新媒体库、路由/catalog 字段、后端快照、暂存和目标。job ID、源、最初 qB 文件清单和已
+捕获的 `codec_ok` 不会刷新；实时 content path 变化会阻止 detach。因此原子的
+`planned → detaching` 认领是**目标路由**冻结点。在 catalog 锁内，SQLite immediate 事务会
+确认路由与 job 仍一致，再写入 `detaching`；从这个 CAS 起所有目标字段不可变，其它 job 字段
+则从创建时就已经固定。
 
-启动恢复会检查持久化的本地/远端快照并拒绝歧义状态。本地暂存只有随机 claim 属于同一
-任务时才能安全重建；源缺失时绝不提交未完整验证的暂存。`cleaning` 恢复只会继续删除持久
-化清单内路径、长度和固定身份仍匹配的条目；源条目被替换，或出现新增文件/目录时都会停止。
-中断的 rclone 上传复用持久化暂存 key。无法证明后端完成时保留源，绝不猜测合并。
+可用性行为取决于这个边界：
 
-脱离后，v2 的优化、提交和清理边界都要求准确哈希仍不存在于 qB。若同一哈希被重新加入
-做种，恢复会保留源文件并等待；已经进入 `cleaning` 的任务会在重试前退回 `committed`。
-这样旧归档日志就不能修改已由新 qB 会话接管的数据。
+- 脱离前，禁用、只读、不健康、不可写或无效的 rclone 目标都会被安全拒绝。torrent 继续留在
+  qB 中，并且不会自动选择其它媒体库。
+- 从 `detaching` 开始，任务不会再跟随后续路由变化，也不会回退。它只重试已捕获的后端，
+  并保留仍能证明属于该任务的源、暂存、目标和标记证据。
 
-低 IO 云端证明核对相对路径和长度（`rclone check --size-only`），并独立核对文件数与总
-字节。标记中的载荷清单 SHA-256 是规范化“路径+长度”布局哈希，另一个清理 SHA-256 会绑定
-捕获的源身份；二者都不是媒体内容哈希，因此 size-only 校验无法发现长度相同的内容损坏。
-空目录和文件系统元数据不在云端载荷清单中，云归档后端不会保留它们。
+## 持久化归档事务
+
+![持久化归档事务与安全门禁](diagrams/archive-transaction.zh-CN.svg)
+
+[可编辑 Draw.io 源文件](diagrams/archive-transaction.drawio)
+
+torrent 只有在下载完整、具备所有必需标签、规范化映射后的内容路径严格位于
+`download_dir` 内、qB 报告 `stoppedUP`（qB 5.x）或 `pausedUP`（qB 4.x），且文件清单中
+至少有一个优先级不为 `0`、大小不低于小文件阈值的文件时，才有归档资格。`uploading`、
+`stalledUP`、`forcedUP`、`queuedUP` 和 `checkingUP` 都属于做种状态，不是归档完成。
+
+持久化状态路径为：
+
+```text
+planned → detaching → detached → optimized → committed → cleaning → completed
+```
+
+事务按以下步骤执行：
+
+1. 解析选定媒体库，检查启用状态/健康和目标冲突，捕获准确 qB 文件清单，要求至少存在一个
+   会保留且优先级不为 `0` 的文件，再持久化 `planned`。冲突策略可以失败或选择后缀，但绝不
+   合并目录树。
+2. 预检前校验实时哈希、管理标签、停止做种状态和源路径，执行后端专属预检，再在最后安全点
+   重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB，并记录
+   `detached`。
+3. 仅在路径、类型、大小和身份校验后，删除清单中低于 `rules.min_file_size_mb` 的文件并移除
+   空目录；随后执行条件式 Faststart，并记录 `optimized`。
+4. 持久化捕获优化后布局与清理身份，提交前要求 qB 中不存在准确哈希，再执行固定的本地或
+   rclone 后端。
+5. 目标得到持久化证明后记录 `committed`，再次校验目标、重复准确 qB 不存在检查，认领
+   `cleaning`，只删除授权的源条目，最后记录 `completed`。
+
+归档时的小文件删除独立于 `skip_small_files.enabled`。该开关只控制下载期间把 qB 文件优先级
+设为零。detach 前，如果清单中没有任何大小不低于 `rules.min_file_size_mb` 且优先级不为 `0`
+的文件，系统会拒绝归档并把 torrent 留在 qB；如需归档清理保留所有文件，应把阈值设为 `0`。
+Faststart 仅在
+`enabled`、`on_archive` 和持久化 `codec_ok` 门禁均为真，且配置扩展名需要 moov 位置、轨道
+映射或时间戳处理时运行（`only_if_needed: false` 也会强制处理）。启用编码检查时，只有 `ok`
+结果会打开该任务门禁；禁用编码检查则会让它为真。Faststart 使用 stream copy，不会转码。默认
+`map_primary_av_only: true` 时，任何重封装都只映射第一条视频和可选的第一条音频，因此字幕、
+额外音视频轨、封面和附件都可能被丢弃。单文件失败时保留原文件；除非
+`fail_archive_on_error` 为真，否则任务继续归档。
+
+### qB 实时检查与恢复
+
+正常首次处理会在 detach 认领前立即执行最后一次实时 GET。成功收到 detach 响应后，会直接
+进入小文件清理/Faststart；detach 响应与首次优化之间不会额外 GET。delete 响应前的查询
+失败会让 torrent 保持 attached，且不会执行归档文件系统修改。恢复路径有意采用不同行为：
+
+- 中断于 `detaching` 的任务会查询 qB：哈希仍存在则退回 `planned`，不存在才进入
+  `detached`。仅处于 `planned` 且 qB 条目缺失的任务绝不会被推断为已经脱离。
+- 被恢复流程选中的持久化 `detached` job 必须先证明准确哈希不存在，才能恢复优化；
+  `optimized`、`committed` 和 `cleaning` 边界也必须在提交或源清理前通过成功的实时 GET 证明
+  哈希不存在。哈希存在或查询失败都会阻止下一阶段。
+- 如果同一哈希被重新加入，系统会保留当前仍属于该 job 的载荷与证据。恢复的 `cleaning`
+  job 无法证明哈希不存在时，会先退回 `committed` 再重试。
+
+脱离后的失败会保留准确阶段，并在最高 30 分钟的指数延迟后获得下一次重试资格，次数没有
+上限；实际尝试发生在启动或之后的维护轮次，还可能被其它串行任务推迟。任务不会重新选路。
+运维取消仅限 `planned`、`detached` 和 `optimized`，这些阶段可以安全停止，不会假装部分
+提交已经完成。
+
+### 本地后端
+
+任务会绑定规范化媒体库根、优化后的“路径+长度”布局，以及可用时的 Unix device/inode
+身份。任务专属 claim 与内部/最终标记可防止系统接管无关的暂存或目标目录树。
+
+同一文件系统上，源会被重命名到任务暂存，再把暂存重命名为最终目标。因此原源路径通常在
+提交期间已经消失；后续源清理通常只是通过校验的空操作，并不是第二次删除完整源目录树。
+跨文件系统时，qb-manager 会检查空间、复制到目标侧暂存、同步并校验目录树，再把暂存重命名
+到最终目标；只有通过 committed/实时 qB 门禁后，才删除仍存在且属于清单的源。
+
+本地标记包含完整的相对路径/长度和目录布局，并把它绑定到捕获的清理身份；它不会计算媒体
+字节哈希，因此无法证明同长度内容未损坏。
+
+### rclone 后端
+
+云端数据通过 rclone CLI 直接写入捕获的 remote。配置的挂载点只用于挂载健康检查和媒体
+访问；搜索与重复索引同样通过 rclone CLI 读取媒体库当前配置的 `remote_root`。后端上传到
+任务唯一暂存，以 `rclone check --size-only` 比较源与暂存，核对聚合文件数/字节数，创建不可变最终
+claim，把暂存复制到最终远端路径，校验暂存/最终目标（源仍存在时还会再次与源比较），最后
+才写完成标记。提交后的暂存清理属于 best effort。
+
+恢复证据消失时，校验强度会变化：
+
+- 本地源仍存在时，源到暂存、源到最终位置的 size-only 检查会比较原始相对路径和长度，并
+  独立核对聚合文件数/字节数。
+- 本地源一旦缺失，无论暂存是否还在，针对原始清单的证明都只剩匹配的 job 标记与远端聚合
+  文件数/字节数。剩余暂存仍可在远端复制时与最终位置逐路径比较，但紧凑标记只保存规划器
+  清单 digest，不包含原始路径列表，因此这不属于针对原始清单的逐路径校验。
+
+任何云端证明都不计算媒体内容哈希。同长度内容变化可能通过 size-only 校验；空目录和文件
+系统元数据不会保留；单条 rclone 命令超时也不是整个事务的总时限。
+
+## 低 IO 串行边界
+
+![低 IO 串行边界](diagrams/low-io-serialization.zh-CN.svg)
+
+[可编辑 Draw.io 源文件](diagrams/low-io-serialization.drawio)
+
+主维护循环遍历快照，并等待每个完整归档事务返回。系统没有 torrent 归档 worker 池：任务 A
+返回后任务 B 才会开始。快照使用 `HashMap` 保存，所以同时满足资格的任务不保证 FIFO，也不
+保证按创建时间排序。`disk_io_concurrency` 会限制重任务，但仅调高它不会创建 torrent 级并行。
+
+单个 torrent 内，`remux_concurrency` 控制 Faststart 文件 worker，HDD 默认值为一。单个
+rclone 事务内，媒体库的 `transfers`、`checkers` 和 `multi_thread_streams` 控制 rclone，
+默认分别为 `1`、`2`、`1`。因此默认策略优先保证机械盘负载可预测，而不是最大吞吐量。
+
+长时间 rclone 或跨文件系统事务会延迟主循环内后续快照刷新、Hook 处理、死种检查、Telegram
+操作执行和后续归档。Telegram 轮询、交付前的 callback 确认和持久化 outbox 发送属于独立
+任务。归档阶段可跨崩溃持久恢复，因此这是可用性限制，而不是事务边界丢失。
+
+其它低 IO 边界包括：带全量刷新回退的 qB 增量同步、逐媒体库缓存索引、批次限制前的 codec
+缓存命中检查、磁盘/探测信号量、ffprobe/remux 截止时间、有界 rclone stdout/stderr 捕获，
+以及使用 1 MiB 缓冲和 `fsync` 的目标侧跨文件系统暂存复制。
+
+对于 2 vCPU、6 GiB 内存、机械盘服务器，建议先保持 `disk_io_concurrency`、
+`probe_concurrency` 和 `remux_concurrency` 都为 `1`，有测量数据后再修改。
 
 ## Telegram 破坏性操作状态机
 
@@ -121,45 +205,23 @@ stateDiagram-v2
     executing --> interrupted: 进程重启
 ```
 
-`interrupted` 不会自动重放。虽然 qB 删除 API 具有一定幂等性，但进程无法证明崩溃前
-哪些副作用已经生效，因此必须由运维人员重新检查实时状态。
-
-## 低 IO 性能策略
-
-- HDD 重任务默认并发为 1。
-- qB 增量同步避免每次获取完整列表；增量失败时才回退完整刷新。
-- 五分钟完整维护与 15 秒轻量同步分离。
-- 每个媒体库有独立缓存索引和刷新周期（本地默认 30 分钟，rclone 默认 60 分钟）；离线
-  库保留最后完整快照并标记为 `stale`。
-- codec 候选只包含管理标签；在 32 项批次限制前先跳过缓存，并同时受磁盘和探测信号量
-  限制。
-- `ffprobe` 默认硬超时 120 秒；copy-remux 针对 HDD 的默认上限为六小时。
-- 同文件系统归档使用重命名；跨文件系统使用 1 MiB 缓冲、目标侧暂存、长度检查和
-  `fsync`。
-
-当前守护进程只有一个归档 worker，主轮询循环会等待它返回。因此较长的 rclone 或跨盘
-事务会推迟该守护进程后续的 qB 快照刷新、钩子处理和维护；Telegram 轮询和 outbox 发送
-仍独立运行。每条 rclone 子命令的超时为 24 小时，但一个事务可能包含多条命令和多次
-重试，所以 24 小时不是整个任务的总上限。归档阶段会持久化并可在崩溃后恢复；这是已知
-可用性限制，不代表事务状态会丢失。
-
-对于 2 vCPU、6 GiB 内存、机械盘服务器，建议先保持 `disk_io_concurrency`、
-`probe_concurrency`、`remux_concurrency` 均为 `1`，有测量数据后再调整。
+`interrupted` 不会自动重放。虽然 qB 删除 API 具有幂等性，但进程无法证明崩溃前哪些副作用
+已经生效，因此必须由运维人员重新检查实时状态。
 
 ## 可靠性不变量
 
-- 即使单项功能已启用，observe 模式仍禁止修改。
-- active 模式不能使用空管理标签列表。
-- 未知配置字段会直接报错。
-- 每个状态数据库只能由一个运行实例持锁。
-- hook 文件只有在导入 SQLite 后才删除。
-- Telegram 成功返回后才标记通知已送达。
-- 死种信号必须持续整个阈值；进度、剩余量或状态恢复会开启新一轮计时。
-- Telegram 动态值进入 HTML 前必须转义。
-- Telegram 传输为本地化媒体库/归档卡片明确选择 HTML parse mode。
-- 删除媒体库只清除 catalog/缓存元数据，绝不删除媒体路径或远端对象。
-- 选定媒体库不可用时绝不隐式回退或删除源文件。
+- 即使单项功能已启用，observe 模式仍保持最高约束；active 模式不能加载空的必需标签列表。
+- 未知配置字段会报错，凭据文件/环境变量解析集中处理，每个状态数据库只能由一个实例持锁。
+- Hook 文件只有在导入 SQLite 后才删除；Telegram 成功返回后才标记通知已送达。
+- 死种信号必须持续完整阈值；进度、剩余量或状态恢复会开启新的异常周期。
+- Telegram 动态值进入 HTML 前必须转义；破坏性 callback 要求配置用户，并实时复核 qB、
+  标签、路径和审计状态。
+- 删除媒体库条目只清除 catalog/缓存元数据，绝不会删除本地媒体或远端对象。
+- 脱离前，选定媒体库不可用不会导致回退或源变更；脱离后，只重试不可变的选定后端，失败
+  不能授权删除源。
+- 本地与远端提交都要求匹配的任务所有权证据；有歧义或归属不同的部分目标会被安全拒绝，
+  绝不合并。
 - 任何破坏性 callback 都不会直接调用 `remove_dir_all`。
-- 归档清理假设 qB 脱离后没有对抗性进程竞速替换源路径。正常并发变更会通过类型、长度和
-  device/inode 检查阻断，但最后一次元数据检查到 unlink 的系统调用窗口不是抵御恶意 rename
+- 源清理假设最后检查后没有对抗性进程竞速替换路径。正常并发变更会通过类型、长度、路径和
+  可用时的 device/inode 检查阻断，但最后一次元数据检查到 unlink 的窗口不是抵御恶意 rename
   的安全边界。

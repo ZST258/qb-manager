@@ -2,7 +2,24 @@
 
 简体中文 · [English](configuration.md)
 
-请生成当前配置结构，不要直接沿用旧配置：
+qb-manager v2 有意把管理员配置、可变媒体库路由和运行状态分开：
+
+| 来源 | 用途 | 常规写入者 |
+|---|---|---|
+| `config.yaml` | qB 连接、安全门、功能策略和运行限制 | 管理员 |
+| `libraries.yaml` | 本地/rclone 媒体库和全局路由 | `qb lib ...` |
+| `state.db` | 单任务指定、归档阶段、索引、钩子和通知 outbox | qb-manager |
+
+生成的当前结构使用 `config_version: 2`。主配置和媒体库 catalog 中的未知字段都会被拒绝，
+因此拼错的安全选项不会被悄悄忽略。可复制参考以
+[config.example.yaml](../config.example.yaml) 和
+[libraries.example.yaml](../libraries.example.yaml) 为准；每次修改后都要运行 `doctor`。
+
+## 创建或迁移配置
+
+### 创建新的 v2 配置
+
+请生成两个文件，不要直接复制旧版本配置：
 
 ```bash
 sudo install -d -m 0750 -o qb-manager -g qb-manager /var/lib/qb-manager
@@ -14,16 +31,14 @@ sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
 sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
 ```
 
-`init` 会同时创建两个文件，并在任一文件已存在时拒绝覆盖。不指定 `--catalog-output` 时，
-本地配置会在旁边创建 `libraries.yaml`；`/etc/qb-manager/config.yaml` 默认使用上面显示的
-持久化路径。
+`init` 会在任一输出已存在时拒绝覆盖。不指定 `--catalog-output` 时，非系统配置会在旁边
+创建 `libraries.yaml`；`/etc/qb-manager/config.yaml` 默认使用
+`/var/lib/qb-manager/libraries.yaml`。省略 `config_version` 并不是启用 v2 的捷径：兼容解析器
+会把它视为 v1，因此要求存在 `paths.dest_dir`。
 
-当前 `config_version` 为 `2`。主配置和媒体库目录中的未知字段都会报错，避免拼写错误
-悄悄绕过安全控制。每次修改后都应运行 `doctor`。
+### 迁移 config_version 1
 
-## 从 config_version 1 迁移
-
-v1 只使用一个 `paths.dest_dir`。旧服务仍运行时可以先预览，实际迁移前必须停止它：
+v1 只有一个 `paths.dest_dir`。旧服务运行时可以先预览，实际写入前必须停止服务：
 
 ```bash
 sudo qb --config /etc/qb-manager/config.yaml lib migrate --dry-run
@@ -35,31 +50,18 @@ sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
 sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
 ```
 
-迁移会根据 `paths.dest_dir` 创建 `local-main` 目录项，把媒体库目录写到
-`libraries.catalog_file`，将原主配置备份为 `config.yaml.v1.bak`，移除 `dest_dir`，再原子
-替换为 v2 主配置。它不会移动媒体、修改 qB 路径或启用归档。已有持久化归档任务仍使用
-其固定的旧目标。其它 `qb lib` 修改命令都要求 v2。显式所有权命令让主配置继续由 root
-管理并允许组读取，同时让独立 catalog 可由服务 CLI 写入。
+迁移会根据 `paths.dest_dir` 创建已启用的 `local-main`，写入指定 catalog，保存
+`config.yaml.v1.bak`，移除 `dest_dir`，再原子替换主配置。它不会移动媒体、修改 qB 路径或
+启用归档。已有持久化任务继续使用已捕获的旧目标。`migrate --dry-run` 不写任何文件，并
+刻意省略主 YAML 正文，避免旧内联凭据进入日志或终端历史。
 
-`migrate --dry-run` 只打印版本/路径摘要和生成的 catalog，并刻意省略主配置正文，避免旧
-配置中的内联 API key、密码或 Telegram token 泄露到终端回滚区或采集日志。它不会写入
-主配置、catalog 或备份。
+比 v1 更早的配置应另行生成 v2 文件，再逐项复制值。临时别名 `daemon` -> `runtime`、
+`notify` -> `notifications` 不会完成完整迁移。请把内联秘密移入文件，恢复必需标签，配置
+原子完成钩子，并在启用前用 observe 模式验证。
 
-比 v1 更早的配置应另行生成当前文件，再逐项复制值。临时别名 `daemon` → `runtime`、
-`notify` → `notifications` 只用于安全地以 observe 模式启动，并不等于完整启用迁移。
+## 凭据与 qBittorrent 端点
 
-- 把所有内联 qB/Telegram 秘密移入凭据文件；曾提交过的值必须轮换。
-- 明确添加 `config_version`、`instance`、`safety`、`archive`、`hooks`、`organizer`。
-- 旧的 `daemon.dry_run: false` **不会**启用 v2；`safety.mode` 仍默认 `observe`。
-- 归档不再沿用隐式旧行为；只在 dry-run 审核后设置 `archive.enabled`。
-- 激活前先给目标任务添加必需标签。
-- 用原子 inbox 的 `on-finished.sh` 替换旧队列脚本。
-
-对比 `doctor` 和 `run --once --dry-run` 输出期间，保持旧服务停止。
-
-## 凭据
-
-不要把秘密写进 YAML 或命令行，使用权限私有的文件：
+不要把秘密放入 YAML 或命令行参数：
 
 ```yaml
 qbittorrent:
@@ -74,20 +76,24 @@ notifications:
     chat_id: "-1001234567890"
 ```
 
-文件应由服务用户拥有，权限为 `0600`。qBittorrent 4.x 可使用 `auth.username` 和
-`auth.password_file`。秘密管理器还可使用环境变量：
+凭据文件应仅允许服务读取（`0600`）。qBittorrent 4.x 可以改用 `auth.username` 和
+`auth.password_file`。通过环境变量接入秘密管理器时可设置：
 
 - `QB_MANAGER_QB_API_KEY`
 - `QB_MANAGER_QB_PASSWORD`
 - `QB_MANAGER_TELEGRAM_BOT_TOKEN`
 
-0.1 迁移期仍兼容内联 `api_key`、`username`、`password` 和 Telegram `bot_token`，但不
-建议使用。程序不会打印秘密值。
+非空环境变量优先于对应凭据文件。兼容期仍可解析旧内联 `api_key`、`username`、
+`password` 和 Telegram `bot_token`，但应移除；如果曾经提交，还应轮换。qb-manager 不会
+打印解析后的秘密值。
 
-## 路径与 Docker 映射
+`qbittorrent.endpoint` 必须是带主机的绝对 HTTP(S) URL。用户信息、query 和 fragment
+都会被拒绝；请让 qB 仅监听私有接口，或使用 TLS 和网络访问控制保护连接。
 
-`paths.download_dir` 是管理器看到的下载根目录；媒体目标位于独立媒体库目录。qB 可能
-返回容器内不同路径，可用最长前缀 `path_map` 转换：
+## 受管路径与安全边界
+
+`paths.download_dir` 是 qb-manager 看到的下载根。如果 qB 在 Docker 内运行，用最长匹配
+前缀转换容器路径：
 
 ```yaml
 paths:
@@ -98,15 +104,25 @@ paths:
 
 libraries:
   catalog_file: /var/lib/qb-manager/libraries.yaml
+
+safety:
+  mode: observe                 # observe | active
+  required_tags: [qb-manager]
 ```
 
-如果管理器本身也在容器内，`to` 应写管理器容器内的路径。破坏性路径规范化后必须是
-`download_dir` 的严格子路径；根目录本身、相似前缀目录和符号链接逃逸都会被拒绝。
+如果 qb-manager 也位于容器内，`to` 应填写它在自身容器中看到的路径。执行破坏性操作前，
+映射后的内容路径必须规范化为 `download_dir` 的严格子路径；根目录本身、相似前缀的相邻
+目录、不存在的路径和符号链接逃逸都会被拒绝。
 
-## 媒体库目录与路由
+实时任务必须具备 `required_tags` 中的每个值。active 模式拒绝空标签列表。
+`safety.mode: observe` 是常规只读门；兼容/紧急开关 `runtime.dry_run: true` 即使在
+`safety.mode: active` 下也会强制 observe 行为。
 
-媒体库目录与 `config.yaml` 分离，因此 CLI 可以原子更新路由，而主配置继续保持只读。
-完整双后端参考见 [libraries.example.yaml](../libraries.example.yaml)：
+## 媒体库 catalog 与路由
+
+### Catalog 结构与生命周期
+
+独立 catalog 让 CLI 路由修改可以加锁并原子替换，而无需让主配置变为可写：
 
 ```yaml
 catalog_version: 1
@@ -138,24 +154,26 @@ libraries:
     multi_thread_streams: 1
 ```
 
-媒体库 ID 是稳定的小写 slug。根路径必须是非根的绝对路径，不能与 `download_dir` 或
-其它媒体库重叠。`enabled` 控制是否参与管理，`archive_enabled` 控制能否接受新归档；
-活动库必须同时启用两项。CLI 更新时会递增 revision；守护进程或另一个 CLI 正在写入时，
-不要手工降低 revision 或编辑文件。
+媒体库 ID 是稳定的小写 slug。每个根必须是非根绝对路径；不能与 `download_dir` 或其它
+媒体库重叠。`enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。活动库必须
+同时启用两项。每次 CLI 修改都会递增 `revision`；`use --all` 还会递增
+`assignment_epoch`。
 
-参考云库默认禁用，因此新的纯本地安装不会依赖占位挂载。检查成功后再明确启用两项：
+示例云库默认禁用。先让挂载和凭据可用，再明确启用两种角色：
 
 ```bash
 qb lib check cloud-main
+qb lib check cloud-main --write-test
 qb lib edit cloud-main --archive-enabled true
 qb lib enable cloud-main
 ```
 
-也支持手工管理 catalog：先停止守护进程并确认没有 `qb lib` 写入者，编辑文件并递增
-`revision`，重启前运行 `qb lib check`。日常修改建议使用 CLI，因为它会获取 catalog
-锁并执行原子替换。
+只允许在守护进程和所有 `qb lib` 写入者停止后手工修改。递增 `revision`，使用
+`qb lib check` 验证，再重启。日常操作应优先使用 CLI。
 
-完整 CLI 如下：
+### 媒体库 CLI
+
+`qb library` 是 `qb lib` 的别名。完整命令面如下：
 
 ```bash
 qb lib list [--json]
@@ -179,77 +197,82 @@ qb lib refresh [<id>]
 qb lib migrate [--dry-run]
 ```
 
-`qb library` 是 `qb lib` 的别名。`use <id>` 修改当前和未来所有未单独指定任务的最终归档
-目标，并保留单任务指定。`use <id> --all` 修改全局目标，同时原子失效全部已有指定。
-`assign` 可用完整哈希或无歧义哈希前缀一次处理一个或多个实时任务。`unassign` 使用同样
-的选择器，也可以在任务离开 qB 后解析其持久化指定。
+`disable` 和 `delete` 会拒绝活动库、有生效单任务指定的库，以及有未结束归档 job 的库。
+未结束 job 指向某个库时，也不能修改本地根或 rclone `mount_path`（`--path`）、
+`remote_root`（`--remote`）和 `rclone_config`。CLI 仍允许修改 rclone binary/并发值和
+`archive_enabled`，但已经进入 `detaching` 或之后阶段的 job 会继续使用冻结快照，不采用
+新值。`delete` 只删除 catalog 和缓存状态，绝不删除媒体。
 
-这些命令不会移动任务当前的下载/做种数据。归档计划建立时才解析路由；任务从 qB 脱离
-后，其媒体库、catalog revision、后端参数和目标路径都会固定，以便崩溃恢复。选定媒体库
-离线、只读或禁用时，任务会保留源文件并等待；qb-manager 绝不会悄悄回退到其它媒体库。
+### 路由优先级与 detaching 冻结点
 
-`disable` 和 `delete` 会拒绝活动库，以及被单任务指定或未结束归档引用的库。`delete`
-只移除目录项和缓存元数据，绝不删除媒体。仍有未结束任务时也不能修改库路径或 remote。
+[![媒体库路由与冻结边界](diagrams/library-routing.zh-CN.svg)](diagrams/library-routing.drawio)
+
+可编辑源文件：[library-routing.drawio](diagrams/library-routing.drawio)
+
+路由优先级为“生效的单任务指定” -> `active_library`：
+
+| 命令 | 影响的任务 | 已有单任务指定 | 现有数据 |
+|---|---|---|---|
+| `qb lib use <id>` | 当前及未来没有单独指定的任务 | 保留 | 不移动 |
+| `qb lib use <id> --all` | 当前及未来所有仍可重新路由的任务 | 通过新 epoch 原子失效 | 不移动 |
+| `qb lib assign <id> <hash...>` | 只影响选中的实时任务 | 在当前 epoch 创建/替换 | 不移动 |
+| `qb lib unassign <hash...>` | 选中的实时或持久化指定 | 删除，改用全局路由 | 不移动 |
+
+切换路由绝不会迁移当前下载/做种文件，也不会搬迁已经完成的归档。`planned` job 仍附着在
+qB 上；路由变化时，只会重新规划其媒体库、路由/catalog 字段、后端快照、暂存和目标。job
+ID、源、最初 qB 文件清单和已捕获的 `codec_ok` 不会刷新；实时 content path 变化会阻止
+detach。就在从 qB 删除之前，qb-manager 会锁定 catalog、重新解析路由，并原子认领 job 的
+`detaching` 阶段。从该认领成功起，目标字段会被冻结以供崩溃恢复；越过此边界后的切换不能
+改变目标。如果恢复确认中断的 detach 从未生效，并把 job 退回 `planned`，也只有这些路由
+字段重新变得可规划。
+
+选定媒体库不可用时绝不隐式回退。detach 之前，torrent 会继续留在 qB 等待；从
+`detaching` 开始，冻结 job 会保留当前仍属于它的载荷与证据，并重试已选后端。
 
 ### rclone 挂载媒体库
 
 `rclone_mount` 有意区分两个位置：
 
-- `mount_path` 是已挂载的文件系统，供媒体消费者和存活检查使用；
-- `remote_root` 是归档写入时交给 rclone CLI 的 `remote:path`。
+- `mount_path` 是由外部监督器维护的现有 FUSE 挂载，用于存活检查和媒体访问；
+- `remote_root` 是索引和归档写入时由 rclone CLI 直接使用的命名 `remote:path`。
 
-搜索与重复索引也会在确认挂载存活后，对 `remote_root` 使用 `rclone lsjson`。这样既避免
-遍历缓慢的 FUSE 目录树，也不会把已断开的挂载误判为健康媒体库。
+qb-manager 不负责挂载或卸载 FUSE。请使用 systemd、Docker 或其它监督器管理；容器部署
+需要合适的 bind propagation。rclone 配置必须允许服务读取，并建议以只读方式挂载。
+程序拒绝 inline rclone backend，因为其 URL 类值可能包含凭据。qb-manager 可以检查挂载
+类型和 remote 连通性，但无法证明两个独立配置的路径确实指向同一个账号。
 
-`remote_root` 必须引用已配置的命名 remote（例如 `cloud:Media`）。程序会拒绝 inline
-rclone backend，因为其 URL 类值可能包含凭据，不能进入 catalog、SQLite、日志或
-Telegram。
+搜索和重复索引会先确认挂载存活，再对 `remote_root` 使用 `rclone lsjson`，避免递归遍历
+缓慢的 FUSE。CLI 直接归档成功后，内容可能要等独立管理的挂载缓存刷新才会在
+`mount_path` 中出现。
 
-qb-manager 不负责挂载或卸载 FUSE。请用 systemd、Docker 或其它监督服务维护挂载；容器
-部署还要用 bind propagation 传入挂载/卸载事件。服务需要读取 rclone 配置，但应让该
-文件保持只读且权限私有。
+## 启用与归档资格
 
-`mount_path` 必须展示 `remote_root`（或其配置的父路径）；进程可以验证 FUSE 类型与
-remote 连通性，但无法证明两个独立配置的路径确实指向同一账号。
+按以下顺序启用：
 
-云归档使用保守的 rclone worker：先上传到任务唯一的隐藏暂存路径并校验路径/长度，在
-空的最终路径写入绑定任务的隐藏认领标记，再以 remote-to-remote 复制载荷并排除两个保留
-标记。最终载荷校验成功后，最后才写入完成标记。部分最终目标只有在认领标记与同一个固定
-任务匹配时才会续传；没有认领或认领不同会被视为冲突并保留本地源。提交已经验证后，清理
-暂存会先重新验证绑定任务的暂存标记，其余属于 best-effort：瞬时 purge 失败可能留下安全
-的隐藏副本，并输出路径供操作员清理，但不会让有效最终归档失效。
+1. 保持 `safety.mode: observe`，并关闭破坏性功能的 `enabled`。
+2. 配置凭据、路径、一个健康的活动库和 Docker 完成钩子。
+3. 运行 `qb doctor`，再运行 `qb run --once --dry-run`。
+4. 只给应由 qb-manager 管理的任务添加全部 `required_tags`。
+5. 每次只开启一项功能，再审查一次 dry-run，最后切换到 `active`。
 
-HDD 默认有意使用 `rclone check --size-only`：标记中的载荷清单 SHA-256 哈希规范化相对
-路径/长度，而不是媒体字节；另一个清理 SHA-256 会绑定捕获的源根和路径身份，但同样不是
-媒体内容哈希。独立最终证明由该布局、文件数和总字节组成；这样避免第二次完整读取媒体，
-但无法发现已有对象中“长度相同、内容不同”的损坏。云归档也不会保留空目录和文件系统
-元数据。针对低 IO 双核主机，`transfers`、`checkers`、`multi_thread_streams` 默认分别为
-`1`、`2`、`1`。
+实时 detach 前检查必须同时满足以下归档条件：
 
-远端 CLI 是提交结果的权威来源。归档成功后，内容可能要等 rclone 目录缓存周期结束才会在
-`mount_path` 出现；该宿主机挂载的缓存调优或刷新需要独立处理。
+- `archive.enabled: true`、active 模式和全部必需标签；
+- `progress >= 1.0` 且 `amount_left <= 0`；
+- qB 5.x 状态为 `stoppedUP`，或 qB 4.x 别名 `pausedUP`；
+- 内容路径规范化后严格位于 `download_dir` 下；
+- 选定媒体库已启用、允许归档、健康且可写；
+- qB 清单中至少有一个优先级不为 `0`、大小不低于 `rules.min_file_size_mb` 的文件。
 
-## 范围与启用
+`uploading`、`stalledUP`、`forcedUP`、`queuedUP` 和检查状态都不具备归档资格。分享率/时间
+做种策略由 qB 管理；只有 qB 停止做种后 qb-manager 才会归档。
 
-```yaml
-safety:
-  mode: observe       # observe | active
-  required_tags: [qb-manager]
-```
+`archive.enabled: false` 和媒体库的 `archive_enabled: false` 只限制新 job 及 detach 前的
+`planned` 处理，并不是进行中事务的暂停开关。只要安全模式仍为 active，已经进入
+`detaching`、`detached`、`optimized`、`committed` 或 `cleaning` 的 job 就会使用冻结后端
+快照继续恢复。人工介入前必须停止服务；有限的终态取消操作见[恢复说明](recovery.zh-CN.md)。
 
-实时 qB 任务必须包含所有必需标签。active 模式下空标签列表属于无效配置。
-`runtime.dry_run: true` 是兼容/紧急只读开关，也会强制 observe；日常使用请配置
-`safety.mode`。
-
-建议启用顺序：
-
-1. 保持 `observe`，所有功能的 `enabled` 为 false。
-2. 配好路径、凭据和 Docker 钩子。
-3. 运行 `doctor`，再运行 `run --once --dry-run`。
-4. 只给目标任务添加 `qb-manager` 标签。
-5. 每次只开启一个功能，再审查 dry-run，最后才设置 `mode: active`。
-
-## 运行与低 IO 调优
+## 运行与低 IO 执行模型
 
 ```yaml
 runtime:
@@ -263,49 +286,37 @@ runtime:
   remux_concurrency: 1
 ```
 
-- `sync_interval_secs`：qB 增量刷新和钩子兜底周期。
-- `poll_interval_secs`：完整维护周期。
-- `storage_profile`：控制兼容/默认对账周期和探测批次；v2 每个媒体库可单独设置
-  `index_interval_secs`（本地默认 30 分钟，rclone 默认 60 分钟）。
-- `disk_io_concurrency`：索引、探测、归档共享的全局磁盘重任务许可数。
-- `probe_concurrency`：在磁盘限制内并发运行的 ffprobe 数。
-- `remux_concurrency`：一次 faststart 目录内的文件并发数。机械盘保持 `1`。
+[![低 IO 串行与并发边界](diagrams/low-io-serialization.zh-CN.svg)](diagrams/low-io-serialization.drawio)
 
-状态数据库有单实例锁。`job_dir` 仅用于导入 0.1 之前的 JSON 队列和日志；所有新任务都
-使用 SQLite。旧版平面队列最多导入 1 MiB、4,096 个非空哈希；单个旧版事件文件上限为
-16 KiB。
+可编辑源文件：[low-io-serialization.drawio](diagrams/low-io-serialization.drawio)
 
-当前单归档 worker 会被守护进程主轮询循环等待，因此较长的 rclone 或跨盘事务可能推迟
-后续 qB 刷新、钩子导入和维护；Telegram 轮询与 outbox 发送独立运行。每条 rclone
-子命令的超时为 24 小时，但一个事务可能使用多条命令并多次重试，所以这不是整个归档
-任务的 24 小时总上限。持久化阶段可在崩溃后恢复。
+- `sync_interval_secs` 控制 qB 增量同步和钩子兜底周期。
+- `poll_interval_secs` 控制完整维护、恢复和归档扫描周期。
+- `storage_profile` 选择 HDD/SSD 探测批次（32/128）和旧版索引缓存周期。v2 媒体库改用
+  各自的 `index_interval_secs`（本地默认 1800，rclone 默认 3600）。
+- `disk_io_concurrency` 是归档和编码探测路径（以及旧版媒体库扫描）共享的许可数；它不是
+  归档 worker 数量。
+- `probe_concurrency` 限制一个探测批次和磁盘许可内的并发 ffprobe 进程。
+- `remux_concurrency` 限制当前这一个 Faststart 目录树内并行处理的文件数。
 
-## 下载完成钩子
+归档尝试在 torrent 级严格串行：主维护循环会等待一个任务的 detach、清理、Faststart、
+提交、验证和源清理，直到该次尝试完成或返回错误，之后才会开始下一个。失败 job 会保留
+持久化阶段等待之后重试，不会无限占住主循环。提高 `disk_io_concurrency` **不会**创建跨
+torrent 归档 worker。多个同时具备资格的任务也不保证 FIFO 顺序，因此自动化不能依赖
+添加时间。
 
-```yaml
-hooks:
-  finished:
-    enabled: true
-    inbox_dir: /srv/qbittorrent/downloads/.qb-manager/inbox
-    max_attempts: 12
-```
+在当前这一个 torrent 内，`remux_concurrency > 1` 可以启动多个 ffmpeg 进程；一条 rclone
+命令也可以使用对应媒体库的内部传输并发。机械盘和双核 CPU 建议三个 runtime 值都保持
+`1`，rclone 使用下文的 `1/2/1`。
 
-`inbox_dir` 必须与 qB 容器钩子指向同一个共享目录。相对路径会在 `download_dir` 下解析。
-每轮导入最多查看 1,024 个目录项、处理 256 个 `.job` 文件，并且只接受不超过 16 KiB 的
-UTF-8 普通文件。这些是单轮限制，不是积压总上限；其余有效事件会在后续轮次处理。
+较长的跨文件系统或云事务会推迟之后的 qB 同步、钩子处理、死种工作和归档任务。
+Telegram update polling 和持久化通知 outbox 独立运行。每条 rclone 子进程有 24 小时
+截止时间，但一个事务会调用多条命令并可重试，因此这不是整个任务的 24 小时上限。新
+持久化工作使用 SQLite；`job_dir` 仅用于兼容导入。状态数据库会强制单运行实例。
 
-无效事件会移入 `quarantine`；超过重试次数后可通过 `qb jobs list` 查看 `dead_letter`。
-二者都不会被盲目重放或视为正常成功：请检查并删除隔离文件，只在修复原因后显式重试
-死信任务。
+## 归档变换与目标策略
 
-## 内部 HTTP 响应上限
-
-qBittorrent 登录、版本、修改操作和错误响应体上限为 64 KiB；成功的任务列表、增量同步、
-单哈希任务和文件列表响应体上限为 64 MiB。Telegram 普通 API 响应体上限为 256 KiB，
-`getUpdates` 上限为 4 MiB。超限会让该请求失败，而不是继续缓冲。这些只是特定 HTTP/导入
-工作量边界，并不表示所有运行时或持久化集合都有固定硬上限。
-
-## 归档与整理
+### 整理与冲突行为
 
 ```yaml
 archive:
@@ -314,42 +325,68 @@ archive:
 
 organizer:
   strategy: original_name    # original_name | media_code
+
+rules:
+  min_file_size_mb: 128
+  video_exts: [.mp4, .mkv, .avi, .wmv, .ts]
+  code_strip_patterns: []
 ```
 
-`original_name` 适用于通用场景；`media_code` 使用内置编号提取器。`suffix` 会选择新的带
-编号目录，两种策略都不会合并已有内容。
+`original_name` 适用于通用场景；`media_code` 会在应用可选的 `code_strip_patterns` 正则后
+使用内置编号提取器。`fail` 拒绝已有目标；`suffix` 选择新的带编号目录。两种模式都不会
+覆盖或合并已有媒体。`rules.video_exts` 控制媒体发现；扩展名会规范化为带点的小写形式。
 
-`rules.min_file_size_mb` 同时控制可选的 qB 优先级过滤和归档时基于准确清单的清理。
-`rules.video_exts` 控制媒体发现。`rules.code_strip_patterns` 是编号提取前额外清除的正则。
+实际事务如下：
 
-## 媒体预设与检查
+```text
+捕获不可变 qB 文件清单
+  -> 认领 detaching 路由
+  -> qB deleteFiles=false
+  -> 基于清单的小文件清理
+  -> 条件式 Faststart
+  -> 本地/rclone 提交与验证
+  -> 确认同一哈希仍不在 qB 中
+  -> 由清单授权的源清理
+```
+
+成功收到 delete 响应前，任何 qB 查询失败都会让 torrent 保持 attached，且不执行归档文件
+系统修改。收到响应后，首次处理会直接进入清理和 Faststart，中间不再额外 GET。恢复的
+`detached` 及之后阶段必须在下一受保护阶段前证明准确哈希不存在；哈希存在或查询失败都会
+保留持久化阶段和当前 job 自有载荷/证据，受阻的 `cleaning` job 还会退回 `committed`。
+
+失败会用 30 秒起、最高 30 分钟的指数延迟设置 `next_attempt` 最早重试时间。真正的重试只在
+启动或之后的维护轮次执行，还会被默认 300 秒轮询或其它串行归档尝试推迟。只有目标证明
+成功，并且最后一次实时 qB 查询确认同一哈希没有被重新加入后，才会授权删除源文件。
+
+### 小文件行为
+
+`rules.min_file_size_mb` 有两个独立效果，但只有一个效果带可选开关：
+
+1. `skip_small_files.enabled: true` 时，符合条件的未完成下载会把小于阈值的清单文件设为
+   qB priority `0`。这是下载期 qB 设置，不会删除文件系统路径。
+2. 每次 active 归档都会在 qB detach 后删除捕获清单中小于阈值的文件，无论
+   `skip_small_files.enabled` 是 true 还是 false。这里**没有独立的归档清理开关**。
+
+首次规划新 job 时，系统会在持久化前要求 qB 清单至少包含一个大小不低于阈值、且优先级不为
+`0` 的文件；否则会拒绝归档，并把 torrent 留在 qB。
+
+清理时，不安全的清单相对路径、负数 size 或缺失路径会跳过，不删除该条目。若现存目标是
+符号链接/特殊文件、大小不符、逃出已验证根，或在两次检查之间身份发生变化，job 会中止并
+停在持久化 `detached` 阶段。随后会移除空目录。这条规则通常会删除字幕、NFO、图片和
+sample，不只是垃圾文件。如果归档时必须保留所有小文件，请设置
+`rules.min_file_size_mb: 0`。
+
+任何 job 仍处于优化前的 `planned`、`detaching` 或 `detached` 时，都不要修改
+`rules.min_file_size_mb` 或 `faststart.*`。恢复 job 会读取当前进程的设置，但最初 qB 清单和
+创建时捕获的 `codec_ok` 已持久化，路由重规划也不会刷新它们。规划后调高阈值可能绕过最初
+的非空载荷预检，在 detach 后删空全部文件，使 job 无法优化或提交。
+
+### 编码门与 Faststart 行为
 
 ```yaml
 media:
   preset: none               # none | jellyfin_edge | custom
-```
 
-`jellyfin_edge` 会应用项目测试过的 H.264/HEVC、常见音频、MP4/MKV Direct Play 配置和
-faststart 扩展名，但不会自动启用功能。需要手工修改列表时选择 `custom`。
-
-```yaml
-codec_check:
-  enabled: false
-  allowed_video_codecs: [h264, hevc]
-  allowed_audio_codecs: [aac, mp3, ac3, eac3, opus, flac]
-  allowed_containers: [mp4, m4v, mov, mkv]
-  require_audio: true
-  ffprobe_path: ffprobe
-  timeout_secs: 120
-  state_file: /var/lib/qb-manager/codec-alerts.json
-  scan_completed_in_daemon: true
-```
-
-守护进程只探测下载完成且有管理标签的任务。兼容字段名 `scan_completed_in_daemon` 表示
-“下载完成”，其中可以包括仍属于 `seeding` 的任务；它不会让任务成为 `archive_ready`。
-检查键包含任务和媒体配置，内容未变化时不会重复探测。
-
-```yaml
 faststart:
   enabled: false
   on_archive: true
@@ -364,31 +401,116 @@ faststart:
   fail_archive_on_error: false
 ```
 
-faststart 只复制流、不重新编码，并且只在任务脱离 qB 后运行。替换前会验证临时输出。
-当 `fail_archive_on_error: false` 时，原媒体会保留，归档仍可继续。
+归档 Faststart 仅在 `faststart.enabled && faststart.on_archive && codec_ok` 时运行。创建 job
+时如果编码检查关闭，捕获的 `codec_ok` 为 true；如果开启，只有当时的 `ok` 报告会被捕获为
+true。不兼容、无媒体或探测失败不会阻止归档本身，但会跳过 Faststart。路由重规划不会刷新
+该持久化门禁。`jellyfin_edge` 会提供经过测试的 codec/container 和 Faststart 扩展名列表，
+但不会自动开启任何功能。
 
-## 重复与小文件
+Faststart 在 detach 和小文件清理后执行。它使用流复制（`-c copy`），写入同目录临时
+文件，验证后原子替换原文件；绝不会修改正在做种的文件。只有配置扩展名属于候选。
+
+`only_if_needed: true` 只控制“`moov` 是否已经位于文件头”的判定；它**不代表**文件头
+已有 `moov` 时一定完全跳过。轨道映射或非零时间戳仍可能触发 remux。
+`map_primary_av_only: true` 时，只要触发 remux，就只映射第一个视频和可选的第一个音频。
+额外音视频、字幕、封面、附件和数据流都可能丢失。如需保留所有流，请设为 `false`，并在
+active 部署前用代表性媒体测试。
+
+单文件失败会保留该文件原件，并删除其临时输出。`fail_archive_on_error: false` 时仍会
+处理其它文件并继续归档；设为 `true` 时，目录树汇总发现失败后会在提交前停止归档。两种
+设置都不会恢复已经删除的小文件，也不会回滚已经成功 remux 的媒体；Faststart 是按文件
+部分提交的优化。每个并发 remux 还可能需要接近一份源文件大小的额外本地空间。
+
+### Rclone 并发、验证与空间
+
+对单条 rclone 归档命令：
+
+- `transfers` 是 rclone 可同时传输的文件数；
+- `checkers` 是元数据/检查并发数；
+- `multi_thread_streams` 是单个符合条件的大文件传输内部的流数。
+
+针对低 IO 双核主机，默认值分别为 `1`、`2`、`1`。它们只作用于当前运行的一个 torrent，
+不会绕过 torrent 级串行。因此多文件云任务在 `transfers: 1` 下每次只上传一个文件，最多
+两个元数据检查可以重叠，单个大文件只使用一个流。
+
+云提交会先把优化后的源上传到任务唯一隐藏暂存树并验证，在空最终路径建立任务绑定的
+claim，将暂存内容 remote-to-remote 复制到最终位置，验证最终内容，最后才写 completion
+marker。最终复制期间，暂存和最终位置在远端可能占用接近**两整份载荷**，同时本地源仍会
+保留；远端配额必须按这个峰值规划。提交后的暂存 purge 属于 best effort；清理失败时，
+隐藏副本会一直保留，直到管理员删除日志报告的任务自有路径。
+
+上传、暂存到最终复制和验证都会有意使用 `--size-only`，但证明强度取决于剩余证据：
+
+- 本地源仍存在时，源到暂存、源到最终位置的检查会比较原始相对路径/大小，并独立核对
+  文件数/总字节；
+- 源缺失但暂存仍存在时，匹配标记与聚合文件数/字节会绑定该事务，暂存也能与最终位置逐路径
+  比较，但不能把暂存当前路径列表重新与原始清单对照；
+- 源和暂存都缺失时，恢复只剩 job 绑定的最终 claim/completion marker 与最终聚合文件数/
+  字节。
+
+marker 中的清单 SHA-256 是规划器记录的规范化路径/长度元数据摘要；qb-manager 不会根据
+远端内容重新计算。云端检查都不哈希媒体字节，因此无法发现长度不变的内容损坏。空目录和
+文件系统元数据不会保留。
+
+## 完成钩子与有界输入
 
 ```yaml
+hooks:
+  finished:
+    enabled: true
+    inbox_dir: /srv/qbittorrent/downloads/.qb-manager/inbox
+    max_attempts: 12
+```
+
+`inbox_dir` 必须是管理器看到的、与 qB 容器钩子相同的共享目录；相对路径会在
+`download_dir` 下解析。完成事件只会加速检查，不会绕过做种策略或归档资格。
+
+每轮导入最多检查 1,024 个目录项并处理 256 个 `.job` 文件。事件必须是不超过 16 KiB 的
+UTF-8 普通文件。无效输入进入 `quarantine`；用尽重试的事件会在 `qb jobs list` 中显示为
+`dead_letter`。请检查并删除隔离文件，只在修复原因后重试死信。所有 `qb jobs` 命令都需要
+守护进程的实例排它锁，因此执行前必须停止服务。
+
+兼容导入把旧平面队列限制为 1 MiB 和 4,096 个非空哈希，旧事件限制为 16 KiB。qB
+登录/版本/修改/错误响应正文上限为 64 KiB；成功任务列表、同步响应、单任务响应和文件列表
+为 64 MiB。Telegram 普通响应上限为 256 KiB，`getUpdates` 为 4 MiB。超限响应会失败，
+不会被无限缓冲。
+
+## 媒体检查、重复与索引
+
+```yaml
+codec_check:
+  enabled: false
+  allowed_video_codecs: [h264, avc, hevc, h265]
+  allowed_audio_codecs: [aac, mp3, ac3, eac3, opus, flac]
+  allowed_containers: [mp4, m4v, mov, mkv]
+  require_audio: true
+  ffprobe_path: ffprobe
+  timeout_secs: 120
+  state_file: /var/lib/qb-manager/codec-alerts.json
+  scan_completed_in_daemon: true
+  queue_file: /srv/qbittorrent/downloads/.codec-check-queue
+
 dup_check:
   enabled: false
+  state_file: /var/lib/qb-manager/dup-alerts.json
+  queue_file: /srv/qbittorrent/downloads/.dup-check-queue
   scan_new_in_daemon: true
   new_torrent_scan_secs: 300
   check_library: true
   check_qb: true
-  state_file: /var/lib/qb-manager/dup-alerts.json
 
 skip_small_files:
   enabled: false
 ```
 
-后台路径都只处理有管理标签的任务。每个启用媒体库分别维护包含顶层条目的重复/搜索
-索引。媒体库离线时保留最后一次完整快照并标记为 `stale`，不完整刷新绝不会被解释成
-“没有重复”。可用 `qb lib refresh [<id>]`、`qb find ... --source library` 以及
-`qb status [--json]` 的媒体库部分查看新鲜度；`qb lib check` 执行实时健康检查。任务统计
-互斥分为 `downloading`、`seeding` 和 `archive_ready`：下载 100% 后只要仍在上传就属于
-`seeding`，只有进入 `stoppedUP`/`pausedUP` 才属于 `archive_ready`。小文件
-功能只通过 qB 把优先级设为 0，不直接删除路径。
+守护进程编码扫描要求下载完成且带管理标签；“下载完成”仍可能处于做种状态，不代表具备
+归档资格。结果会绑定任务和媒体策略，因此内容未变化时不会重复探测。`queue_file` 字段仅
+用于兼容导入；新的 Docker 部署应使用原子 hook inbox。
+
+每个已启用媒体库都有顶层搜索/重复缓存索引。本地默认每 1,800 秒刷新，rclone 默认每
+3,600 秒刷新。刷新失败会保留上一个完整快照并标记为 `stale`，绝不会被解释成空媒体库。
+可用 `qb lib refresh [<id>]`、`qb find ... --source library` 和 `qb status [--json]` 检查；
+`qb lib check` 执行实时健康检查。
 
 ## 死种
 
@@ -402,14 +524,13 @@ dead_torrent:
   audit_log: /var/log/qb-manager/dead-torrents.jsonl
 ```
 
-首次观察到异常时开始计时；进度、剩余量或状态恢复会重置。观察间隔超过
-`max(2 * poll_interval_secs, 60)` 时也会重新开始一轮，因为此时无法证明信号连续。建议
-使用 `telegram_confirm`。`auto_delete` 仍要求 active、管理标签、规范路径检查、最后一次
-实时规则/标签/哈希复核和成功审计。
+计时从第一次连续异常样本开始。进度、剩余字节或状态恢复会重置；采样间隔超过
+`max(2 * poll_interval_secs, 60)` 也会重新开始计时。推荐 `telegram_confirm`。
+`auto_delete` 仍然要求 active 模式、管理标签、规范路径检查、最后一次实时规则/标签/哈希
+复核以及持久化审计写入成功。
 
-JSONL 审计会记录 magnet URI、tracker URL、任务名和路径；magnet/tracker 值可能包含私有
-站点 passkey。Unix 上新建审计文件权限为 `0600`，但仍须限制备份和保留范围，并配置日志
-轮转；参见部署文档。
+JSONL 审计包含 magnet URI、tracker URL、名称和路径。magnet/tracker 可能包含私有站点
+passkey。Unix 新文件权限为 `0600`，但备份、保留策略和日志轮转也必须限制访问。
 
 ## Telegram 通知
 
@@ -435,6 +556,25 @@ notifications:
   poll_error_threshold: 3
 ```
 
-active 模式下，只要可能显示破坏性按钮，空 `allowed_user_ids` 就会被拒绝。这里必须填写
-Telegram 数字用户 ID，而不是用户名。所有消息都明确使用 Telegram HTML parse mode，
-并转义每个动态值。媒体库等待/恢复、远端校验失败和归档完成沿用同一套本地化 HTML 卡片。
+当 active 行为可能显示破坏性 Telegram 按钮时，空 `allowed_user_ids` 会被拒绝。必须使用
+Telegram 数字用户 ID，而不是用户名。`telegram_confirm` 要求通知和 `dead_torrent` 事件
+同时启用。所有外发消息都明确使用 Telegram HTML parse mode，并转义动态值；
+`message_thread_id` 可指定 forum topic。
+
+## 验证清单
+
+配置或 catalog 变更后运行：
+
+```bash
+sudo qb --config /etc/qb-manager/config.yaml doctor
+sudo qb --config /etc/qb-manager/config.yaml lib list
+sudo qb --config /etc/qb-manager/config.yaml lib check
+sudo qb --config /etc/qb-manager/config.yaml run --once --dry-run
+sudo qb --config /etc/qb-manager/config.yaml status
+```
+
+对于云媒体库，在路由任务之前额外运行 `qb lib check <id> --write-test`。`qb status` 中的
+`archive_ready` 只是全部 qB torrent 基于下载完整与上传停止状态得到的生命周期计数；它不
+检查标签、功能开关、路径或媒体库健康，也不等于实际会归档的数量。把 `safety.mode` 改成
+`active` 前，应把它与严格 dry-run、选定路由、assignment epoch、stale 索引、本地/远端
+剩余空间、小文件阈值和 Faststart 流策略一起复核。

@@ -2,62 +2,87 @@
 
 简体中文 · [English](README.md)
 
-`qb-manager` 是一个以安全为先、面向大容量低速硬盘的 qBittorrent 归档管理器。它可以
-监控 qBittorrent 4.x/5.x、接收 Docker 容器内的下载完成钩子，并跨本地与 rclone 挂载
-媒体库，以受限、可恢复的方式执行归档、媒体检查、重复检测和死种处理。
+`qb-manager` 是一个以安全为先的 qBittorrent 4.x/5.x 归档编排器。它面向大容量机械盘和
+低 IO 服务器，可以跨本地与 rclone 后端媒体库执行可恢复的归档流程，同时避免干扰正在
+进行的做种。
 
-默认配置只观察、不修改。只有服务处于 `active` 模式，并且实时任务包含
-`safety.required_tags` 中的全部标签（默认是 `qb-manager`）时，才允许修改。
+新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
+`safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-## 设计目标
+## 系统总览
 
-- 保持机械盘和低 IO 存储流畅：增量 API 同步、默认只允许一个 HDD 重任务、缓存媒体库
-  索引、限制探测批次和并发。
-- 让归档可恢复：SQLite WAL 状态、准确的 qB 文件清单、同文件系统原子重命名、跨文件
-  系统暂存复制，以及启动时对账恢复。
-- 在多个本地或 rclone 挂载媒体库间路由归档，并提供全局目标与持久化单任务覆盖；目标
-  不可用时关闭失败，不会悄悄改投其它媒体库。
-- 让删除可审核：转义后的 Telegram HTML 卡片、用户白名单、即时 callback ACK、五分钟
-  二次确认，以及执行前重新读取实时任务。
-- 可靠适配 Docker 钩子：qB 容器只向共享 inbox 原子写入一个事件文件；管理器先导入
-  SQLite，成功后才删除事件文件。
+![qb-manager 系统架构](docs/diagrams/system-architecture.zh-CN.svg)
 
-## 安全模型
+[打开可编辑的 Draw.io 源文件](docs/diagrams/system-architecture.drawio)
 
-新安装默认不允许修改 qBittorrent 或文件：
+- 通过 Web API v2 增量同步 qBittorrent，并在边界统一 qB 4.x 和 5.x 的状态名称。
+- 守护进程协调媒体库路由、归档恢复、媒体分析、重复检查、死种观察和 Telegram 通知。
+- SQLite WAL 持久化钩子、归档任务、重试、操作以及通知投递状态。
+- 本地库使用文件系统事务；`rclone_mount` 库使用挂载点提供媒体访问和健康检查，但通过
+  rclone CLI 建立索引并写入归档。
 
-1. `safety.mode` 默认为 `observe`。
-2. 归档、死种、编码、重复、小文件过滤和 faststart 默认全部关闭。
-3. 启用后，每次修改仍要求实时任务具备所有管理标签。
-4. Telegram 不会直接递归删除本地目录。它会重新读取任务、校验标签和规范化路径，再
-   调用 qBittorrent 删除 API。
-5. 目标目录冲突默认失败，绝不合并目录。
-6. 死种删除必须先成功写入审计记录。
+默认 HDD 配置一次只允许一个重型磁盘操作。媒体库索引会缓存，媒体探测有明确上限，
+每个归档阶段都可以在进程重启后恢复。
 
-完整不变量和故障模型见[架构说明](docs/architecture.zh-CN.md)。
+## 安全与归档语义
+
+任务只有同时满足以下全部条件才可以归档：
+
+1. 下载完整（`progress >= 1.0` 且 `amount_left <= 0`）。
+2. qBittorrent 已停止做种：qB 5.x 为 `stoppedUP`，qB 4.x 为 `pausedUP`。
+3. 实时任务具备全部管理标签。
+4. 规范化并映射后的内容路径严格位于 `paths.download_dir` 内。
+5. 选中的媒体库已启用、允许归档、健康并且可写。
+6. qB 文件清单中至少有一个优先级不为 `0`、且大小不低于 `rules.min_file_size_mb` 的文件。
+
+`uploading`、`stalledUP`、`forcedUP`、`queuedUP` 和 `checkingUP` 都是做种状态，不是归档
+完成状态。Docker 下载完成钩子不会改变这条规则。
+
+启用归档及相关优化后，事务流程为：
+
+```text
+校验 → 从 qB 脱离（deleteFiles=false）→ 按清单清理小文件
+     → 条件式 Faststart → 暂存并验证 → 提交 → 验证后清理源文件
+```
+
+需要特别留意的破坏性配置：
+
+- `rules.min_file_size_mb` 始终控制归档阶段按精确清单删除文件。独立的
+  `skip_small_files.enabled` 只控制下载期间的 qB 优先级过滤。把
+  `rules.min_file_size_mb` 设为 `0` 才会在归档时保留所有文件。如果捕获的清单中没有任何
+  大小达到阈值且优先级不为 `0` 的文件，系统会在 detach 前拒绝归档，并把 torrent 留在 qB。
+- 只有 `faststart.enabled`、`faststart.on_archive` 和编码门禁都通过时，Faststart 才会在
+  脱离后运行；如果启用了编码检查，兼容性结果必须为 `ok`。
+- Faststart 默认只处理 MP4/M4V/MOV，使用流复制而不是转码。启用
+  `map_primary_av_only: true` 时，重封装只保留主视频和主音频；额外音轨、字幕、封面和
+  附件可能被丢弃。
+- 目标冲突默认失败，绝不合并目录。detach 前选中的媒体库不可用时，torrent 会继续留在
+  qB；从 `detaching` 开始，job 会保留当前仍属于它的载荷与证据，并重试已捕获的后端。
+  qb-manager 绝不会静默回退到其它媒体库。
+
+事务不变量和并发模型见[架构说明](docs/architecture.zh-CN.md)。
 
 ## 快速开始
 
-要求：Linux、支持 Web API v2 的 qBittorrent；媒体功能还需要 `ffprobe`/`ffmpeg`。
-云归档还需要 rclone 和一个由宿主机维护的现有 rclone 挂载。发布包支持 Linux x86_64
-和 aarch64；容器镜像已包含 rclone。
+要求：Linux、qBittorrent Web API v2；媒体功能可选依赖 `ffprobe`/`ffmpeg`。云归档还需要
+rclone 和由宿主机维护的现有挂载。发布包支持 Linux x86_64 与 aarch64；容器镜像已包含
+rclone。
 
 ```bash
-# 创建权限私有、仅观察的配置；不会覆盖已有文件。
+# 创建权限私有、仅观察的配置和 catalog；不会覆盖已有文件。
 qb-manager init --output ./config.yaml --language zh-cn
 
-# init 还会创建 ./libraries.yaml。先编辑其中的初始本地库，再修改 config.yaml
-# 中的 endpoint、宿主机路径、path_map 和凭据文件路径。
+# 先修改 endpoint、宿主机路径、path_map、凭据和初始媒体库。
 qb-manager --config ./config.yaml doctor
 
-# 纯只读计划：不创建 SQLite、不导入钩子、不发 Telegram，也不产生任何写操作。
+# 严格只读：不写入 qB、SQLite、钩子、Telegram 或文件系统。
 qb-manager --config ./config.yaml run --once --dry-run
 
 qb-manager --config ./config.yaml status
 qb-manager --config ./config.yaml run
 ```
 
-安装脚本还会创建简短命令 `qb`：
+发布安装脚本还会创建简短命令 `qb`：
 
 ```bash
 qb find SSIS-522
@@ -67,104 +92,79 @@ qb jobs list
 qb lib list
 ```
 
-`qb status` 会区分 `downloading`（下载中）、`seeding`（做种中）和 `archive_ready`（可归档）。
-下载进度 100% 但仍在上传的任务仍属于 `seeding`；只有 qBittorrent 停止做种，进入
-`stoppedUP`（qBittorrent 4.x 为 `pausedUP`）后才属于 `archive_ready`。
+所有 `qb jobs` 子命令都是离线管理操作：它们会获取与守护进程相同的状态排它锁，因此必须
+先停止服务，执行后再启动。`qb status` 可以在线运行，但其中互斥的 `downloading`、`seeding`
+和 `archive_ready` 是全部 qB torrent 的生命周期计数；`archive_ready` 只检查下载完整和上传
+停止状态，不检查归档开关、必需标签、路径安全或媒体库健康。在 `doctor` 与严格 dry-run
+显示的范围完全符合预期前，不要切换到 `active`。
 
-在 `doctor` 和纯 dry-run 的范围完全符合预期前，不要把 `safety.mode` 改成 `active`。
-只给确实需要交由本服务管理的任务添加管理标签。
+## 媒体库路由
 
-## 多媒体库
-
-v2 主配置只指向独立维护的 `libraries.yaml`。本地库使用普通文件系统归档事务；
-`rclone_mount` 库使用挂载路径提供媒体访问和存活检查，通过 rclone CLI 建立索引并执行
-远端暂存、校验与提交。rclone 挂载本身必须由 qb-manager 之外的 systemd、Docker 或其它
-服务维护。
-
-低 IO 云端证明只检查路径和长度，不重新读取媒体字节，因此无法发现同长度内容损坏；云归档也不保留
-空目录和文件系统元数据，详见 [rclone 数据完整性边界](docs/configuration.zh-CN.md#rclone-挂载媒体库)。
+v2 `libraries.yaml` catalog 独立于主配置维护，可以通过 CLI 安全管理：
 
 ```bash
 qb lib add local local-backup --path /srv/media/backup --name "本地备用库"
 qb lib add rclone cloud-backup --mount /srv/rclone/backup \
-  --remote 'backup:Media' --rclone-config /etc/rclone/rclone.conf --name "云备用库"
+  --remote 'backup:Media' --rclone-config /etc/rclone/rclone.conf --name "云端备用库"
 qb lib list
 
-# 修改所有未单独指定任务最终归档时使用的媒体库。
+# 切换全局目标；保留已有的单任务指定。
 qb lib use cloud-backup
 
-# 为一个或多个正在下载/做种的任务单独指定目标。
-qb lib assign local-main <完整哈希或唯一前缀> [<另一个任务>...]
+# 为一个或多个实时任务设置独立目标。
+qb lib assign local-main <full-hash-or-unique-prefix> [<another-torrent>...]
 qb lib assignments
-qb lib unassign <完整哈希或唯一前缀> [<另一个任务>...]
+qb lib unassign <full-hash-or-unique-prefix> [<another-torrent>...]
 
-# 同时让所有现有单任务指定失效。
+# 切换全局目标，并原子地让所有已有单任务指定失效。
 qb lib use local-main --all
 ```
 
-`use` 和 `assign` 只改变任务符合条件后最终归档的位置，不会移动当前 qBittorrent 下载或
-做种路径。普通 `use` 保留已有单任务指定，只有 `use --all` 才统一失效。归档事务一旦从
-qB 脱离，其已记录目标不可更改。目标离线或只读时，源数据会保留，任务等待恢复或人工
-处理，不会自动回退到其它库。
+`use`、`use --all` 和 `assign` 只改变最终归档路由，绝不会移动任务当前的下载或做种数据。
+原子的 `planned -> detaching` 认领一旦成功，任务目标就会冻结以供恢复使用。该目标不可用
+时，job 会保留当前仍属于它的载荷与证据并重试，不会自动回退。
 
-所有 `qb lib` 命令和远端提交保证见[配置参考](docs/configuration.zh-CN.md#媒体库目录与路由)。
+完整的 `qb lib` 接口和 rclone 完整性边界见[配置参考](docs/configuration.zh-CN.md#媒体库-catalog-与路由)。
 
-## qBittorrent Docker 下载完成钩子
+## qBittorrent Docker 钩子
 
-把 [scripts/on-finished.sh](scripts/on-finished.sh) 挂载进 qBittorrent 容器，并让 qB 与
-`qb-manager` 共享配置的 inbox：
+把 [scripts/on-finished.sh](scripts/on-finished.sh) 挂载进 qBittorrent 容器，并与 qb-manager
+共享 inbox：
 
 ```text
 qBittorrent → 选项 → 下载 → Torrent 完成时运行外部程序
 /scripts/on-finished.sh "%I"
 ```
 
-脚本只校验哈希并原子写入带版本号的 JSON 事件，不需要容器内安装 `qb-manager`，也不
-需要网络。默认容器路径是 `/downloads/.qb-manager/inbox`；请把它映射到管理器侧的
-`hooks.finished.inbox_dir`。
+脚本只校验哈希并原子写入带版本号的 JSON 事件；既不需要 qb-manager 二进制文件，也不
+需要网络。事件只触发编码、重复检测等只读完成分析，不会停止做种、脱离任务、移动内容或
+赋予归档资格。归档仍然只能由正常维护流程在停止做种后执行。
 
-systemd 和 Compose 的完整步骤见[部署文档](docs/deployment.zh-CN.md)。
+默认容器 inbox 为 `/downloads/.qb-manager/inbox`；请把它映射到
+`hooks.finished.inbox_dir`。systemd 和 Compose 示例见[部署文档](docs/deployment.zh-CN.md)。
 
-## Telegram HTML 界面
+## Telegram 与运维
 
-Telegram 回复统一使用 `parse_mode: HTML` 的运维卡片：
+Telegram 使用经过转义的 `parse_mode: HTML` 运维卡片。破坏性 callback 要求用户位于
+白名单中、进入独立确认卡，并在执行前通过最终实时复核。callback 状态、offset 和通知
+outbox 都能跨重启保存；中断的删除会标记为需要复核，不会盲目重放。
 
-- 状态图标和本地化标题；
-- 实例名、任务名、哈希、目标路径等结构化字段；
-- 媒体库 ID/类型、远端校验结果，以及失败时保留源文件的安全说明；
-- 用 `<pre>` 展示已经转义的错误或探测详情；
-- 简短风险说明和本地化按钮。
-
-任务名、路径、qB 返回值和外部进程错误都会进行 HTML 转义。破坏性按钮只对
-`allowed_user_ids` 生效，并先进入独立确认卡。Telegram offset 和确认状态持久化到
-SQLite；如果进程在删除中崩溃，该操作会标记为需人工复核，不会盲目重放。
-
-## 主要功能
-
-- qB 停止做种后归档（qB 5.x 为 `stoppedUP`，4.x 为 `pausedUP`）。
-- 支持多个本地/rclone 挂载媒体库，以及 CLI 管理的全局和单任务归档路由。
-- 下载完成钩子的持久化导入、重试、指数退避、隔离和死信处理。
-- 连续死种计时；进度或状态恢复会重置计时。
-- 使用逐库缓存索引，与 qB 任务共同进行重复检测；云库暂时离线时保留 stale 快照。
-- 可选：通过 qB API 在下载前把小文件优先级设为 0。
-- 可选：Direct Play 编码检查和无转码 faststart，所有外部进程都有硬超时。
-- Telegram 持久化 outbox 和幂等通知键。
-- `find`、`status`、`doctor` 提供媒体库信息；`jobs list --json` 为恢复显示固定媒体库快照，
-  状态/诊断命令继续支持 JSON。
+其它运维能力包括连续死种观察、带 stale 状态的逐库重复索引、有界 Direct Play 检查、
+幂等通知，以及包含媒体库信息的 `find`、`status`、`doctor` 和 `jobs list --json` 输出。
 
 ## 文档
 
 - [配置参考](docs/configuration.zh-CN.md)
-- [媒体库目录示例](libraries.example.yaml)
+- [媒体库 catalog 示例](libraries.example.yaml)
 - [systemd 与 Docker Compose 部署](docs/deployment.zh-CN.md)
-- [架构与性能模型](docs/architecture.zh-CN.md)
+- [架构与低 IO 性能模型](docs/architecture.zh-CN.md)
 - [恢复与持久化任务](docs/recovery.zh-CN.md)
 - [安全策略](SECURITY.md)
-- [参与贡献](CONTRIBUTING.md)
+- [参与贡献](CONTRIBUTING.zh-CN.md)
 
-每份核心文档顶部都可以切换到英文版。
+每份核心文档顶部都可以切换到英文版本。
 
-## 构建
+## 构建与项目状态
 
 最低支持 Rust 1.88：
 
@@ -174,13 +174,7 @@ cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
 
-针对部署服务器 CPU 进行本机构建：
-
-```bash
-./scripts/build-native.sh
-```
-
-## 项目状态
+针对部署服务器进行本机构建时，运行 `./scripts/build-native.sh`。
 
 `0.2.x` 引入 v2 多媒体库 catalog。项目仍处于 1.0 之前，不承诺稳定的 Rust 库 API。
 升级前请查看 [CHANGELOG.md](CHANGELOG.md)。

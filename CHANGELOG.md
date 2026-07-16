@@ -21,6 +21,9 @@ All notable changes are documented here. The format follows
 - Documented the current single archive-worker availability limit, per-rclone-command 24-hour
   timeout (not an end-to-end transaction limit), sensitive dead-audit retention, and required
   operator cleanup for quarantine/dead-letter queues.
+- Reworked the English and Simplified Chinese guides around the verified v2 behavior, with editable
+  Draw.io sources and exported architecture, routing, transaction, low-IO, deployment, and recovery
+  diagrams.
 
 ### Fixed
 
@@ -47,6 +50,8 @@ All notable changes are documented here. The format follows
   ownership and modes during upgrades, and creates an initial catalog only in a new state directory.
 - Destructive Telegram paths require an existing canonical content path before file deletion; dead
   audit records remain fail-closed and their magnet/tracker passkey exposure is documented.
+- Tag builds now create the GitHub Release before uploading binaries and preserve the `deploy/` and
+  `scripts/` directory layout in release archives, so the bundled installer remains usable.
 
 ## [0.2.0] - 2026-07-16
 

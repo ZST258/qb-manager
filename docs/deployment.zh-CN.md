@@ -13,10 +13,43 @@
 qb-manager 会调用 rclone CLI 写入云归档，但绝不启动、停止、挂载或卸载 remote。挂载
 生命周期应由 systemd、Docker 或现有 rclone 监督服务负责。
 
-## 准备凭据
+[![qb-manager 部署拓扑](diagrams/deployment-topology.zh-CN.svg)](diagrams/deployment-topology.drawio)
 
-先让下文安装器创建 `qb-manager` 服务账号，再在公开部署前创建或轮换凭据。任何曾
-出现在 Git 历史或日志中的 token 都不要继续使用。
+[可编辑的 Draw.io 源文件](diagrams/deployment-topology.drawio)同时包含英文和简体中文页面。
+在该拓扑中，rclone CLI 直接写入 `remote:path`；FUSE 挂载是独立的读取侧路径，用于
+健康检查和媒体消费。媒体库索引也通过 rclone CLI 读取 `remote:path`；qb-manager 不负责
+维护该挂载的生命周期。
+
+## systemd 管理器 + Docker qBittorrent
+
+从源码目录构建并安装：
+
+```bash
+cargo build --release
+sudo ./scripts/install.sh ./target/release/qb-manager
+```
+
+使用解压后的发布包时，二进制已经位于发布包根目录：
+
+```bash
+sudo ./scripts/install.sh
+```
+
+使用 rclone 挂载归档库时，再单独安装 rclone：
+
+```bash
+sudo apt-get install rclone
+```
+
+安装器会创建受限服务用户，安装 `qb-manager` 和 `qb` 软链接，在主配置不存在时创建模板，
+仅在状态目录也是本次新建时创建初始 catalog，并安装 unit。它不会自动启动服务。升级时
+会保留现有状态目录/catalog 的所有权与权限；如果安装目标是符号链接或非普通文件，则会
+拒绝以 root 身份跟随或覆盖。
+
+### 准备凭据
+
+安装器现在已经创建 `qb-manager` 服务账号。请在公开部署前创建或轮换凭据。任何曾出现在
+Git 历史或日志中的 token 都不要继续使用。
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
@@ -29,21 +62,6 @@ sudo chmod 600 /etc/qb-manager/credentials/*
 ```
 
 Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为轮换。
-
-## systemd 管理器 + Docker qBittorrent
-
-构建或解压发布包后运行：
-
-```bash
-cargo build --release
-sudo ./scripts/install.sh ./target/release/qb-manager
-sudo apt-get install rclone   # 仅 rclone 挂载归档库需要
-```
-
-安装器会创建受限服务用户，安装 `qb-manager` 和 `qb` 软链接，在主配置不存在时创建模板，
-仅在状态目录也是本次新建时创建初始 catalog，并安装 unit。它不会自动启动服务。升级时
-会保留现有状态目录/catalog 的所有权与权限；如果安装目标是符号链接或非普通文件，则会
-拒绝以 root 身份跟随或覆盖。
 
 只授予服务用户对下载、归档、状态和审计路径所需的遍历及读写权限。对 qB 共享目录，
 通常使用组权限或 ACL 比修改所有权更合适：
@@ -93,22 +111,40 @@ libraries:
     remote_root: "cloud:Media"
     rclone_config: /etc/qb-manager/credentials/rclone.conf
     rclone_binary: /usr/bin/rclone
-    enabled: true
-    archive_enabled: true
+    # 下文检查全部通过前，不让新云库参与路由和索引。
+    enabled: false
+    archive_enabled: false
     index_interval_secs: 3600
     transfers: 1
     checkers: 2
     multi_thread_streams: 1
 ```
 
-启动 qb-manager 前确认 `/srv/rclone/cloud` 是真实且健康的 rclone FUSE 挂载。rclone mount
-unit 应独立配置；如果开机时必须有云库，可用本地 systemd drop-in 让
-`qb-manager.service` 排在它之后。挂载消失会被视为不可用，qb-manager 不得写入暴露出来
-的底层空目录。
+启用 `cloud-main` 前确认 `/srv/rclone/cloud` 是真实且健康的 rclone FUSE 挂载。rclone
+mount unit 应独立配置；如果开机时必须有云库，可用本地 systemd drop-in 让
+`qb-manager.service` 排在它之后。挂载消失会被视为不可用，qb-manager 不得把归档数据
+写入暴露出来的底层空目录。
 
 rclone 与 qb-manager 使用不同 UID 时，应在宿主机挂载中启用 `--allow-other`，并在
 `/etc/fuse.conf` 启用 `user_allow_other`，否则管理器/容器无法读取挂载。同时只向预期
 媒体身份开放挂载点和 remote 凭据。
+
+新云库应在禁用状态下完成验证。第一次检查不会写 remote，但会在本地记录健康状态；然后
+在媒体库仍禁用时允许归档写入，显式执行远端创建/删除探针，最后才允许它参与索引和路由：
+
+```bash
+findmnt -o TARGET,FSTYPE,PROPAGATION /srv/rclone/cloud
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check cloud-main
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib edit cloud-main --archive-enabled true
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check cloud-main --write-test
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib enable cloud-main
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-main
+```
+
+`lib check <id>` 可以检查指定的禁用条目。只有 `archive_enabled` 为 true 时，
+`--write-test` 才会创建并删除探针；在探针成功前保持 `enabled: false`，可防止守护进程
+选中该媒体库。启用媒体库不会自动把它设成全局目标。在考虑 `qb lib use cloud-main` 或
+`qb lib use cloud-main --all` 前，先用一个小任务做单独 canary 归档。
 
 把钩子挂载进 qB 容器，例如：
 
@@ -129,19 +165,38 @@ qB 进程必须能创建 `/downloads/.qb-manager/inbox`；`qb-manager` 服务用
 
 ## 运维资源边界
 
+示例配置有意针对大容量 HDD 和双核小型主机采用保守参数：
+
+- `storage_profile: hdd` 与 `disk_io_concurrency: 1` 每次只放行一个高层重 IO 操作；
+- `probe_concurrency: 1` 和 `remux_concurrency: 1` 每次只运行一个 ffprobe/ffmpeg worker；
+- `transfers: 1`、`checkers: 2`、`multi_thread_streams: 1` 表示 rclone 每次上传一个文件、
+  允许两个元数据检查器，且不为单个大文件启用多流传输。
+
+归档尝试本身由主维护循环逐个等待。一个 torrent 的 detach、小文件清理、条件式 Faststart、
+后端提交、校验和源清理必须完成或返回错误，下一个 torrent 才会开始。失败会保留持久化
+阶段等待之后重试，不会永远占住主循环。提高某个信号量不会自动建立并行归档任务池。该设计
+可保护共享 HDD，但长时间跨盘或 rclone 尝试会延迟后续 qB 刷新、钩子处理、死种处理和其它
+归档任务；Telegram 轮询与通知 outbox 仍独立运行。
+
+rclone 事务会先把完整载荷上传到 `remote_root/.qb-manager-staging/`，再复制到已认领的
+最终路径。最终化期间应预留接近两倍载荷大小的远端空间，此外本地源仍会保留。只有最终
+claim、载荷校验和 completion marker 全部成功后才会清除暂存，而且该清除是 best-effort；
+失败时隐藏的重复副本会一直存在，直到运维人员验证并删除。该临时双份空间要求不包含
+rclone 服务商自身的计费方式和版本历史开销。
+
 每轮钩子导入最多查看 1,024 个目录项、处理 256 个 `.job` 文件；每个钩子必须是不超过
 16 KiB 的 UTF-8 普通文件。qBittorrent 小型/错误响应体上限为 64 KiB，成功的任务/增量
 同步/文件列表响应体上限为 64 MiB；Telegram 普通 API 响应体上限为 256 KiB，
 `getUpdates` 上限为 4 MiB。超限会让该操作失败；超过单轮数量的有效钩子会留待后续处理。
 这些只是特定输入/工作量边界，并不保证守护进程所有数据结构都有固定硬上限。
 
-请同时监控 inbox 的 `quarantine` 目录和 `qb jobs list` 中的 `dead_letter`。它们需要运维
-人员复核：隔离文件应在检查后删除，死信任务只能在修复原因后显式重试。
+请监控 inbox 的 `quarantine` 目录和在线 `qb status` 的 job 计数。详细检查
+`qb jobs list`/`dead_letter` 或执行重试前，必须先停止服务，因为所有 `qb jobs` 子命令都要
+获取守护进程的实例排它锁；完成后再启动。隔离文件应在检查后删除，死信 job 只能在修复
+原因后显式重试。
 
-当前守护进程会在主轮询循环中等待唯一的归档 worker。较长的跨盘或 rclone 归档会推迟
-该进程后续的 qB 刷新、钩子处理和维护，但 Telegram 轮询/outbox 任务仍独立运行。单条
-rclone 命令会在 24 小时后超时；持久化事务可跨越多条命令和多次重试，因此没有 24 小时
-的整任务上限。崩溃后会保留已记录阶段用于恢复。
+单条 rclone 命令会在 24 小时后超时；持久化事务可跨越多条命令和多次重试，因此没有
+24 小时的整任务上限。崩溃后会保留已记录阶段用于恢复。
 
 ## 死种审计保留
 
@@ -212,7 +267,7 @@ active_library: local-main
 # cloud-main mount_path: /media/cloud
 # cloud-main remote_root: cloud:Media
 # cloud-main rclone_config: /run/credentials/rclone.conf
-# 挂载/配置检查通过后：cloud-main enabled/archive_enabled: true
+# 挂载、配置和写入检查通过前，保持 cloud-main enabled/archive_enabled 为 false。
 ```
 
 Compose 示例将 `/srv/media/local` 读写挂载；将宿主机 `/srv/rclone/cloud` 以只读和
@@ -230,6 +285,16 @@ docker network create qbittorrent
 两个容器都加入该网络。把 `QB_MANAGER_UID`、`QB_MANAGER_GID` 设为能够访问两处 bind
 和读取 `rclone.conf` 的身份。Compose 不覆盖时，镜像默认 UID/GID 为 `10001`。镜像已
 包含 rclone CLI；FUSE 挂载仍由宿主机负责。
+
+启动常驻守护进程前，通过一次性容器执行相同的分阶段云库启用流程：
+
+```bash
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib check cloud-main
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib edit cloud-main --archive-enabled true
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib check cloud-main --write-test
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib enable cloud-main
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib refresh cloud-main
+```
 
 ## 上线前检查
 
@@ -277,7 +342,7 @@ qb lib assign cloud-main <完整哈希或唯一前缀>
 ## 升级与回滚
 
 1. 阅读 changelog；停止服务后备份配置、`libraries.yaml` 和 SQLite 数据库/WAL/SHM。
-2. v1 单库安装应在停止状态下按[版本 1 迁移](configuration.zh-CN.md#从-config_version-1-迁移)
+2. v1 单库安装应在停止状态下按[版本 1 迁移](configuration.zh-CN.md#迁移-config_version-1)
    操作，包括所有权检查。
 3. 用新二进制对结果运行 `doctor`、`lib check` 和纯 dry-run。
 4. 替换二进制或镜像，至少观察一个完整维护周期的状态与日志。
