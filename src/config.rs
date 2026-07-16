@@ -189,6 +189,12 @@ pub struct SafetyConfig {
     pub mode: SafetyMode,
     #[serde(default = "default_required_tags")]
     pub required_tags: Vec<String>,
+    /// Automatically attach every required tag to torrents added after this feature is enabled.
+    #[serde(default)]
+    pub auto_tag_new_torrents: bool,
+    /// Return completed managed torrents from Force Start to qBittorrent auto-management.
+    #[serde(default)]
+    pub clear_force_start_on_download_complete: bool,
 }
 
 impl Default for SafetyConfig {
@@ -196,6 +202,8 @@ impl Default for SafetyConfig {
         Self {
             mode: SafetyMode::Observe,
             required_tags: default_required_tags(),
+            auto_tag_new_torrents: false,
+            clear_force_start_on_download_complete: false,
         }
     }
 }
@@ -733,6 +741,63 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Apply one explicitly supported runtime override. The allow-list is deliberately narrow:
+    /// fields whose clients, paths, queues, or worker lifetimes are fixed at startup must not
+    /// pretend to be hot-reloadable.
+    pub fn apply_runtime_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "safety.mode" => {
+                self.safety.mode = match value {
+                    "observe" => SafetyMode::Observe,
+                    "active" => SafetyMode::Active,
+                    _ => bail!("safety.mode must be observe or active"),
+                };
+            }
+            "safety.required_tags" => {
+                self.safety.required_tags = serde_yaml::from_str::<Vec<String>>(value)
+                    .context("safety.required_tags must be a YAML/JSON string array")?;
+            }
+            "safety.auto_tag_new_torrents" => {
+                self.safety.auto_tag_new_torrents = parse_runtime_bool(key, value)?;
+            }
+            "safety.clear_force_start_on_download_complete" => {
+                self.safety.clear_force_start_on_download_complete =
+                    parse_runtime_bool(key, value)?;
+            }
+            "archive.enabled" => self.archive.enabled = parse_runtime_bool(key, value)?,
+            "skip_small_files.enabled" => {
+                self.skip_small_files.enabled = parse_runtime_bool(key, value)?;
+            }
+            "runtime.dry_run" => self.runtime.dry_run = parse_runtime_bool(key, value)?,
+            _ => bail!("{key} requires editing config.yaml and restarting qb-manager"),
+        }
+        self.normalize()?;
+        self.validate()
+    }
+
+    pub fn runtime_setting_value(&self, key: &str) -> Option<String> {
+        match key {
+            "safety.mode" => Some(
+                match self.safety.mode {
+                    SafetyMode::Observe => "observe",
+                    SafetyMode::Active => "active",
+                }
+                .to_string(),
+            ),
+            "safety.required_tags" => serde_json::to_string(&self.safety.required_tags).ok(),
+            "safety.auto_tag_new_torrents" => Some(self.safety.auto_tag_new_torrents.to_string()),
+            "safety.clear_force_start_on_download_complete" => Some(
+                self.safety
+                    .clear_force_start_on_download_complete
+                    .to_string(),
+            ),
+            "archive.enabled" => Some(self.archive.enabled.to_string()),
+            "skip_small_files.enabled" => Some(self.skip_small_files.enabled.to_string()),
+            "runtime.dry_run" => Some(self.runtime.dry_run.to_string()),
+            _ => None,
+        }
+    }
+
     fn normalize(&mut self) -> Result<()> {
         self.apply_media_preset();
         self.qbittorrent.endpoint = self.qbittorrent.endpoint.trim_end_matches('/').to_string();
@@ -969,6 +1034,15 @@ impl Config {
         if self.safety.mode == SafetyMode::Active && self.safety.required_tags.is_empty() {
             bail!("safety.required_tags must not be empty in active mode");
         }
+        if self.safety.auto_tag_new_torrents
+            && self
+                .safety
+                .required_tags
+                .iter()
+                .any(|tag| tag.contains(','))
+        {
+            bail!("safety.required_tags must not contain commas when automatic tagging is enabled");
+        }
         for pattern in &self.rules.code_strip_patterns {
             regex::Regex::new(pattern)
                 .with_context(|| format!("invalid rules.code_strip_patterns regex: {pattern}"))?;
@@ -1103,6 +1177,14 @@ impl Config {
     }
 }
 
+fn parse_runtime_bool(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("{key} must be true or false"),
+    }
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().trim())
 }
@@ -1142,6 +1224,8 @@ rules: {}
         let config = parse(MINIMAL).unwrap();
         assert_eq!(config.safety.mode, SafetyMode::Observe);
         assert_eq!(config.safety.required_tags, ["qb-manager"]);
+        assert!(!config.safety.auto_tag_new_torrents);
+        assert!(!config.safety.clear_force_start_on_download_complete);
         assert!(!config.archive.enabled);
         assert!(!config.dead_torrent.enabled);
         assert!(!config.codec_check.enabled);
@@ -1150,6 +1234,16 @@ rules: {}
         assert!(!config.faststart.enabled);
         assert!(config.is_observe());
         assert_eq!(config.runtime.disk_io_concurrency, 1);
+    }
+
+    #[test]
+    fn automatic_tagging_rejects_comma_tags() {
+        let raw = MINIMAL.replace(
+            "rules: {}",
+            "rules: {}\nsafety:\n  auto_tag_new_torrents: true\n  required_tags: ['bad,tag']",
+        );
+        let error = parse(&raw).unwrap_err();
+        assert!(error.to_string().contains("commas"));
     }
 
     #[test]

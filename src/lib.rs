@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod archive_backend;
+pub mod automation;
 pub mod code;
 pub mod codec;
 pub mod command;
@@ -14,6 +15,7 @@ pub mod library;
 pub mod notify;
 pub mod process;
 pub mod qb;
+pub mod runtime_settings;
 pub mod search;
 pub mod skip_small;
 pub mod snapshot;

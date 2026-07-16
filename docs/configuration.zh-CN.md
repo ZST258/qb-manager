@@ -108,6 +108,8 @@ libraries:
 safety:
   mode: observe                 # observe | active
   required_tags: [qb-manager]
+  auto_tag_new_torrents: false
+  clear_force_start_on_download_complete: false
 ```
 
 如果 qb-manager 也位于容器内，`to` 应填写它在自身容器中看到的路径。执行破坏性操作前，
@@ -117,6 +119,29 @@ safety:
 实时任务必须具备 `required_tags` 中的每个值。active 模式拒绝空标签列表。
 `safety.mode: observe` 是常规只读门；兼容/紧急开关 `runtime.dry_run: true` 即使在
 `safety.mode: active` 下也会强制 observe 行为。
+
+`auto_tag_new_torrents` 首次开启时会把当前可见 torrent 建立为基线，之后仅对映射保存路径
+位于 `paths.download_dir` 下的新任务添加全部必需标签。它不会回填旧任务，也不会补回管理员
+手工删除的标签。状态原子保存在 `runtime.job_dir/torrent-automation-state.json`。
+
+`clear_force_start_on_download_complete` 仅在受管 torrent 同时满足 `progress >= 1.0` 和
+`amount_left <= 0` 后清除强制启动。它不会立即停止任务，而是让 qB 恢复普通做种策略。只有
+qB 分享限制动作是**停止**时才允许执行；只要 `force_start` 仍为 true，任务就不会进入归档。
+
+### 运行时配置 CLI
+
+```console
+qb set ls
+qb set ls --json
+qb set safety.auto_tag_new_torrents true
+qb set safety.clear_force_start_on_download_complete true
+qb set reset safety.auto_tag_new_torrents
+```
+
+覆盖值原子保存在 `runtime.state_db` 同目录的 `runtime-settings.yaml`，daemon 会在安全边界
+应用。`ls` 显示取值、来源、类型和生效模式；秘密始终脱敏，也不能通过该 CLI 传入。本版本
+热更新白名单为 `safety.mode`、`safety.required_tags`、两个自动化开关、`archive.enabled`、
+`skip_small_files.enabled` 和 `runtime.dry_run`；其它属性需修改主 YAML 并重启服务。
 
 ## 媒体库 catalog 与路由
 

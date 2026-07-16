@@ -29,6 +29,8 @@ callback 会先确认，再通过有界通道交给主循环执行业务操作�
 | `library` | 已校验 catalog、加锁原子更新和本地/rclone 后端定义 |
 | `qb` | qBittorrent Web API v2，以及 qB 4.x/5.x 兼容 |
 | `snapshot` | 以全有或全无方式应用 qB 增量同步差异 |
+| `automation` | 失败关闭的新任务标签与按完整哈希复核的强制启动归一化 |
+| `runtime_settings` | 类型化热更新白名单、加锁原子覆盖与脱敏查询 |
 | `hooks` | 原子 inbox 监听、校验、SQLite 导入、重试和隔离 |
 | `state` | SQLite 迁移、实例锁、重试、outbox、观察、操作、指定和归档任务 |
 | `archive` | 资格、路由认领、不可变任务状态、脱离、优化、后端提交和清理 |

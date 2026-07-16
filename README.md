@@ -95,7 +95,19 @@ qb check <torrent-hash>
 qb optimize /srv/media/incoming --dry-run
 qb jobs list
 qb lib list
+qb set ls
 ```
+
+Runtime safety switches can be changed without restarting the daemon:
+
+```console
+qb set safety.auto_tag_new_torrents true
+qb set safety.clear_force_start_on_download_complete true
+```
+
+Automatic tagging first creates a fail-closed baseline and then manages only new torrents. Force
+Start clearing happens after download completion and returns the torrent to qB's normal ratio/time
+policy. `qb set ls` shows values and apply modes; credentials are never printed or accepted on argv.
 
 Every `qb jobs` subcommand is an offline administrative operation: it takes the same exclusive
 state lock as the daemon, so stop the service before running it and restart afterward. `qb status`

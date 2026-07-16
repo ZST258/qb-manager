@@ -121,6 +121,15 @@ enum Commands {
         #[command(subcommand)]
         command: LibCommand,
     },
+    /// Inspect or hot-update runtime settings.
+    Set {
+        /// `ls`, `reset <property>`, or `<property> <value>`.
+        #[arg(num_args = 1..=2)]
+        args: Vec<String>,
+        /// Emit machine-readable JSON with `qb set ls`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run archive / dead / codec / dup daemon (default)
     #[command(hide = true)]
     Daemon,
@@ -610,8 +619,20 @@ async fn run() -> Result<()> {
             language,
         );
     }
-    let mut cfg = Config::load(&cli.config)
+    let base_cfg = Config::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
+    if let Commands::Set { args, json } = &command {
+        return run_set(&cli.config, &base_cfg, args, *json);
+    }
+    let daemon_command = matches!(
+        &command,
+        Commands::Run { once: false, .. } | Commands::Daemon
+    );
+    let mut cfg = if daemon_command {
+        base_cfg
+    } else {
+        qb_manager::runtime_settings::load_effective(&base_cfg)?.0
+    };
 
     match command {
         Commands::Init { .. } => unreachable!("handled before config loading"),
@@ -659,6 +680,7 @@ async fn run() -> Result<()> {
         Commands::Doctor { json } => run_doctor(&cfg, json).await,
         Commands::Jobs { command } => run_jobs(&cfg, command),
         Commands::Lib { command } => run_lib(&cli.config, &cfg, command).await,
+        Commands::Set { .. } => unreachable!("handled before effective config loading"),
         Commands::Daemon => {
             eprintln!("warning: `daemon` is deprecated; use `run`");
             run_daemon(cfg).await
@@ -704,6 +726,67 @@ async fn run() -> Result<()> {
             eprintln!("warning: `faststart` is deprecated; use `optimize`");
             let code = run_faststart(&cfg, &path, dry_run)?;
             std::process::exit(code);
+        }
+    }
+}
+
+fn run_set(config_path: &Path, base: &Config, args: &[String], json: bool) -> Result<()> {
+    let path = qb_manager::runtime_settings::path_for(base);
+    match args {
+        [command] if command == "ls" => {
+            let (effective, settings) = qb_manager::runtime_settings::load_effective(base)?;
+            let rows =
+                qb_manager::runtime_settings::rows(config_path, base, &effective, &settings)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "revision": settings.revision,
+                        "path": path,
+                        "settings": rows,
+                    }))?
+                );
+            } else {
+                println!("REVISION\t{}", settings.revision);
+                println!("KEY\tVALUE\tSOURCE\tTYPE\tAPPLY");
+                for row in rows {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        row.key, row.value, row.source, row.value_type, row.apply
+                    );
+                }
+            }
+            Ok(())
+        }
+        [command, key] if command == "reset" => {
+            let settings = qb_manager::runtime_settings::update(base, key, None)?;
+            let (effective, _) = qb_manager::runtime_settings::load_effective(base)?;
+            println!(
+                "reset {}={} revision={} (daemon applies at the next safe boundary)",
+                key,
+                effective.runtime_setting_value(key).unwrap_or_default(),
+                settings.revision
+            );
+            Ok(())
+        }
+        [key, value] => {
+            let settings = qb_manager::runtime_settings::update(base, key, Some(value))?;
+            let (effective, _) = qb_manager::runtime_settings::load_effective(base)?;
+            println!(
+                "set {}={} revision={} (daemon applies at the next safe boundary)",
+                key,
+                effective.runtime_setting_value(key).unwrap_or_default(),
+                settings.revision
+            );
+            if key == "skip_small_files.enabled" && value == "false" {
+                eprintln!(
+                    "warning: files previously assigned priority 0 are not automatically restored"
+                );
+            }
+            Ok(())
+        }
+        _ => {
+            bail!("usage: qb set ls [--json] | qb set <property> <value> | qb set reset <property>")
         }
     }
 }
@@ -991,6 +1074,27 @@ async fn run_once(cfg: &Config) -> Result<()> {
     let mut library_cache = LibraryIndexCache::default();
     let mut secs_since_dup_scan = cfg.dup_check.new_torrent_scan_secs;
     let disk_io = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.disk_io_concurrency));
+    let automation_state_path = cfg.runtime.job_dir.join("torrent-automation-state.json");
+    let mut automation_state =
+        match qb_manager::automation::TorrentAutomationState::load(&automation_state_path) {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(
+                    error = %format!("{error:#}"),
+                    "automation state is invalid; creating a fail-closed baseline"
+                );
+                let state = qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
+                    &snapshot.to_vec(),
+                );
+                state.save(&automation_state_path)?;
+                state
+            }
+        };
+    if cfg.safety.auto_tag_new_torrents
+        && automation_state.prepare_enabled_baseline(&snapshot.to_vec(), &automation_state_path)?
+    {
+        info!("automatic tagging startup baseline created");
+    }
 
     poll_once(
         cfg,
@@ -1001,6 +1105,8 @@ async fn run_once(cfg: &Config) -> Result<()> {
         &mut skip_state,
         &mut secs_since_dup_scan,
         &mut snapshot,
+        &mut automation_state,
+        &automation_state_path,
         &state,
         &disk_io,
         &mut library_cache,
@@ -1244,6 +1350,31 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
                 format!("{error:#}"),
                 Some("check qbittorrent.endpoint, credentials, and container networking"),
             );
+        }
+    }
+    if cfg.safety.clear_force_start_on_download_complete {
+        match client.share_limit_action_is_stop().await {
+            Ok(true) => doctor_check(
+                &mut checks,
+                DoctorLevel::Pass,
+                "qb_share_limit_action",
+                "Stop (safe for archive handoff)",
+                None::<String>,
+            ),
+            Ok(false) => doctor_check(
+                &mut checks,
+                DoctorLevel::Fail,
+                "qb_share_limit_action",
+                "not Stop; qBittorrent may remove torrents or payloads at the share limit",
+                Some("set qBittorrent share ratio limiting action to Stop"),
+            ),
+            Err(error) => doctor_check(
+                &mut checks,
+                DoctorLevel::Fail,
+                "qb_share_limit_action",
+                format!("{error:#}"),
+                Some("verify qBittorrent preferences API access"),
+            ),
         }
     }
     if cfg.paths.download_dir.is_dir() {
@@ -2835,7 +2966,8 @@ async fn run_grep(
     Ok(0)
 }
 
-async fn run_daemon(cfg: Config) -> Result<()> {
+async fn run_daemon(base_cfg: Config) -> Result<()> {
+    let (mut cfg, mut applied_settings) = qb_manager::runtime_settings::load_effective(&base_cfg)?;
     let startup_catalog = load_library_catalog(&cfg)?;
     info!("qb-manager starting");
     info!(endpoint = %cfg.qbittorrent.endpoint, "qBittorrent");
@@ -2987,6 +3119,29 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     } else {
         qb_manager::snapshot::TorrentSnapshot::default()
     };
+    let automation_state_path = cfg.runtime.job_dir.join("torrent-automation-state.json");
+    let mut automation_state =
+        match qb_manager::automation::TorrentAutomationState::load(&automation_state_path) {
+            Ok(state) => state,
+            Err(error) => {
+                warn!(
+                    path = %automation_state_path.display(),
+                    error = %format!("{error:#}"),
+                    "automation state is invalid; creating a fail-closed baseline"
+                );
+                let state = qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
+                    &snapshot.to_vec(),
+                );
+                state.save(&automation_state_path)?;
+                state
+            }
+        };
+    if connected
+        && cfg.safety.auto_tag_new_torrents
+        && automation_state.prepare_enabled_baseline(&snapshot.to_vec(), &automation_state_path)?
+    {
+        info!("automatic tagging startup baseline created");
+    }
     if connected && cfg.actions_enabled() {
         let live_hashes = snapshot
             .values()
@@ -3079,6 +3234,7 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     let mut maintenance_tick =
         tokio::time::interval_at(start, Duration::from_secs(cfg.runtime.poll_interval_secs));
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut settings_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_history_prune = tokio::time::Instant::now();
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3100,6 +3256,51 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                 ).await;
                 None
             }
+            _ = settings_tick.tick() => {
+                match qb_manager::runtime_settings::load_effective(&base_cfg) {
+                    Ok((candidate, settings)) if settings.revision != applied_settings.revision => {
+                        let enabling_auto_tag = !cfg.safety.auto_tag_new_torrents
+                            && candidate.safety.auto_tag_new_torrents;
+                        let transition = async {
+                            if enabling_auto_tag {
+                                let fresh = qb_manager::snapshot::TorrentSnapshot::initialize(
+                                    &mut client,
+                                )
+                                .await?;
+                                automation_state.prepare_enabled_baseline(
+                                    &fresh.to_vec(),
+                                    &automation_state_path,
+                                )?;
+                                snapshot = fresh;
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        match transition {
+                            Ok(()) => {
+                                info!(
+                                    previous_revision = applied_settings.revision,
+                                    revision = settings.revision,
+                                    "runtime settings applied"
+                                );
+                                cfg = candidate;
+                                applied_settings = settings;
+                            }
+                            Err(error) => warn!(
+                                error = %format!("{error:#}"),
+                                revision = settings.revision,
+                                "runtime settings transition failed; keeping last-known-good configuration"
+                            ),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        error = %format!("{error:#}"),
+                        "invalid runtime settings update; keeping last-known-good configuration"
+                    ),
+                }
+                None
+            }
             _ = shutdown_tick.tick() => None,
         };
         let Some(maintenance) = maintenance else {
@@ -3114,6 +3315,8 @@ async fn run_daemon(cfg: Config) -> Result<()> {
             &mut skip_small_state,
             &mut secs_since_dup_scan,
             &mut snapshot,
+            &mut automation_state,
+            &automation_state_path,
             &state,
             &disk_io,
             &mut library_cache,
@@ -3737,12 +3940,33 @@ async fn poll_once(
     skip_small_state: &mut SkipSmallState,
     secs_since_dup_scan: &mut u64,
     snapshot: &mut qb_manager::snapshot::TorrentSnapshot,
+    automation_state: &mut qb_manager::automation::TorrentAutomationState,
+    automation_state_path: &Path,
     state: &qb_manager::state::StateStore,
     disk_io: &Arc<tokio::sync::Semaphore>,
     library_cache: &mut LibraryIndexCache,
     maintenance: bool,
 ) -> Result<()> {
     snapshot.refresh(client).await?;
+    let automation = qb_manager::automation::reconcile(
+        cfg,
+        client,
+        snapshot,
+        automation_state,
+        automation_state_path,
+    )
+    .await?;
+    if automation.snapshot_changed {
+        // qB tag/force mutations must be visible before finished-hook and archive gates run.
+        snapshot.refresh(client).await?;
+    }
+    if automation.tagged > 0 || automation.force_start_cleared > 0 {
+        info!(
+            tagged = automation.tagged,
+            force_start_cleared = automation.force_start_cleared,
+            "torrent automation applied"
+        );
+    }
     let torrents = snapshot.to_vec();
     if maintenance {
         let live_hashes = torrents
@@ -4751,6 +4975,18 @@ mod cli_tests {
             Some(Commands::Lib {
                 command: LibCommand::Assign { torrents, .. }
             }) if torrents.len() == 2
+        ));
+        let cli =
+            Cli::try_parse_from(["qb", "set", "safety.auto_tag_new_torrents", "true"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Set { args, json: false })
+                if args == ["safety.auto_tag_new_torrents", "true"]
+        ));
+        let cli = Cli::try_parse_from(["qb", "set", "ls", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Set { args, json: true }) if args == ["ls"]
         ));
     }
 

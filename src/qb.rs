@@ -54,6 +54,9 @@ pub struct Torrent {
     pub category: String,
     #[serde(default)]
     pub tags: String,
+    /// qB exposes this independently from `state`; checking torrents can still be force-started.
+    #[serde(default)]
+    pub force_start: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +299,69 @@ impl QbClient {
         select_exact_torrent(list, hash)
     }
 
+    pub async fn add_tags(&mut self, hash: &str, tags: &[String]) -> Result<()> {
+        validate_full_hash(hash)?;
+        if tags.is_empty() {
+            return Ok(());
+        }
+        if tags.iter().any(|tag| tag.contains(',')) {
+            bail!("qBittorrent tags cannot contain commas");
+        }
+        let url = self.url("api/v2/torrents/addTags")?;
+        let joined = tags.join(",");
+        let resp = self
+            .send(
+                self.client
+                    .post(url)
+                    .form(&[("hashes", hash), ("tags", joined.as_str())]),
+            )
+            .await?;
+        let status = resp.status();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("torrents/addTags failed: HTTP {status}: {body}");
+        }
+        info!(%hash, tags = %joined, "added managed torrent tags");
+        Ok(())
+    }
+
+    pub async fn set_force_start(&mut self, hash: &str, value: bool) -> Result<()> {
+        validate_full_hash(hash)?;
+        let url = self.url("api/v2/torrents/setForceStart")?;
+        let value = if value { "true" } else { "false" };
+        let resp = self
+            .send(
+                self.client
+                    .post(url)
+                    .form(&[("hashes", hash), ("value", value)]),
+            )
+            .await?;
+        let status = resp.status();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("torrents/setForceStart failed: HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    /// qB value 0 means stop when a share limit is reached. Remove modes are unsafe because they
+    /// can delete the torrent or payload before qb-manager archives it.
+    pub async fn share_limit_action_is_stop(&mut self) -> Result<bool> {
+        let url = self.url("api/v2/app/preferences")?;
+        let resp = self.send(self.client.get(url)).await?;
+        let status = resp.status();
+        let body = read_body_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!(
+                "app/preferences failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let preferences: serde_json::Value =
+            serde_json::from_slice(&body).context("parse app/preferences json")?;
+        Ok(preferences.get("max_ratio_act").and_then(|v| v.as_i64()) == Some(0))
+    }
+
     pub async fn delete_torrent(
         &mut self,
         hash: &str,
@@ -469,6 +535,9 @@ pub fn is_eligible(
     download_dir: &std::path::Path,
     host_content_path: &std::path::Path,
 ) -> bool {
+    if t.force_start {
+        return false;
+    }
     if !is_download_complete(t) {
         return false;
     }
@@ -572,6 +641,26 @@ mod tests {
         torrent.amount_left = 1;
         assert!(!is_download_complete(&torrent));
         assert!(!is_eligible(&torrent, root, content));
+    }
+
+    #[test]
+    fn force_started_stopped_torrent_is_not_archive_eligible() {
+        let torrent: Torrent = serde_json::from_value(serde_json::json!({
+            "hash": "a".repeat(40),
+            "name": "release",
+            "progress": 1.0,
+            "amount_left": 0,
+            "ratio": 1.0,
+            "state": "stoppedUP",
+            "content_path": "/srv/downloads/release",
+            "force_start": true
+        }))
+        .unwrap();
+        assert!(!is_eligible(
+            &torrent,
+            std::path::Path::new("/srv/downloads"),
+            std::path::Path::new("/srv/downloads/release")
+        ));
     }
 
     #[test]

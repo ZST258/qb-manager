@@ -115,6 +115,8 @@ libraries:
 safety:
   mode: observe                 # observe | active
   required_tags: [qb-manager]
+  auto_tag_new_torrents: false
+  clear_force_start_on_download_complete: false
 ```
 
 If qb-manager is also containerized, `to` is its in-container path. Before a destructive action,
@@ -124,6 +126,32 @@ sibling with a similar prefix, a missing path, and a symlink escape are rejected
 Every configured `required_tags` value must exist on the live torrent. Active mode rejects an empty
 tag list. `safety.mode: observe` is the normal read-only gate. The legacy/emergency
 `runtime.dry_run: true` also forces observe behavior even if `safety.mode` says `active`.
+
+`auto_tag_new_torrents` baselines all currently visible torrents when first enabled, then adds every
+required tag only to later torrents whose mapped save path is under `paths.download_dir`. It does
+not backfill older torrents or restore tags removed by an operator. State is atomically stored in
+`runtime.job_dir/torrent-automation-state.json`.
+
+`clear_force_start_on_download_complete` clears Force Start only after a managed torrent reports
+`progress >= 1.0` and `amount_left <= 0`. It returns the torrent to normal qB seeding policy rather
+than stopping it immediately. The operation is refused unless qB's share-limit action is **Stop**;
+archive eligibility also rejects a torrent while `force_start` remains true.
+
+### Runtime settings CLI
+
+```console
+qb set ls
+qb set ls --json
+qb set safety.auto_tag_new_torrents true
+qb set safety.clear_force_start_on_download_complete true
+qb set reset safety.auto_tag_new_torrents
+```
+
+Overrides are atomically stored in `runtime-settings.yaml` beside `runtime.state_db` and applied at
+a daemon safe boundary. `ls` shows values, sources, types, and apply modes. Secrets are redacted and
+cannot be passed through this CLI. The hot allow-list is `safety.mode`, `safety.required_tags`, both
+automation switches, `archive.enabled`, `skip_small_files.enabled`, and `runtime.dry_run`; other
+properties require editing the main YAML and restarting the service.
 
 ## Media-library catalog and routing
 

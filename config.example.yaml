@@ -29,6 +29,10 @@ libraries:
 safety:
   mode: observe
   required_tags: ["qb-manager"]
+  # Only torrents added after this switch is enabled are tagged automatically.
+  auto_tag_new_torrents: false
+  # Completed managed torrents leave Force Start and return to normal qB seeding policy.
+  clear_force_start_on_download_complete: false
 
 runtime:
   sync_interval_secs: 15

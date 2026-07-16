@@ -33,6 +33,8 @@ therefore delay the action itself even while polling and queued notification del
 | `library` | Validated catalog, locked atomic updates, and local/rclone backend definitions |
 | `qb` | qBittorrent Web API v2 plus qB 4.x/5.x compatibility |
 | `snapshot` | All-or-nothing application of qB incremental sync deltas |
+| `automation` | Fail-closed new-torrent tagging and exact-hash Force Start normalization |
+| `runtime_settings` | Typed hot-setting allow-list, locked atomic overrides, and redacted inspection |
 | `hooks` | Atomic inbox watcher, validation, SQLite import, retry, and quarantine |
 | `state` | SQLite migrations, instance lock, retries, outbox, observations, actions, assignments, and archive jobs |
 | `archive` | Eligibility, route claim, immutable job state, detach, optimization, backend commit, and cleanup |

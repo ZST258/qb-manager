@@ -337,6 +337,7 @@ mod tests {
             last_activity: 0,
             category: String::new(),
             tags: String::new(),
+            force_start: false,
         }
     }
 

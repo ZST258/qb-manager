@@ -90,7 +90,19 @@ qb check <torrent-hash>
 qb optimize /srv/media/incoming --dry-run
 qb jobs list
 qb lib list
+qb set ls
 ```
+
+运行时安全开关可以在不重启 daemon 的情况下修改：
+
+```console
+qb set safety.auto_tag_new_torrents true
+qb set safety.clear_force_start_on_download_complete true
+```
+
+自动标签会先安全建立当前任务基线，之后只接管新添加的 torrent；下载完成后清除强制启动，
+让 qB 的普通分享率/做种时间策略最终停止做种。`qb set ls` 会显示取值和生效模式；凭据不会
+显示，也不能通过命令行参数传入。
 
 所有 `qb jobs` 子命令都是离线管理操作：它们会获取与守护进程相同的状态排它锁，因此必须
 先停止服务，执行后再启动。`qb status` 可以在线运行，但其中互斥的 `downloading`、`seeding`
