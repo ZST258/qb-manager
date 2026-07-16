@@ -2,14 +2,24 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.*"]
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/create-gh-release-action@v1
+        with:
+          changelog: CHANGELOG.md
+          branch: main
+
   binaries:
+    needs: create-release
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -26,7 +36,7 @@ jobs:
           locked: true
           tar: unix
           leading-dir: true
-          include: LICENSE,README.md,README.zh-CN.md,config.example.yaml,libraries.example.yaml,docs,deploy/qb-manager.service,deploy/compose.yaml,scripts/on-finished.sh,scripts/install.sh
+          include: LICENSE,README.md,README.zh-CN.md,config.example.yaml,libraries.example.yaml,docs,deploy,scripts
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
 
