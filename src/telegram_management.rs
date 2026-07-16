@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use tracing::warn;
 
 use crate::config::Config;
@@ -83,7 +84,21 @@ pub async fn handle(
         return true;
     }
 
-    let normalized_data = normalize_bot_command(update.data.trim());
+    let raw_data = update.data.trim();
+    let expected_username = if first_command_mention(raw_data).is_some() {
+        match notifier.bot_username().await {
+            Ok(username) => Some(username),
+            Err(error) => {
+                warn!(%error, "resolve Telegram bot username failed");
+                return true;
+            }
+        }
+    } else {
+        None
+    };
+    let Some(normalized_data) = normalize_bot_command(raw_data, expected_username) else {
+        return true;
+    };
     let data = normalized_data.as_ref();
     let edit_message_id = if update.is_message {
         None
@@ -102,7 +117,7 @@ pub async fn handle(
         return true;
     }
     if data == "/add" {
-        let html = "<b>QB / ADD TORRENT</b>\n<code>● INPUT READY</code>\n\n回复这条消息并发送一条 <code>magnet:?xt=...</code>。\n任务创建时会自动带上全部 required tags。\n\n<i>建议者发送后只会生成一小时审批提案。</i>";
+        let html = "<b>QB / ADD TORRENT</b>\n<code>● INPUT READY</code>\n\n回复这条消息并发送：\n• 一条 <code>magnet:?xt=...</code>\n• UTF-8 <code>.txt</code>，每行一个 magnet（最多 200 条）\n• 一个或多个 <code>.torrent</code> 文件\n\n可以混合发送 .txt 与 .torrent；任务会自动带上 required tags。\n<i>建议者提交后将生成一小时审批提案。</i>";
         let _ = notifier
             .send_management_html(
                 chat_id,
@@ -145,6 +160,88 @@ pub async fn handle(
         )
         .await;
         return true;
+    }
+    if let Some(document) = update.document.as_ref() {
+        let file_name = document.file_name.to_ascii_lowercase();
+        if file_name.ends_with(".torrent") {
+            if document.file_size > 10 * 1024 * 1024
+                || !matches!(
+                    document.mime_type.as_str(),
+                    "application/x-bittorrent" | "application/octet-stream"
+                )
+            {
+                send_input_error(
+                    notifier,
+                    chat_id,
+                    "仅接受不超过 10 MiB 的有效 .torrent 文件。",
+                )
+                .await;
+                return true;
+            }
+            return mutation(
+                cfg,
+                client,
+                notifier,
+                state,
+                update,
+                role,
+                "add_torrent",
+                json!({
+                    "file_id": document.file_id,
+                    "file_name": document.file_name,
+                    "mime_type": document.mime_type,
+                    "file_size": document.file_size
+                }),
+            )
+            .await;
+        }
+        if !file_name.ends_with(".txt")
+            || !matches!(
+                document.mime_type.as_str(),
+                "text/plain" | "application/octet-stream"
+            )
+        {
+            send_input_error(
+                notifier,
+                chat_id,
+                "仅接受 .txt（最多 256 KiB）或 .torrent（最多 10 MiB）文件。",
+            )
+            .await;
+            return true;
+        }
+        let batch = match notifier
+            .download_management_document(document, 256 * 1024)
+            .await
+        {
+            Ok(bytes) => match parse_magnet_batch(&bytes) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    send_input_error(notifier, chat_id, &error.to_string()).await;
+                    return true;
+                }
+            },
+            Err(error) => {
+                warn!(%error, %chat_id, "download Telegram magnet batch failed");
+                send_input_error(notifier, chat_id, "文件读取失败，请检查格式和大小后重试。").await;
+                return true;
+            }
+        };
+        return mutation(
+            cfg,
+            client,
+            notifier,
+            state,
+            update,
+            role,
+            "add_magnets",
+            json!({
+                "magnets": batch.magnets,
+                "total": batch.total,
+                "invalid": batch.invalid,
+                "duplicates": batch.duplicates
+            }),
+        )
+        .await;
     }
     if data.starts_with("magnet:?xt=") {
         return mutation(
@@ -243,9 +340,14 @@ async fn mutation(
     let chat_id = update.chat_id.parse::<i64>().unwrap_or_default();
     match role {
         TorrentRole::Reader => {
-            let _ = notifier
-                .answer_callback(&update.id, Some("Reader 只有只读权限"))
-                .await;
+            respond_mutation(
+                notifier,
+                update,
+                false,
+                "READ ONLY",
+                "Reader 只有只读权限。",
+            )
+            .await;
         }
         TorrentRole::Proposer => {
             match state.create_telegram_proposal(
@@ -267,9 +369,14 @@ async fn mutation(
                     let _ = notifier
                         .send_management_html(notifier.admin_user_id(), &html, Some(keyboard))
                         .await;
-                    let _ = notifier
-                        .answer_callback(&update.id, Some("提案已发送给 Admin"))
-                        .await;
+                    respond_mutation(
+                        notifier,
+                        update,
+                        true,
+                        "AWAITING ADMIN",
+                        "提案已发送给 Admin，有效期一小时。",
+                    )
+                    .await;
                 }
                 Err(error) => warn!(%error, "create Telegram proposal failed"),
             }
@@ -296,15 +403,77 @@ async fn mutation(
                 }
                 return true;
             }
-            let result = execute_payload(cfg, client, state, action, &payload).await;
-            let text = result.as_ref().map(|_| "操作完成").unwrap_or("操作失败");
-            let _ = notifier.answer_callback(&update.id, Some(text)).await;
+            let result = execute_payload(cfg, client, notifier, state, action, &payload).await;
+            let (title, detail) = if result.is_ok() {
+                if action == "add_magnets" {
+                    let accepted = payload
+                        .get("magnets")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let invalid = payload.get("invalid").and_then(Value::as_u64).unwrap_or(0);
+                    let duplicates = payload
+                        .get("duplicates")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    (
+                        "BATCH ACCEPTED",
+                        format!(
+                            "已向 qBittorrent 提交 {accepted} 条；忽略无效 {invalid} 条、文件内重复 {duplicates} 条。"
+                        ),
+                    )
+                } else if action == "add_magnet" {
+                    (
+                        "TORRENT ACCEPTED",
+                        "Magnet 已提交到 qBittorrent，并附加管理标签。".to_string(),
+                    )
+                } else if action == "add_torrent" {
+                    (
+                        "TORRENT FILE ACCEPTED",
+                        ".torrent 文件已提交到 qBittorrent，并附加管理标签。".to_string(),
+                    )
+                } else {
+                    ("COMPLETED", "操作已完成。".to_string())
+                }
+            } else {
+                ("FAILED", "操作失败，服务日志已记录具体原因。".to_string())
+            };
+            respond_mutation(notifier, update, result.is_ok(), title, &detail).await;
             if let Err(error) = result {
                 warn!(%error, %action, "Telegram admin operation failed");
             }
         }
     }
     true
+}
+
+async fn respond_mutation(
+    notifier: &Notifier,
+    update: &CallbackAction,
+    success: bool,
+    title: &str,
+    detail: &str,
+) {
+    let chat_id = update.chat_id.parse::<i64>().unwrap_or_default();
+    if update.is_message {
+        let html = format!(
+            "<b>QB / ACTION RESULT</b>\n<code>{} {}</code>\n\n{}",
+            if success { "●" } else { "×" },
+            escape(title),
+            escape(detail)
+        );
+        if let Err(error) = notifier
+            .send_management_html(
+                chat_id,
+                &html,
+                Some(json!({"inline_keyboard":[[{"text":"查看 Torrent","callback_data":"tm:list"},{"text":"返回控制舱","callback_data":"tm:menu"}]]})),
+            )
+            .await
+        {
+            warn!(%error, %chat_id, "send Telegram mutation result failed");
+        }
+    } else if let Err(error) = notifier.answer_callback(&update.id, Some(detail)).await {
+        warn!(%error, %chat_id, "answer Telegram mutation callback failed");
+    }
 }
 
 async fn handle_admin_callback(
@@ -365,7 +534,15 @@ async fn handle_admin_callback(
     }
     if decision == "f" && proposal.state == "approved" {
         let _ = state.transition_telegram_proposal(id, "approved", "executing");
-        let result = execute_payload(cfg, client, state, &proposal.action, &proposal.payload).await;
+        let result = execute_payload(
+            cfg,
+            client,
+            notifier,
+            state,
+            &proposal.action,
+            &proposal.payload,
+        )
+        .await;
         let _ = state.transition_telegram_proposal(
             id,
             "executing",
@@ -402,7 +579,15 @@ async fn handle_admin_callback(
             return true;
         }
         let _ = state.transition_telegram_proposal(id, "approved", "executing");
-        let result = execute_payload(cfg, client, state, &proposal.action, &proposal.payload).await;
+        let result = execute_payload(
+            cfg,
+            client,
+            notifier,
+            state,
+            &proposal.action,
+            &proposal.payload,
+        )
+        .await;
         let final_state = if result.is_ok() {
             "completed"
         } else {
@@ -439,6 +624,7 @@ async fn handle_admin_callback(
 async fn execute_payload(
     cfg: &Config,
     client: &mut QbClient,
+    notifier: &Notifier,
     state: &StateStore,
     action: &str,
     payload: &Value,
@@ -450,6 +636,62 @@ async fn execute_payload(
             .context("missing magnet")?;
         client
             .add_magnet(magnet, &cfg.safety.required_tags, false)
+            .await?;
+        return Ok(());
+    }
+    if action == "add_magnets" {
+        let magnets = payload
+            .get("magnets")
+            .and_then(Value::as_array)
+            .context("missing magnet batch")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("invalid magnet batch entry")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        client
+            .add_magnets(&magnets, &cfg.safety.required_tags, false)
+            .await?;
+        return Ok(());
+    }
+    if action == "add_torrent" {
+        let document = crate::notify::TelegramDocument {
+            file_id: payload
+                .get("file_id")
+                .and_then(Value::as_str)
+                .context("missing torrent file_id")?
+                .to_string(),
+            file_name: payload
+                .get("file_name")
+                .and_then(Value::as_str)
+                .context("missing torrent file name")?
+                .to_string(),
+            mime_type: payload
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_string(),
+            file_size: payload
+                .get("file_size")
+                .and_then(Value::as_u64)
+                .context("missing torrent file size")?,
+        };
+        if !document
+            .file_name
+            .to_ascii_lowercase()
+            .ends_with(".torrent")
+        {
+            anyhow::bail!("invalid torrent file name");
+        }
+        let bytes = notifier
+            .download_management_document(&document, 10 * 1024 * 1024)
+            .await?;
+        validate_torrent_bytes(&bytes)?;
+        client
+            .add_torrent_file(bytes, &cfg.safety.required_tags, false)
             .await?;
         return Ok(());
     }
@@ -655,6 +897,81 @@ async fn render_view(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MagnetBatch {
+    magnets: Vec<String>,
+    total: usize,
+    invalid: usize,
+    duplicates: usize,
+}
+
+fn parse_magnet_batch(bytes: &[u8]) -> Result<MagnetBatch> {
+    let text = std::str::from_utf8(bytes).context("文件必须使用 UTF-8 编码")?;
+    let mut magnets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total = 0_usize;
+    let mut invalid = 0_usize;
+    let mut duplicates = 0_usize;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        total += 1;
+        if total > 200 {
+            anyhow::bail!("每个文件最多包含 200 行非空内容");
+        }
+        if !line.starts_with("magnet:?xt=") || line.len() > 16 * 1024 {
+            invalid += 1;
+            continue;
+        }
+        if !seen.insert(line.to_string()) {
+            duplicates += 1;
+            continue;
+        }
+        magnets.push(line.to_string());
+    }
+    if magnets.is_empty() {
+        anyhow::bail!("文件中没有有效的 magnet 链接");
+    }
+    Ok(MagnetBatch {
+        magnets,
+        total,
+        invalid,
+        duplicates,
+    })
+}
+
+fn validate_torrent_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 16 || bytes.len() > 10 * 1024 * 1024 {
+        anyhow::bail!(".torrent 文件为空或超过 10 MiB");
+    }
+    if bytes.first() != Some(&b'd')
+        || bytes.last() != Some(&b'e')
+        || !bytes.windows(b"4:info".len()).any(|part| part == b"4:info")
+    {
+        anyhow::bail!("文件不是有效的 bencoded .torrent 元数据");
+    }
+    Ok(())
+}
+
+async fn send_input_error(notifier: &Notifier, chat_id: i64, detail: &str) {
+    let html = format!(
+        "<b>QB / ADD TORRENT</b>\n<code>× INPUT REJECTED</code>\n\n{}",
+        escape(detail)
+    );
+    if let Err(error) = notifier
+        .send_management_html(
+            chat_id,
+            &html,
+            Some(json!({"inline_keyboard":[[{"text":"返回控制舱","callback_data":"tm:menu"}]]})),
+        )
+        .await
+    {
+        warn!(%error, %chat_id, "send Telegram input error failed");
+    }
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -662,24 +979,38 @@ fn escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Telegram appends `@BotName` to slash commands in groups. Normalize only the
-/// first command token so arguments and non-command messages remain untouched.
-fn normalize_bot_command(value: &str) -> std::borrow::Cow<'_, str> {
+fn first_command_mention(value: &str) -> Option<&str> {
+    let first = value.split_whitespace().next()?;
+    if !first.starts_with('/') {
+        return None;
+    }
+    first.split_once('@').map(|(_, mention)| mention)
+}
+
+/// Telegram appends `@BotName` to slash commands in groups. Normalize only commands addressed
+/// to this bot; commands for another bot are consumed silently so bots can safely share a group.
+fn normalize_bot_command<'a>(
+    value: &'a str,
+    bot_username: Option<&str>,
+) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
 
     let Some(first) = value.split_whitespace().next() else {
-        return Cow::Borrowed(value);
+        return Some(Cow::Borrowed(value));
     };
     if !first.starts_with('/') {
-        return Cow::Borrowed(value);
+        return Some(Cow::Borrowed(value));
     }
     let Some((command, mention)) = first.split_once('@') else {
-        return Cow::Borrowed(value);
+        return Some(Cow::Borrowed(value));
     };
     if command.len() < 2 || mention.is_empty() {
-        return Cow::Borrowed(value);
+        return Some(Cow::Borrowed(value));
     }
-    Cow::Owned(format!("{command}{}", &value[first.len()..]))
+    if !bot_username.is_some_and(|username| username.eq_ignore_ascii_case(mention)) {
+        return None;
+    }
+    Some(Cow::Owned(format!("{command}{}", &value[first.len()..])))
 }
 
 fn log_send_error(result: Result<()>, view: &'static str, chat_id: i64) {
@@ -755,16 +1086,40 @@ mod tests {
 
     #[test]
     fn normalizes_group_command_mentions_without_touching_payloads() {
-        assert_eq!(normalize_bot_command("/start"), "/start");
-        assert_eq!(normalize_bot_command("/start@cloudzstqbbot"), "/start");
-        assert_eq!(normalize_bot_command("/status@CloudZstQbBot"), "/status");
+        assert_eq!(normalize_bot_command("/start", None).unwrap(), "/start");
         assert_eq!(
-            normalize_bot_command("/command@cloudzstqbbot one two"),
+            normalize_bot_command("/start@cloudzstqbbot", Some("cloudzstqbbot")).unwrap(),
+            "/start"
+        );
+        assert_eq!(
+            normalize_bot_command("/status@CloudZstQbBot", Some("cloudzstqbbot")).unwrap(),
+            "/status"
+        );
+        assert_eq!(
+            normalize_bot_command("/command@cloudzstqbbot one two", Some("cloudzstqbbot")).unwrap(),
             "/command one two"
         );
         assert_eq!(
-            normalize_bot_command("magnet:?xt=urn:btih:abc@cloudzstqbbot"),
+            normalize_bot_command("magnet:?xt=urn:btih:abc@cloudzstqbbot", None).unwrap(),
             "magnet:?xt=urn:btih:abc@cloudzstqbbot"
         );
+        assert!(normalize_bot_command("/start@anotherbot", Some("cloudzstqbbot")).is_none());
+        assert!(normalize_bot_command("/start@cloudzstqbbot", None).is_none());
+    }
+
+    #[test]
+    fn parses_bounded_magnet_batch_and_skips_invalid_or_duplicate_lines() {
+        let input = b"\xef\xbb\xbfmagnet:?xt=urn:btih:one\ninvalid\nmagnet:?xt=urn:btih:one\n\nmagnet:?xt=urn:btih:two\n";
+        let batch = parse_magnet_batch(input).unwrap();
+        assert_eq!(batch.total, 4);
+        assert_eq!(batch.invalid, 1);
+        assert_eq!(batch.duplicates, 1);
+        assert_eq!(batch.magnets.len(), 2);
+    }
+
+    #[test]
+    fn torrent_file_gate_rejects_arbitrary_binary_data() {
+        assert!(validate_torrent_bytes(b"not a torrent file").is_err());
+        assert!(validate_torrent_bytes(b"d4:infod4:name3:fooee").is_ok());
     }
 }

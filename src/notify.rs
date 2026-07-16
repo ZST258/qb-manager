@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
@@ -13,6 +13,7 @@ use crate::state::StateStore;
 const TELEGRAM_RESPONSE_LIMIT: usize = 256 * 1024;
 const TELEGRAM_UPDATES_LIMIT: usize = 4 * 1024 * 1024;
 const TELEGRAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TELEGRAM_DOCUMENT_MAX: usize = 10 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Notifier {
@@ -39,6 +40,7 @@ pub struct Notifier {
     state: Option<Arc<StateStore>>,
     management_enabled: bool,
     admin_user_id: i64,
+    bot_username: Arc<OnceLock<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,15 @@ pub struct CallbackAction {
     pub from_username: String,
     pub is_group: bool,
     pub is_message: bool,
+    pub document: Option<TelegramDocument>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramDocument {
+    pub file_id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub file_size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +135,7 @@ impl Notifier {
             state: None,
             management_enabled: n.telegram.management.enabled,
             admin_user_id: cfg.telegram_admin_user_id(),
+            bot_username: Arc::new(OnceLock::new()),
         }
     }
 
@@ -161,6 +173,60 @@ impl Notifier {
 
     fn api_url(&self, method: &str) -> String {
         format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
+    }
+
+    pub async fn download_management_document(
+        &self,
+        document: &TelegramDocument,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let limit = limit.min(TELEGRAM_DOCUMENT_MAX);
+        if document.file_id.is_empty() || document.file_size > limit as u64 {
+            bail!("Telegram document is missing or exceeds {limit} bytes");
+        }
+        let response = self
+            .client
+            .post(self.api_url("getFile"))
+            .json(&json!({"file_id": document.file_id}))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram getFile: {}", error.without_url()))?;
+        let status = response.status();
+        let body = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram getFile failed: HTTP {status}");
+        }
+        let value: Value = serde_json::from_slice(&body).context("parse Telegram getFile")?;
+        let file_path = value
+            .pointer("/result/file_path")
+            .and_then(Value::as_str)
+            .context("Telegram getFile response missing file_path")?;
+        if file_path.is_empty()
+            || file_path.starts_with('/')
+            || file_path.contains("..")
+            || file_path.contains(['\\', '?', '#'])
+        {
+            bail!("Telegram returned an unsafe file path");
+        }
+        let url = format!(
+            "https://api.telegram.org/file/bot{}/{}",
+            self.bot_token, file_path
+        );
+        let response = self
+            .client
+            .get(url)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Telegram document download: {}", error.without_url())
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Telegram document download failed: HTTP {status}");
+        }
+        read_body_limited(response, limit).await
     }
 
     async fn send_telegram(&self, html: &str, reply_markup: Option<Value>) -> Result<Option<i64>> {
@@ -220,6 +286,36 @@ impl Notifier {
 
     pub fn admin_user_id(&self) -> i64 {
         self.admin_user_id
+    }
+
+    pub async fn bot_username(&self) -> Result<&str> {
+        if let Some(username) = self.bot_username.get() {
+            return Ok(username);
+        }
+        let response = self
+            .client
+            .post(self.api_url("getMe"))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram getMe: {}", error.without_url()))?;
+        let status = response.status();
+        let body = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram getMe failed: HTTP {status}");
+        }
+        let value: Value = serde_json::from_slice(&body).context("parse Telegram getMe")?;
+        let username = value
+            .pointer("/result/username")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("Telegram getMe response missing username")?
+            .to_string();
+        let _ = self.bot_username.set(username);
+        self.bot_username
+            .get()
+            .map(String::as_str)
+            .context("cache Telegram bot username")
     }
 
     pub async fn send_management_html(
@@ -1063,6 +1159,29 @@ impl Notifier {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let is_group = matches!(chat_type, "group" | "supergroup");
+            let document = if is_message {
+                cq.get("document").and_then(|value| {
+                    Some(TelegramDocument {
+                        file_id: value.get("file_id")?.as_str()?.to_string(),
+                        file_name: value
+                            .get("file_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        mime_type: value
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        file_size: value
+                            .get("file_size")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u64::MAX),
+                    })
+                })
+            } else {
+                None
+            };
             if !self.management_enabled && chat_id != self.chat_id {
                 warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
                 continue;
@@ -1083,6 +1202,7 @@ impl Notifier {
                 from_username,
                 is_group,
                 is_message,
+                document,
             });
         }
         Ok(out)
@@ -1399,6 +1519,7 @@ mod tests {
             state: None,
             management_enabled: false,
             admin_user_id: 123,
+            bot_username: Arc::new(OnceLock::new()),
         }
     }
 

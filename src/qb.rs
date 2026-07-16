@@ -379,6 +379,60 @@ impl QbClient {
         .await
     }
 
+    pub async fn add_magnets(
+        &mut self,
+        magnets: &[String],
+        tags: &[String],
+        paused: bool,
+    ) -> Result<()> {
+        if magnets.is_empty() || magnets.len() > 200 {
+            bail!("magnet batch must contain between 1 and 200 entries");
+        }
+        for magnet in magnets {
+            if !magnet.starts_with("magnet:?xt=") || magnet.len() > 16 * 1024 {
+                bail!("invalid or oversized magnet URI in batch");
+            }
+        }
+        let urls = magnets.join("\n");
+        let joined = tags.join(",");
+        let paused = if paused { "true" } else { "false" };
+        self.post_form_ok(
+            "api/v2/torrents/add",
+            &[
+                ("urls", urls.as_str()),
+                ("tags", joined.as_str()),
+                ("paused", paused),
+            ],
+        )
+        .await
+    }
+
+    pub async fn add_torrent_file(
+        &mut self,
+        torrent: Vec<u8>,
+        tags: &[String],
+        paused: bool,
+    ) -> Result<()> {
+        if torrent.is_empty() || torrent.len() > 10 * 1024 * 1024 {
+            bail!("invalid or oversized torrent file");
+        }
+        let part = reqwest::multipart::Part::bytes(torrent)
+            .file_name("upload.torrent")
+            .mime_str("application/x-bittorrent")?;
+        let form = reqwest::multipart::Form::new()
+            .part("torrents", part)
+            .text("tags", tags.join(","))
+            .text("paused", if paused { "true" } else { "false" });
+        let url = self.url("api/v2/torrents/add")?;
+        let response = self.send(self.client.post(url).multipart(form)).await?;
+        let status = response.status();
+        let body = read_text_limited(response, SMALL_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("torrents/add file failed: HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
     async fn torrent_action_compat(
         &mut self,
         hash: &str,
