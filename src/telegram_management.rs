@@ -25,12 +25,15 @@ pub async fn handle(
     let admin = notifier.admin_user_id();
     let chat_id = update.chat_id.parse::<i64>().unwrap_or_default();
     let role = if update.is_group {
-        if !notifier.admin_is_in_group(chat_id).await {
-            return true;
-        }
+        // An update authored by the configured Admin is itself authoritative proof that the
+        // Admin is currently in the group. `getChatMember` for another user is only guaranteed
+        // when the bot is a group administrator, so do not let that API limitation mute Admin.
         if update.from_user_id == admin {
             TorrentRole::Admin
         } else {
+            if !notifier.admin_is_in_group(chat_id).await {
+                return true;
+            }
             match state.telegram_group_role(chat_id, update.from_user_id) {
                 Ok(Some(role)) if role == "reader" => TorrentRole::Reader,
                 Ok(Some(role)) if role == "proposer" => TorrentRole::Proposer,
@@ -48,9 +51,12 @@ pub async fn handle(
                         {"text":"设为 Reader","callback_data":format!("tmg:r:{chat_id}:{}", update.from_user_id)},
                         {"text":"设为建议者","callback_data":format!("tmg:p:{chat_id}:{}", update.from_user_id)}
                     ],[{"text":"拒绝","callback_data":format!("tmg:x:{chat_id}:{}", update.from_user_id)}]]});
-                    let _ = notifier
+                    if let Err(error) = notifier
                         .send_management_html(admin, &html, Some(keyboard))
-                        .await;
+                        .await
+                    {
+                        warn!(%error, %chat_id, "send Telegram group access request failed");
+                    }
                     return true;
                 }
             }
@@ -77,9 +83,10 @@ pub async fn handle(
         return true;
     }
 
-    let data = update.data.trim();
+    let normalized_data = normalize_bot_command(update.data.trim());
+    let data = normalized_data.as_ref();
     if matches!(data, "/start" | "/menu" | "/help") || data == "tm:menu" {
-        let _ = send_menu(notifier, chat_id, role).await;
+        log_send_error(send_menu(notifier, chat_id, role).await, "menu", chat_id);
         return true;
     }
     if data == "/add" {
@@ -106,11 +113,19 @@ pub async fn handle(
         return true;
     }
     if data == "/torrents" || data == "tm:list" {
-        let _ = send_list(cfg, client, notifier, chat_id).await;
+        log_send_error(
+            send_list(cfg, client, notifier, chat_id).await,
+            "torrent list",
+            chat_id,
+        );
         return true;
     }
     if data == "/status" || data == "tm:status" {
-        let _ = send_status(cfg, client, notifier, state, chat_id, role).await;
+        log_send_error(
+            send_status(cfg, client, notifier, state, chat_id, role).await,
+            "status",
+            chat_id,
+        );
         return true;
     }
     if data.starts_with("magnet:?xt=") {
@@ -127,7 +142,11 @@ pub async fn handle(
         .await;
     }
     if let Some(selector) = data.strip_prefix("tm:show:") {
-        let _ = send_detail(cfg, client, notifier, chat_id, selector, role).await;
+        log_send_error(
+            send_detail(cfg, client, notifier, chat_id, selector, role).await,
+            "torrent detail",
+            chat_id,
+        );
         return true;
     }
     for (prefix, action) in [
@@ -577,6 +596,32 @@ fn escape(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+
+/// Telegram appends `@BotName` to slash commands in groups. Normalize only the
+/// first command token so arguments and non-command messages remain untouched.
+fn normalize_bot_command(value: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let Some(first) = value.split_whitespace().next() else {
+        return Cow::Borrowed(value);
+    };
+    if !first.starts_with('/') {
+        return Cow::Borrowed(value);
+    }
+    let Some((command, mention)) = first.split_once('@') else {
+        return Cow::Borrowed(value);
+    };
+    if command.len() < 2 || mention.is_empty() {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!("{command}{}", &value[first.len()..]))
+}
+
+fn log_send_error(result: Result<()>, view: &'static str, chat_id: i64) {
+    if let Err(error) = result {
+        warn!(%error, %chat_id, view, "Telegram management reply failed");
+    }
+}
 fn truncate(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -628,5 +673,20 @@ mod tests {
         assert_eq!(progress_bar(2.0), "▰".repeat(10));
         assert_eq!(escape("A&B <x>"), "A&amp;B &lt;x&gt;");
         assert_eq!(status_word("stalledDL"), "↓ DOWNLOAD");
+    }
+
+    #[test]
+    fn normalizes_group_command_mentions_without_touching_payloads() {
+        assert_eq!(normalize_bot_command("/start"), "/start");
+        assert_eq!(normalize_bot_command("/start@cloudzstqbbot"), "/start");
+        assert_eq!(normalize_bot_command("/status@CloudZstQbBot"), "/status");
+        assert_eq!(
+            normalize_bot_command("/command@cloudzstqbbot one two"),
+            "/command one two"
+        );
+        assert_eq!(
+            normalize_bot_command("magnet:?xt=urn:btih:abc@cloudzstqbbot"),
+            "magnet:?xt=urn:btih:abc@cloudzstqbbot"
+        );
     }
 }

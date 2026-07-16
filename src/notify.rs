@@ -264,13 +264,27 @@ impl Notifier {
             .timeout(TELEGRAM_SEND_TIMEOUT)
             .send()
             .await;
-        let Ok(response) = response else { return false };
+        let Ok(response) = response else {
+            warn!(group_id, "Telegram getChatMember request failed");
+            return false;
+        };
+        let http_status = response.status();
         let Ok(bytes) = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await else {
+            warn!(group_id, "Telegram getChatMember response read failed");
             return false;
         };
+        if !http_status.is_success() {
+            warn!(group_id, %http_status, "Telegram getChatMember returned an error");
+            return false;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            warn!(group_id, "Telegram getChatMember response was invalid JSON");
             return false;
         };
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            warn!(group_id, "Telegram getChatMember was not accepted");
+            return false;
+        }
         let status = value
             .pointer("/result/status")
             .and_then(Value::as_str)
