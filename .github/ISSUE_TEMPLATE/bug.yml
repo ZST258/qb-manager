@@ -1,0 +1,48 @@
+name: Bug report
+description: Report reproducible behavior without production secrets or private data.
+title: "[bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not paste API keys, bot tokens, private torrent names, paths, or databases.
+  - type: input
+    id: version
+    attributes:
+      label: qb-manager version
+      placeholder: v0.1.0 / commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment
+      options: [systemd with Docker qBittorrent, Docker Compose, other]
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Actual behavior and minimal reproduction
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted doctor/status output
+      render: text
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Data-safety confirmation
+      options:
+        - label: I removed all credentials, private names, hashes, paths, and personal data.
+          required: true
+        - label: This is not a confidential security report.
+          required: true

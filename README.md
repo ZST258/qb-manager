@@ -1,224 +1,143 @@
 # qb-manager
 
-qBittorrent archive manager (Rust).
+[简体中文](README.zh-CN.md) · English
 
-Seeding/share policy is managed by **qBittorrent** (ratio / seeding time).  
-qb-manager only archives when download is complete and qB has stopped seeding:
+`qb-manager` is a safety-first qBittorrent archive manager for large, slow disks. It watches a
+qBittorrent 4.x/5.x instance, receives completion hooks from Docker deployments, and performs
+bounded archive, media, duplicate, and dead-torrent workflows.
 
-- qB 5.x: `state=stoppedUP`
-- qB 4.x alias: `state=pausedUP`
+The default configuration is observe-only. A mutation is allowed only when the service is in
+`active` mode and the torrent has every tag in `safety.required_tags` (default: `qb-manager`).
 
-Then:
+## Why it exists
 
-1. Remove the torrent from qBittorrent (`deleteFiles=false`)
-2. Delete files smaller than 128MB (on-disk cleanup at archive time)
-3. Normalize bare video files into a folder named by extracted code (e.g. `SSIS-082`)
-4. Move the folder to `dest_dir`
+- Keep qBittorrent responsive on rotational or low-IO storage: incremental API sync, one HDD-heavy
+  operation by default, cached library indexes, and bounded media probes.
+- Make archive operations recoverable: SQLite WAL state, an exact qBittorrent file manifest,
+  atomic same-filesystem rename, staged cross-filesystem copy, and startup reconciliation.
+- Make destructive actions reviewable: escaped Telegram HTML cards, an allowed-user list,
+  immediate callback acknowledgement, five-minute two-step confirmation, and live revalidation.
+- Keep Docker hooks reliable: qBittorrent writes one atomic event file to a shared inbox; the host
+  or manager container imports it into SQLite before removing the file.
 
-### Skip small files while downloading
+## Safety model
 
-Every poll (default 300s), for torrents that already have metadata:
+New installations cannot mutate qBittorrent or files.
 
-- Files with size **&lt; `rules.min_file_size_mb`** (default 128) get qB **priority 0** (do not download)
-- **No Telegram** notification
-- Archive-time step 2 above is **kept** as a disk cleanup fallback
+1. `safety.mode` starts as `observe`.
+2. Archive, dead-torrent, codec, duplicate, skip-small-file, and faststart features start disabled.
+3. Active mutations require all configured tags on the live torrent.
+4. Telegram never deletes a local directory directly. It re-fetches the torrent, validates its
+   tags and canonical path, then asks qBittorrent to delete it.
+5. Archive destination conflicts fail by default; directories are never merged.
+6. Dead-torrent deletion is audited before the qBittorrent API call.
 
-### Dead torrents
+Read [Architecture](docs/architecture.md) for the invariants and failure model.
 
-Separate from archive. When enabled:
+## Quick start
 
-- Incomplete download stalled for `download_dead_after_days` (default 3) with 0 seeds and 0 dlspeed → delete
-- Magnet without metadata for `meta_dead_after_hours` (default 12) → delete
-
-Before delete, a JSON line is appended to `dead_torrent.audit_log` (magnet, added_on, reason, …).  
-If audit write fails, delete is skipped.
-
-### Telegram notify
-
-Optional alerts via Bot API (`notify` section):
-
-- dead torrent removed
-- archive / audit errors
-- repeated poll failures
-- **codec incompatible** (cannot Direct Play): message includes buttons
-  - `删除种子+文件` — remove torrent + files from qB
-  - `忽略` — stop further alerts for this hash
-
-Set `notify.enabled: true` with `bot_token` and `chat_id`.
-
-### Direct Play codec check
-
-Requires host `ffprobe`. Target client: **Edge Chromium Direct Play** (Jellyfin Web
-with remux/transcode disabled).
-
-Default allowlist:
-
-- video: `h264/avc`, `hevc/h265`
-- audio: `aac`, `mp3`, `ac3`, `eac3`, `opus`, `flac`
-- containers: `mp4`, `m4v`, `mov`, `mkv`
-
-Codec aliases are normalized (`avc1`→`h264`, `hev1`→`hevc`, `ac-3`→`ac3`, …).
-
-Daemon scans completed torrents and alerts on Telegram when incompatible.
-
-### MP4 faststart (Direct Play open speed)
-
-Many releases ship MP4 with `moov` at the **end** of the file. With remux/transcode
-disabled, Edge must fetch the index from EOF before playback starts → long stall on
-large files.
-
-After codec check **Ok** and the torrent is **removed from qB** (files still on disk),
-archive runs a **copy remux** (`ffmpeg -c copy`):
-
-- `-movflags +faststart` (moov at front)
-- `-map 0:v:0 -map 0:a:0` (primary A/V only; drop cover/extra tracks)
-- timestamp fix only when `start_time` looks wrong
-
-Never remux while the torrent is still in qB (would break piece hashes).
-
-#### CLI (library backfill)
+Requirements: Linux, qBittorrent with Web API v2, and optionally `ffprobe`/`ffmpeg` for media
+features. Prebuilt releases target Linux x86_64 and aarch64.
 
 ```bash
-qb optimize /emby/pikpak
-qb optimize /emby/pikpak/SSIS-708
-qb optimize /path/to/file.mp4
-qb optimize /emby/pikpak --dry-run
+# Create a private, observe-only starter config. Existing files are never overwritten.
+qb-manager init --output ./config.yaml
+
+# Edit endpoint, host paths, path_map, and credential-file paths.
+qb-manager --config ./config.yaml doctor
+
+# Pure read-only plan: no SQLite, hooks, Telegram, qB writes, or filesystem writes.
+qb-manager --config ./config.yaml run --once --dry-run
+
+qb-manager --config ./config.yaml status
+qb-manager --config ./config.yaml run
 ```
 
-Exit: `0` ok/skip · `2` some failures · `1` error
+The release installer also creates the short `qb` command:
 
-Docker scripts (`on-finished.sh`) only queue codec/dup checks; host daemon does remux.
+```bash
+qb find SSIS-522
+qb check <torrent-hash>
+qb optimize /srv/media/incoming --dry-run
+qb jobs list
+```
 
-### Duplicate check
+Do not change `safety.mode` to `active` until `doctor` and the pure dry-run match your intended
+scope. Tag only the torrents that this service should manage.
 
-When a new torrent appears (daemon scan every `dup_check.new_torrent_scan_secs`, default **300s**), or via finished-queue / CLI:
+## qBittorrent in Docker
 
-1. Extract + normalize code (e.g. `ABP-984-UC` → `ABP-984`)
-2. Match against **other qB torrents** and **`paths.dest_dir`** top-level folders
-3. If duplicate → Telegram with buttons:
-   - `删除任务+文件` — remove **this** torrent + its download files
-   - `保留` — keep and stop further alerts for this hash
-4. No extractable code → skip (no alert)
-
-#### qBittorrent Docker external program
-
-qB runs **inside Docker** and cannot call host `/usr/local/bin/qb-manager`.
-
-Use the container wrapper (mounted as `/scripts`):
+Mount [scripts/on-finished.sh](scripts/on-finished.sh) into the qBittorrent container and share the
+configured inbox with `qb-manager`:
 
 ```text
-# Options → Downloads → Run external program on torrent finished
+qBittorrent → Options → Downloads → Run external program on torrent finished
 /scripts/on-finished.sh "%I"
 ```
 
-This queues both codec and dup checks (`/downloads/.codec-check-queue`, `/downloads/.dup-check-queue`).  
-Host `qb-manager` drains queues and also scans **newly added** hashes every 5 minutes.
+The hook only validates the hash and atomically writes a versioned JSON event. It does not need the
+`qb-manager` binary or network access. The default container inbox is
+`/downloads/.qb-manager/inbox`; map it to `hooks.finished.inbox_dir` on the manager side.
 
-#### Host CLI (manual)
+See [Deployment](docs/deployment.md) for systemd and Compose examples.
 
-```bash
-qb --config /etc/qb-manager/config.yaml check <HASH>
-qb --config /etc/qb-manager/config.yaml check /path/to/content
-qb --config /etc/qb-manager/config.yaml check SSIS-588
-qb --config /etc/qb-manager/config.yaml optimize /emby/pikpak
-qb --config /etc/qb-manager/config.yaml doctor
-```
+## Telegram HTML interface
 
-Exit codes:
+Telegram messages use `parse_mode: HTML` and a consistent operational-card layout:
 
-- `check-format`: `0` OK · `2` incompatible · `3` no media · `1` error
-- `check-dup`: `0` OK · `2` duplicate · `3` no code · `1` error
-- `faststart`: `0` ok/skip · `2` some failures · `1` error
+- status icon and localized title;
+- instance, torrent name, hash, and destination as structured fields;
+- escaped `<pre>` details for errors or probe reports;
+- a concise risk note and localized inline buttons.
+
+All torrent names, paths, qB responses, and process errors are HTML-escaped. Destructive buttons
+are available only to `allowed_user_ids` and lead to a separate confirmation card. Callback state
+and Telegram offsets survive restarts; a crash during deletion is marked for review and is never
+blindly replayed.
+
+## Features
+
+- Archive after qB stops seeding (`stoppedUP` on qB 5.x, `pausedUP` on qB 4.x).
+- Durable completion-hook ingestion with retry, exponential backoff, quarantine, and dead letter.
+- Continuous dead-torrent observation; progress or state recovery resets the timer.
+- Duplicate checks against qB and a cached top-level library index.
+- Optional small-file priority filtering through qB before download.
+- Optional Direct Play codec checks and copy-remux faststart, with hard process timeouts.
+- Durable Telegram outbox and idempotent notification keys.
+- Human and JSON output for `status`, `doctor`, and `jobs list`.
+
+## Documentation
+
+- [Configuration reference](docs/configuration.md)
+- [Deployment: systemd and Docker Compose](docs/deployment.md)
+- [Architecture and performance model](docs/architecture.md)
+- [Recovery and durable jobs](docs/recovery.md)
+- [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+
+Chinese versions are linked from each document.
+
 ## Build
+
+The minimum supported Rust version is 1.88.
 
 ```bash
 cargo build --release
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
-Binary: `target/release/qb-manager`
-
-The portable release uses fat LTO, one codegen unit, symbol stripping, and
-`panic=abort`. To tune the binary for the bigdisk CPU, build on that host with:
+For a deployment-specific native build:
 
 ```bash
 ./scripts/build-native.sh
 ```
 
-## Config
+## Project status
 
-Copy and edit:
+`0.1.x` is the first public release line. Configuration is versioned, but the application is not
+published as a stable Rust library API. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
-```bash
-cp config.example.yaml /etc/qb-manager/config.yaml
-chmod 600 /etc/qb-manager/config.yaml
-```
+## License
 
-Important fields:
-
-- `qbittorrent.endpoint` — e.g. `http://127.0.0.1:8080`
-- `qbittorrent.api_key` — Bearer token (qBittorrent >= 5.2)
-- `paths.download_dir` — host path mapped to qB downloads
-- `paths.dest_dir` — final library path
-- `daemon.dry_run` — `true` to log only
-
-## Run
-
-```bash
-./target/release/qb-manager --config ./config.yaml run
-```
-
-```bash
-RUST_LOG=debug ./target/release/qb-manager --config ./config.yaml
-```
-
-On the server, config defaults to `/etc/qb-manager/config.yaml` (or `$QB_MANAGER_CONFIG`).  
-Short name: `qb` → same binary as `qb-manager`.
-
-### Search (grep)
-
-```bash
-qb find SSIS          # list all SSIS* in library + qB
-qb find SSIS-522      # exact / normalized code
-qb find abp984
-qb find SSIS --source library
-qb find SSIS -q       # quiet paths only
-```
-
-Exit: `0` hits · `1` no match · other = error
-
-### Duplicate check (short)
-
-```bash
-qb check SSIS-522
-qb check HASH --only duplicate
-```
-
-Exit: `0` ok · `2` duplicate · `3` no code · `1` error
-
-## systemd
-
-```bash
-sudo install -m 755 target/release/qb-manager /usr/local/bin/qb-manager
-sudo mkdir -p /etc/qb-manager
-sudo cp config.example.yaml /etc/qb-manager/config.yaml
-sudo chmod 600 /etc/qb-manager/config.yaml
-# edit dest_dir / ReadWritePaths in unit
-sudo cp deploy/qb-manager.service /etc/systemd/system/qb-manager.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now qb-manager
-sudo journalctl -u qb-manager -f
-```
-
-## Auth
-
-Priority:
-
-1. `api_key` → `Authorization: Bearer ...`
-2. else `username`/`password` → cookie login
-3. else no auth (localhost bypass)
-
-Verify API key:
-
-```bash
-curl -sS -H "Authorization: Bearer <key>" http://127.0.0.1:8080/api/v2/app/version
-```
+MIT. See [LICENSE](LICENSE).

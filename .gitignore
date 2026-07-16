@@ -1,2 +1,13 @@
 /target
-config.yaml
+/dist
+/config.yaml
+/.env
+/.idea
+/.vscode
+/credentials
+/state
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tmp

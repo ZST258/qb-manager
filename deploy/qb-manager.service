@@ -1,16 +1,46 @@
 [Unit]
-Description=qBittorrent archive manager
-After=network-online.target docker.service
+Description=Safety-first qBittorrent archive manager
+Documentation=https://github.com/ZST258/qb-manager
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+User=qb-manager
+Group=qb-manager
+UMask=0077
 ExecStart=/usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml run
 Restart=on-failure
-RestartSec=10
+RestartSec=10s
+TimeoutStopSec=60s
+StateDirectory=qb-manager
+LogsDirectory=qb-manager
+RuntimeDirectory=qb-manager
+
+# Keep /srv paths on their original mount so same-filesystem rename remains atomic.
+ProtectSystem=full
+PrivateTmp=true
 NoNewPrivileges=true
-# Avoid ProtectSystem/ReadWritePaths: systemd bind-mounts each path separately,
-# which breaks rename() between same-disk directories (EXDEV / cross-device copy).
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+# Favor interactive qBittorrent traffic over background disk work on shared HDDs.
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+LimitNOFILE=8192
 
 [Install]
 WantedBy=multi-user.target

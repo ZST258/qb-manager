@@ -1,0 +1,9 @@
+target
+.git
+.github
+config.yaml
+credentials
+state
+*.db
+*.db-wal
+*.db-shm
