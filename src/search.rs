@@ -44,7 +44,8 @@ fn plan_query(query: &str, strip: &[String]) -> QueryPlan {
         let has_digit = raw.chars().any(|c| c.is_ascii_digit());
         if !letters.is_empty() && !has_digit && letters.len() >= 2 && letters.len() <= 12 {
             Some(letters)
-        } else if !letters.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        } else if !letters.is_empty() && raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
             // mixed but no extractable code — still try letter run as prefix if starts with letters
             let head: String = raw_upper
                 .chars()
@@ -228,10 +229,7 @@ pub fn format_hit(hit: &SearchHit, quiet: bool) -> String {
     let code = hit.code.as_deref().unwrap_or("-");
     if quiet {
         return match hit.source {
-            "library" => hit
-                .path
-                .clone()
-                .unwrap_or_else(|| hit.name.clone()),
+            "library" => hit.path.clone().unwrap_or_else(|| hit.name.clone()),
             "qb" => format!(
                 "{} {}",
                 hit.hash

@@ -53,6 +53,8 @@ pub struct CodecStateEntry {
     pub content_path: String,
     pub bad_summary: String,
     pub updated_at: u64,
+    #[serde(default)]
+    pub check_key: String,
 }
 
 impl CodecState {
@@ -64,12 +66,8 @@ impl CodecState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create state dir {}", parent.display()))?;
-        }
-        let raw = serde_json::to_string_pretty(self).context("serialize codec state")?;
-        fs::write(path, raw).with_context(|| format!("write state {}", path.display()))
+        crate::jobs::write_atomic(path, self)
+            .with_context(|| format!("write state {}", path.display()))
     }
 
     pub fn get(&self, hash: &str) -> Option<&CodecStateEntry> {
@@ -92,13 +90,42 @@ impl CodecState {
                 content_path: content_path.to_string(),
                 bad_summary: bad_summary.to_string(),
                 updated_at: now_unix(),
+                check_key: String::new(),
             },
         );
+    }
+
+    pub fn set_checked(
+        &mut self,
+        hash: &str,
+        status: &str,
+        name: &str,
+        content_path: &str,
+        summary: &str,
+        check_key: String,
+    ) {
+        self.set(hash, status, name, content_path, summary);
+        if let Some(entry) = self.entries.get_mut(hash) {
+            entry.check_key = check_key;
+        }
     }
 
     pub fn remove(&mut self, hash: &str) {
         self.entries.remove(hash);
     }
+}
+
+pub fn torrent_check_key(cfg: &Config, torrent: &crate::qb::Torrent) -> String {
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        torrent.hash,
+        torrent.total_size,
+        torrent.completion_on,
+        cfg.codec_check.require_audio,
+        cfg.codec_check.allowed_video_codecs.join(","),
+        cfg.codec_check.allowed_audio_codecs.join(","),
+        cfg.codec_check.allowed_containers.join(",")
+    )
 }
 
 fn now_unix() -> u64 {
@@ -249,7 +276,10 @@ fn container_allowed(format_name: &str, allowed: &[String]) -> bool {
             continue;
         }
         // exact token or common aliases (mov,mp4,m4a... contains mp4)
-        if parts.iter().any(|p| p == &a || p.contains(&a) || a.contains(p.as_str())) {
+        if parts
+            .iter()
+            .any(|p| p == &a || p.contains(&a) || a.contains(p.as_str()))
+        {
             return true;
         }
         // matroska/webm family
@@ -404,11 +434,7 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
         false
     };
     let ok = v_ok && a_ok && c_ok;
-    let reason = if ok {
-        "ok".into()
-    } else {
-        reasons.join("; ")
-    };
+    let reason = if ok { "ok".into() } else { reasons.join("; ") };
 
     Ok(VideoProbe {
         path: String::new(),
@@ -422,7 +448,12 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
     })
 }
 
-pub fn check_path(cfg: &Config, content_path: &Path, hash: &str, name: &str) -> Result<CheckReport> {
+pub fn check_path(
+    cfg: &Config,
+    content_path: &Path,
+    hash: &str,
+    name: &str,
+) -> Result<CheckReport> {
     let videos_paths = collect_videos(content_path, cfg)?;
     if videos_paths.is_empty() {
         return Ok(CheckReport {

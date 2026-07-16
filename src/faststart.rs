@@ -81,7 +81,7 @@ fn is_target_ext(path: &Path, exts: &[String]) -> bool {
 /// True if `moov` appears in the first `probe_bytes` of the file.
 pub fn moov_in_head(path: &Path, probe_bytes: usize) -> Result<bool> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut buf = vec![0u8; probe_bytes.min(8 * 1024 * 1024).max(64)];
+    let mut buf = vec![0u8; probe_bytes.clamp(64, 8 * 1024 * 1024)];
     let n = f.read(&mut buf)?;
     Ok(find_fourcc(&buf[..n], b"moov"))
 }
@@ -256,11 +256,12 @@ fn run_ffmpeg_remux(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -> Resul
         bail!("faststart.ffmpeg_path is empty");
     }
 
-    let mut args: Vec<String> = Vec::new();
-    args.push("-y".into());
-    args.push("-hide_banner".into());
-    args.push("-loglevel".into());
-    args.push("error".into());
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
     if fix_ts {
         args.push("-fflags".into());
         args.push("+genpts".into());
@@ -441,13 +442,8 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
     }
 
     // atomic replace on same filesystem
-    fs::rename(&tmp, path).with_context(|| {
-        format!(
-            "rename {} -> {}",
-            tmp.display(),
-            path.display()
-        )
-    })?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
 
     Ok(FileResult {
         path: path.to_path_buf(),

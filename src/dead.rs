@@ -93,7 +93,11 @@ fn unix_to_rfc3339(ts: i64) -> String {
 }
 
 /// Classify dead torrent. Returns None if not dead.
-pub fn classify_dead(t: &Torrent, cfg: &DeadTorrentConfig, now: i64) -> Option<(DeadReason, String)> {
+pub fn classify_dead(
+    t: &Torrent,
+    cfg: &DeadTorrentConfig,
+    now: i64,
+) -> Option<(DeadReason, String)> {
     if !cfg.enabled {
         return None;
     }
@@ -108,8 +112,7 @@ pub fn classify_dead(t: &Torrent, cfg: &DeadTorrentConfig, now: i64) -> Option<(
     let age_days = age_secs as f64 / 86400.0;
 
     // B: metadata timeout
-    let meta_missing = !t.has_metadata
-        || matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
+    let meta_missing = !t.has_metadata || matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
     if meta_missing {
         let limit = (cfg.meta_dead_after_hours as i64).saturating_mul(3600);
         if age_secs >= limit {
@@ -160,12 +163,7 @@ pub fn classify_dead(t: &Torrent, cfg: &DeadTorrentConfig, now: i64) -> Option<(
 fn is_incomplete_download_state(state: &str) -> bool {
     matches!(
         state,
-        "stalledDL"
-            | "downloading"
-            | "forcedDL"
-            | "queuedDL"
-            | "checkingDL"
-            | "allocating"
+        "stalledDL" | "downloading" | "forcedDL" | "queuedDL" | "checkingDL" | "allocating"
     )
 }
 
@@ -267,6 +265,7 @@ mod tests {
             tracker: String::new(),
             infohash_v1: "abc".into(),
             infohash_v2: String::new(),
+            completion_on: 0,
         }
     }
 

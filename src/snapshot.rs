@@ -1,0 +1,95 @@
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+
+use crate::qb::{QbClient, SyncDelta, Torrent};
+
+#[derive(Debug, Default)]
+pub struct TorrentSnapshot {
+    rid: u64,
+    by_hash: HashMap<String, Torrent>,
+}
+
+impl TorrentSnapshot {
+    pub async fn initialize(client: &mut QbClient) -> Result<Self> {
+        let torrents = client.list_torrents().await?;
+        Ok(Self {
+            rid: 0,
+            by_hash: torrents.into_iter().map(|t| (t.hash.clone(), t)).collect(),
+        })
+    }
+
+    pub async fn refresh(&mut self, client: &mut QbClient) -> Result<()> {
+        match client.sync_maindata(self.rid).await {
+            Ok(delta) => self.apply(delta),
+            Err(_) => {
+                let torrents = client.list_torrents().await?;
+                self.by_hash = torrents.into_iter().map(|t| (t.hash.clone(), t)).collect();
+                self.rid = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn apply(&mut self, delta: SyncDelta) -> Result<()> {
+        if delta.full_update {
+            self.by_hash.clear();
+        }
+        for hash in delta.torrents_removed {
+            self.by_hash.remove(&hash);
+        }
+        for (hash, patch) in delta.torrents {
+            let mut value = if let Some(current) = self.by_hash.get(&hash) {
+                let mut base =
+                    serde_json::to_value(current).context("serialize torrent snapshot")?;
+                merge_object(&mut base, patch);
+                base
+            } else {
+                patch
+            };
+            if let Some(object) = value.as_object_mut() {
+                object
+                    .entry("hash".to_string())
+                    .or_insert_with(|| serde_json::Value::String(hash.clone()));
+            }
+            let mut torrent: Torrent =
+                serde_json::from_value(value).context("merge torrent delta")?;
+            if torrent.hash.is_empty() {
+                torrent.hash = hash.clone();
+            }
+            self.by_hash.insert(hash, torrent);
+        }
+        self.rid = delta.rid;
+        Ok(())
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Torrent> {
+        self.by_hash.values()
+    }
+    pub fn get(&self, hash: &str) -> Option<&Torrent> {
+        self.by_hash.get(hash)
+    }
+    pub fn to_vec(&self) -> Vec<Torrent> {
+        self.by_hash.values().cloned().collect()
+    }
+}
+
+fn merge_object(base: &mut serde_json::Value, patch: serde_json::Value) {
+    if let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) {
+        for (key, value) in patch {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn object_patch_preserves_old_fields() {
+        let mut base = serde_json::json!({"hash":"a", "name":"old", "progress":0.5});
+        merge_object(&mut base, serde_json::json!({"progress":1.0}));
+        assert_eq!(base["name"], "old");
+        assert_eq!(base["progress"], 1.0);
+    }
+}

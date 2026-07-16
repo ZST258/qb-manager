@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -73,6 +73,12 @@ impl Notifier {
         }
     }
 
+    pub fn with_client(cfg: &Config, client: Client) -> Self {
+        let mut notifier = Self::from_config(cfg);
+        notifier.client = client;
+        notifier
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -81,7 +87,7 @@ impl Notifier {
         &self.chat_id
     }
 
-    pub fn send(&self, text: &str) {
+    pub async fn send(&self, text: &str) {
         if !self.enabled {
             return;
         }
@@ -89,7 +95,7 @@ impl Notifier {
             info!(%text, "dry_run: skip telegram notify");
             return;
         }
-        if let Err(e) = self.send_telegram(text, None) {
+        if let Err(e) = self.send_telegram(text, None).await {
             warn!(error = %format!("{e:#}"), "telegram notify failed");
         }
     }
@@ -98,7 +104,7 @@ impl Notifier {
         format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
     }
 
-    fn send_telegram(&self, text: &str, reply_markup: Option<Value>) -> Result<()> {
+    async fn send_telegram(&self, text: &str, reply_markup: Option<Value>) -> Result<()> {
         let text = truncate_tg(text, 4000);
         let mut body = json!({
             "chat_id": self.chat_id,
@@ -113,9 +119,12 @@ impl Notifier {
             .post(self.api_url("sendMessage"))
             .json(&body)
             .send()
-            .context("telegram sendMessage request")?;
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("telegram sendMessage request: {}", error.without_url())
+            })?;
         let status = resp.status();
-        let body_text = resp.text().unwrap_or_default();
+        let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("telegram HTTP {status}: {body_text}");
         }
@@ -128,7 +137,7 @@ impl Notifier {
         Ok(())
     }
 
-    pub fn notify_dead_batch(&self, lines: &[String]) {
+    pub async fn notify_dead_batch(&self, lines: &[String]) {
         if !self.enabled || !self.events_dead || lines.is_empty() {
             return;
         }
@@ -136,35 +145,37 @@ impl Notifier {
         for (i, line) in lines.iter().enumerate() {
             msg.push_str(&format!("{}. {}\n", i + 1, line));
         }
-        self.send(msg.trim_end());
+        self.send(msg.trim_end()).await;
     }
 
-    pub fn notify_dead_one(&self, line: &str) {
+    pub async fn notify_dead_one(&self, line: &str) {
         if !self.enabled || !self.events_dead {
             return;
         }
-        self.send(&format!("[qb-manager] 死种删除\n{line}"));
+        self.send(&format!("[qb-manager] 死种删除\n{line}")).await;
     }
 
-    pub fn notify_archive_error(&self, hash: &str, name: &str, err: &str) {
+    pub async fn notify_archive_error(&self, hash: &str, name: &str, err: &str) {
         if !self.enabled || !self.events_archive_error {
             return;
         }
         self.send(&format!(
             "[qb-manager] 归档错误\nhash={hash}\nname={name}\nerror={err}"
-        ));
+        ))
+        .await;
     }
 
-    pub fn notify_archive_success(&self, hash: &str, name: &str, dest: &str) {
+    pub async fn notify_archive_success(&self, hash: &str, name: &str, dest: &str) {
         if !self.enabled || !self.events_archive_success {
             return;
         }
         self.send(&format!(
             "[qb-manager] 归档成功\nhash={hash}\nname={name}\ndest={dest}"
-        ));
+        ))
+        .await;
     }
 
-    pub fn notify_codec_incompatible(&self, hash: &str, text: &str) {
+    pub async fn notify_codec_incompatible(&self, hash: &str, text: &str) {
         if !self.enabled || !self.events_codec_incompatible {
             return;
         }
@@ -179,12 +190,12 @@ impl Notifier {
                 {"text": "忽略", "callback_data": format!("cfign:{sh}")}
             ]]
         });
-        if let Err(e) = self.send_telegram(text, Some(keyboard)) {
+        if let Err(e) = self.send_telegram(text, Some(keyboard)).await {
             warn!(error = %format!("{e:#}"), "codec telegram notify failed");
         }
     }
 
-    pub fn notify_duplicate(&self, hash: &str, text: &str) {
+    pub async fn notify_duplicate(&self, hash: &str, text: &str) {
         if !self.enabled || !self.events_duplicate {
             return;
         }
@@ -199,7 +210,7 @@ impl Notifier {
                 {"text": "保留", "callback_data": format!("dupign:{sh}")}
             ]]
         });
-        if let Err(e) = self.send_telegram(text, Some(keyboard)) {
+        if let Err(e) = self.send_telegram(text, Some(keyboard)).await {
             warn!(error = %format!("{e:#}"), "duplicate telegram notify failed");
         }
     }
@@ -208,35 +219,38 @@ impl Notifier {
         self.poll_fail_streak = 0;
     }
 
-    pub fn on_poll_err(&mut self, err: &str) {
+    pub async fn on_poll_err(&mut self, err: &str) {
         self.poll_fail_streak = self.poll_fail_streak.saturating_add(1);
         if !self.enabled || !self.events_poll_error {
             return;
         }
         if self.poll_fail_streak == self.poll_error_threshold
             || (self.poll_fail_streak > self.poll_error_threshold
-                && self.poll_fail_streak.is_multiple_of(self.poll_error_threshold))
+                && self
+                    .poll_fail_streak
+                    .is_multiple_of(self.poll_error_threshold))
         {
             self.send(&format!(
                 "[qb-manager] 轮询失败 x{}\nerror={err}",
                 self.poll_fail_streak
-            ));
+            ))
+            .await;
         }
     }
 
-    pub fn notify_startup(&self) {
+    pub async fn notify_startup(&self) {
         if !self.enabled {
             return;
         }
-        self.send("[qb-manager] 通知已启用，服务已启动");
+        self.send("[qb-manager] 通知已启用，服务已启动").await;
     }
 
     /// Poll Telegram getUpdates (long poll timeout 0 for quick drain).
-    pub fn poll_callbacks(&self, offset: &mut i64) -> Vec<CallbackAction> {
+    pub async fn poll_callbacks(&self, offset: &mut i64) -> Vec<CallbackAction> {
         if !self.enabled {
             return Vec::new();
         }
-        match self.poll_callbacks_inner(offset) {
+        match self.poll_callbacks_inner(offset).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "telegram getUpdates failed");
@@ -245,11 +259,11 @@ impl Notifier {
         }
     }
 
-    fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+    async fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
         let url = self.api_url("getUpdates");
         let body = json!({
             "offset": *offset,
-            "timeout": 0,
+            "timeout": 30,
             "allowed_updates": ["callback_query"],
         });
         let resp = self
@@ -257,9 +271,10 @@ impl Notifier {
             .post(url)
             .json(&body)
             .send()
-            .context("getUpdates request")?;
+            .await
+            .map_err(|error| anyhow::anyhow!("getUpdates request: {}", error.without_url()))?;
         let status = resp.status();
-        let text = resp.text().unwrap_or_default();
+        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("getUpdates HTTP {status}: {text}");
         }
@@ -293,13 +308,17 @@ impl Notifier {
                 .to_string();
             let chat_id = cq
                 .pointer("/message/chat/id")
-                .and_then(|x| x.as_i64().map(|n| n.to_string()).or_else(|| x.as_str().map(|s| s.to_string())))
+                .and_then(|x| {
+                    x.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| x.as_str().map(|s| s.to_string()))
+                })
                 .unwrap_or_default();
             let message_id = cq.pointer("/message/message_id").and_then(|x| x.as_i64());
             // only accept from configured chat
             if chat_id != self.chat_id {
                 warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
-                let _ = self.answer_callback(&id, Some("unauthorized chat"));
+                let _ = self.answer_callback(&id, Some("unauthorized chat")).await;
                 continue;
             }
             out.push(CallbackAction {
@@ -312,7 +331,7 @@ impl Notifier {
         Ok(out)
     }
 
-    pub fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<()> {
+    pub async fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<()> {
         if !self.enabled || callback_id.is_empty() {
             return Ok(());
         }
@@ -326,15 +345,16 @@ impl Notifier {
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
             .send()
-            .context("answerCallbackQuery")?;
+            .await
+            .map_err(|error| anyhow::anyhow!("answerCallbackQuery: {}", error.without_url()))?;
         if !resp.status().is_success() {
-            let t = resp.text().unwrap_or_default();
+            let t = resp.text().await.unwrap_or_default();
             bail!("answerCallbackQuery failed: {t}");
         }
         Ok(())
     }
 
-    pub fn edit_message(&self, message_id: i64, text: &str) -> Result<()> {
+    pub async fn edit_message(&self, message_id: i64, text: &str) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -349,9 +369,10 @@ impl Notifier {
             .post(self.api_url("editMessageText"))
             .json(&body)
             .send()
-            .context("editMessageText")?;
+            .await
+            .map_err(|error| anyhow::anyhow!("editMessageText: {}", error.without_url()))?;
         let status = resp.status();
-        let t = resp.text().unwrap_or_default();
+        let t = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("editMessageText HTTP {status}: {t}");
         }

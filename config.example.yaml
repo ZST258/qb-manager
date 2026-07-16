@@ -27,6 +27,11 @@ daemon:
   poll_interval_secs: 300
   # Set true for first run to only log actions
   dry_run: false
+  # Persistent event jobs and crash-resumable archive journals
+  job_dir: "/var/lib/qb-manager/jobs"
+  # Mechanical-disk friendly media concurrency
+  probe_concurrency: 2
+  remux_concurrency: 1
 
 # Dead torrents: delete only (no archive/move). Audit log is written BEFORE delete.
 dead_torrent:

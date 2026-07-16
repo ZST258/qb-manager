@@ -34,11 +34,8 @@ pub fn process_torrent(cfg: &Config, torrent: &Torrent) -> Result<PathBuf> {
         );
     }
 
-    let folder_name = resolve_folder_name_with_strip(
-        &work.root,
-        &torrent.name,
-        &cfg.rules.code_strip_patterns,
-    );
+    let folder_name =
+        resolve_folder_name_with_strip(&work.root, &torrent.name, &cfg.rules.code_strip_patterns);
     let dest_folder = unique_dest_dir(&cfg.paths.dest_dir, &folder_name)?;
 
     if cfg.daemon.dry_run {
@@ -127,8 +124,7 @@ fn delete_small_files(cfg: &Config, root: &Path) -> Result<()> {
 
     let mut removed = 0u64;
     for entry in walk_files(root)? {
-        let meta = fs::metadata(&entry)
-            .with_context(|| format!("stat {}", entry.display()))?;
+        let meta = fs::metadata(&entry).with_context(|| format!("stat {}", entry.display()))?;
         if meta.len() < min_size {
             if cfg.daemon.dry_run {
                 info!(path = %entry.display(), size = meta.len(), "dry_run: would delete small file");
@@ -163,7 +159,9 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         for ent in read {
             let ent = ent.with_context(|| format!("dir entry under {}", dir.display()))?;
             let path = ent.path();
-            let ft = ent.file_type().with_context(|| format!("file_type {}", path.display()))?;
+            let ft = ent
+                .file_type()
+                .with_context(|| format!("file_type {}", path.display()))?;
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
@@ -257,7 +255,28 @@ fn move_path(src: &Path, dest: &Path) -> Result<()> {
                 to = %dest.display(),
                 "rename failed, falling back to copy"
             );
-            copy_path(src, dest)?;
+            let name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("content");
+            let staging = dest.with_file_name(format!(".qb-manager.part.{name}"));
+            if staging.exists() {
+                if staging.is_dir() {
+                    fs::remove_dir_all(&staging)?;
+                } else {
+                    fs::remove_file(&staging)?;
+                }
+            }
+            if let Err(copy_error) = copy_path(src, &staging) {
+                let _ = if staging.is_dir() {
+                    fs::remove_dir_all(&staging)
+                } else {
+                    fs::remove_file(&staging)
+                };
+                return Err(copy_error);
+            }
+            fs::rename(&staging, dest)
+                .with_context(|| format!("commit staging {}", staging.display()))?;
             if src.is_dir() {
                 fs::remove_dir_all(src)
                     .with_context(|| format!("remove source dir after copy {}", src.display()))?;

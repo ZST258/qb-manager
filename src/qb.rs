@@ -1,16 +1,13 @@
-use std::sync::Arc;
-
 use anyhow::{bail, Context, Result};
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, REFERER};
-use reqwest::cookie::Jar;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, REFERER, SET_COOKIE};
 use reqwest::Url;
-use serde::Deserialize;
+use reqwest::{Client, Response};
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Torrent {
     pub hash: String,
     pub name: String,
@@ -45,6 +42,19 @@ pub struct Torrent {
     pub infohash_v1: String,
     #[serde(default)]
     pub infohash_v2: String,
+    #[serde(default)]
+    pub completion_on: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SyncDelta {
+    pub rid: u64,
+    #[serde(default)]
+    pub full_update: bool,
+    #[serde(default)]
+    pub torrents: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub torrents_removed: Vec<String>,
 }
 
 pub struct QbClient {
@@ -55,6 +65,7 @@ pub struct QbClient {
     password: String,
     using_api_key: bool,
     logged_in: bool,
+    sid_cookie: Option<String>,
 }
 
 impl QbClient {
@@ -63,14 +74,12 @@ impl QbClient {
         let api_key = cfg.qbittorrent.api_key.trim().to_string();
         let using_api_key = !api_key.is_empty();
 
-        let jar = Arc::new(Jar::default());
         let mut headers = HeaderMap::new();
         if let Ok(referer) = HeaderValue::from_str(&base) {
             headers.insert(REFERER, referer);
         }
 
         let client = Client::builder()
-            .cookie_provider(jar)
             .default_headers(headers)
             .timeout(std::time::Duration::from_secs(60))
             .build()
@@ -84,7 +93,15 @@ impl QbClient {
             password: cfg.qbittorrent.password.clone(),
             using_api_key,
             logged_in: false,
+            sid_cookie: None,
         })
+    }
+
+    /// Reuse an application-wide connection pool.
+    pub fn with_client(cfg: &Config, client: Client) -> Result<Self> {
+        let mut value = Self::new(cfg)?;
+        value.client = client;
+        Ok(value)
     }
 
     fn url(&self, path: &str) -> Result<Url> {
@@ -93,15 +110,19 @@ impl QbClient {
             .with_context(|| format!("invalid url {}/{}", self.base, path))
     }
 
-    fn apply_auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
-        if self.using_api_key {
-            req.header(AUTHORIZATION, format!("Bearer {}", self.api_key))
-        } else {
-            req
+    fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Ok(referer) = HeaderValue::from_str(&self.base) {
+            req = req.header(REFERER, referer);
         }
+        if self.using_api_key {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", self.api_key));
+        } else if let Some(cookie) = &self.sid_cookie {
+            req = req.header(COOKIE, cookie);
+        }
+        req
     }
 
-    fn ensure_session(&mut self) -> Result<()> {
+    async fn ensure_session(&mut self) -> Result<()> {
         if self.using_api_key || self.logged_in {
             return Ok(());
         }
@@ -120,10 +141,17 @@ impl QbClient {
                 ("password", self.password.as_str()),
             ])
             .send()
+            .await
             .context("login request")?;
 
         let status = resp.status();
-        let body = resp.text().unwrap_or_default();
+        let sid = resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::to_owned);
+        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("login failed: HTTP {status}: {body}");
         }
@@ -133,42 +161,56 @@ impl QbClient {
                 bail!("login rejected: {body}");
             }
         }
+        self.sid_cookie = sid;
         self.logged_in = true;
         info!("logged in with username/password");
         Ok(())
     }
 
-    fn send(&mut self, req: reqwest::blocking::RequestBuilder) -> Result<Response> {
-        self.ensure_session()?;
-        let resp = self.apply_auth(req).send().context("http request")?;
+    async fn send(&mut self, req: reqwest::RequestBuilder) -> Result<Response> {
+        self.ensure_session().await?;
+        let retry = req.try_clone();
+        let resp = self.apply_auth(req).send().await.context("http request")?;
         if resp.status().as_u16() == 403 || resp.status().as_u16() == 401 {
-            // session expired for cookie auth
             if !self.using_api_key {
                 self.logged_in = false;
-                self.ensure_session()?;
-                // caller should retry once — simplify by failing with hint
+                self.sid_cookie = None;
+                self.ensure_session().await?;
+                if let Some(retry) = retry {
+                    let retried = self
+                        .apply_auth(retry)
+                        .send()
+                        .await
+                        .context("retry http request")?;
+                    if retried.status().is_success() {
+                        return Ok(retried);
+                    }
+                }
             }
-            bail!("unauthorized (HTTP {}): check api_key / credentials / localhost bypass", resp.status());
+            bail!(
+                "unauthorized (HTTP {}): check api_key / credentials / localhost bypass",
+                resp.status()
+            );
         }
         Ok(resp)
     }
 
-    pub fn version(&mut self) -> Result<String> {
+    pub async fn version(&mut self) -> Result<String> {
         let url = self.url("api/v2/app/version")?;
-        let resp = self.send(self.client.get(url))?;
+        let resp = self.send(self.client.get(url)).await?;
         let status = resp.status();
-        let body = resp.text().context("read version body")?;
+        let body = resp.text().await.context("read version body")?;
         if !status.is_success() {
             bail!("app/version failed: HTTP {status}: {body}");
         }
         Ok(body.trim().to_string())
     }
 
-    pub fn list_torrents(&mut self) -> Result<Vec<Torrent>> {
+    pub async fn list_torrents(&mut self) -> Result<Vec<Torrent>> {
         let url = self.url("api/v2/torrents/info")?;
-        let resp = self.send(self.client.get(url))?;
+        let resp = self.send(self.client.get(url)).await?;
         let status = resp.status();
-        let body = resp.text().context("read torrents body")?;
+        let body = resp.text().await.context("read torrents body")?;
         if !status.is_success() {
             bail!("torrents/info failed: HTTP {status}: {body}");
         }
@@ -177,11 +219,29 @@ impl QbClient {
         Ok(list)
     }
 
-    pub fn torrent_by_hash(&mut self, hash: &str) -> Result<Option<Torrent>> {
-        let url = self.url("api/v2/torrents/info")?;
-        let resp = self.send(self.client.get(url).query(&[("hashes", hash)]))?;
+    pub async fn sync_maindata(&mut self, rid: u64) -> Result<SyncDelta> {
+        let url = self.url("api/v2/sync/maindata")?;
+        let resp = self
+            .send(self.client.get(url).query(&[("rid", rid)]))
+            .await?;
         let status = resp.status();
-        let body = resp.text().context("read torrents body")?;
+        let body = resp.bytes().await.context("read sync/maindata body")?;
+        if !status.is_success() {
+            bail!(
+                "sync/maindata failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        serde_json::from_slice(&body).context("parse sync/maindata json")
+    }
+
+    pub async fn torrent_by_hash(&mut self, hash: &str) -> Result<Option<Torrent>> {
+        let url = self.url("api/v2/torrents/info")?;
+        let resp = self
+            .send(self.client.get(url).query(&[("hashes", hash)]))
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await.context("read torrents body")?;
         if !status.is_success() {
             bail!("torrents/info by hash failed: HTTP {status}: {body}");
         }
@@ -189,7 +249,12 @@ impl QbClient {
         Ok(list.into_iter().next())
     }
 
-    pub fn delete_torrent(&mut self, hash: &str, delete_files: bool, dry_run: bool) -> Result<()> {
+    pub async fn delete_torrent(
+        &mut self,
+        hash: &str,
+        delete_files: bool,
+        dry_run: bool,
+    ) -> Result<()> {
         if dry_run {
             info!(
                 %hash,
@@ -200,13 +265,15 @@ impl QbClient {
         }
         let url = self.url("api/v2/torrents/delete")?;
         let delete_files_s = if delete_files { "true" } else { "false" };
-        let resp = self.send(
-            self.client
-                .post(url)
-                .form(&[("hashes", hash), ("deleteFiles", delete_files_s)]),
-        )?;
+        let resp = self
+            .send(
+                self.client
+                    .post(url)
+                    .form(&[("hashes", hash), ("deleteFiles", delete_files_s)]),
+            )
+            .await?;
         let status = resp.status();
-        let body = resp.text().unwrap_or_default();
+        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("torrents/delete failed: HTTP {status}: {body}");
         }
@@ -215,11 +282,13 @@ impl QbClient {
     }
 
     /// List files in a torrent (requires metadata).
-    pub fn list_files(&mut self, hash: &str) -> Result<Vec<TorrentFile>> {
+    pub async fn list_files(&mut self, hash: &str) -> Result<Vec<TorrentFile>> {
         let url = self.url("api/v2/torrents/files")?;
-        let resp = self.send(self.client.get(url).query(&[("hash", hash)]))?;
+        let resp = self
+            .send(self.client.get(url).query(&[("hash", hash)]))
+            .await?;
         let status = resp.status();
-        let body = resp.text().context("read torrents/files body")?;
+        let body = resp.text().await.context("read torrents/files body")?;
         if !status.is_success() {
             bail!("torrents/files failed: HTTP {status}: {body}");
         }
@@ -234,7 +303,7 @@ impl QbClient {
 
     /// Set file download priority. priority 0 = do not download.
     /// `ids` are file indexes (as returned by torrents/files; qB uses index field or array order).
-    pub fn set_file_priority(
+    pub async fn set_file_priority(
         &mut self,
         hash: &str,
         ids: &[usize],
@@ -260,13 +329,15 @@ impl QbClient {
         }
         let url = self.url("api/v2/torrents/filePrio")?;
         let prio = priority.to_string();
-        let resp = self.send(
-            self.client
-                .post(url)
-                .form(&[("hash", hash), ("id", id_list.as_str()), ("priority", prio.as_str())]),
-        )?;
+        let resp = self
+            .send(self.client.post(url).form(&[
+                ("hash", hash),
+                ("id", id_list.as_str()),
+                ("priority", prio.as_str()),
+            ]))
+            .await?;
         let status = resp.status();
-        let body = resp.text().unwrap_or_default();
+        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             bail!("torrents/filePrio failed: HTTP {status}: {body}");
         }

@@ -34,9 +34,8 @@ fn re_domain() -> &'static Regex {
     })
 }
 fn re_brackets() -> &'static Regex {
-    RE_BRACKETS.get_or_init(|| {
-        Regex::new(r"[\[\(（【][^\]\)）】]{0,60}[\]\)）】]").expect("re_brackets")
-    })
+    RE_BRACKETS
+        .get_or_init(|| Regex::new(r"[\[\(（【][^\]\)）】]{0,60}[\]\)）】]").expect("re_brackets"))
 }
 fn re_res() -> &'static Regex {
     RE_RES.get_or_init(|| {
@@ -47,9 +46,7 @@ fn re_res() -> &'static Regex {
     })
 }
 fn re_fc2() -> &'static Regex {
-    RE_FC2.get_or_init(|| {
-        Regex::new(r"(?i)FC2(?:[-_]?PPV)?[-_]?(\d{5,7})").expect("re_fc2")
-    })
+    RE_FC2.get_or_init(|| Regex::new(r"(?i)FC2(?:[-_]?PPV)?[-_]?(\d{5,7})").expect("re_fc2"))
 }
 fn re_heyzo() -> &'static Regex {
     RE_HEYZO.get_or_init(|| Regex::new(r"(?i)HEYZO[-_]?(\d{3,5})").expect("re_heyzo"))
@@ -119,7 +116,18 @@ pub fn sanitize_name(input: &str, extra_strip: &[String]) -> String {
         let ext = s[pos + 1..].to_ascii_lowercase();
         if matches!(
             ext.as_str(),
-            "mp4" | "mkv" | "avi" | "wmv" | "ts" | "m2ts" | "iso" | "mov" | "flv" | "webm" | "mpg" | "mpeg"
+            "mp4"
+                | "mkv"
+                | "avi"
+                | "wmv"
+                | "ts"
+                | "m2ts"
+                | "iso"
+                | "mov"
+                | "flv"
+                | "webm"
+                | "mpg"
+                | "mpeg"
         ) {
             s.truncate(pos);
         }
@@ -188,7 +196,11 @@ fn extract_from_sanitized(norm: &str) -> Option<String> {
 
     // IBW-xxxz
     if let Some(c) = re_ibw().captures(&upper) {
-        return Some(format!("{}-{}", c[1].to_ascii_uppercase(), c[2].to_ascii_uppercase()));
+        return Some(format!(
+            "{}-{}",
+            c[1].to_ascii_uppercase(),
+            c[2].to_ascii_uppercase()
+        ));
     }
 
     // Prefer hyphen/underscore separated codes
@@ -373,17 +385,32 @@ mod tests {
 
     #[test]
     fn extracts_special_series() {
-        assert_eq!(extract_code("FC2-PPV-1234567.mp4").as_deref(), Some("FC2-1234567"));
-        assert_eq!(extract_code("fc2-ppv_123456-1.mp4").as_deref(), Some("FC2-123456"));
-        assert_eq!(extract_code("FC2PPV-123456.mp4").as_deref(), Some("FC2-123456"));
-        assert_eq!(extract_code("HEYZO-1234.mp4").as_deref(), Some("HEYZO-1234"));
+        assert_eq!(
+            extract_code("FC2-PPV-1234567.mp4").as_deref(),
+            Some("FC2-1234567")
+        );
+        assert_eq!(
+            extract_code("fc2-ppv_123456-1.mp4").as_deref(),
+            Some("FC2-123456")
+        );
+        assert_eq!(
+            extract_code("FC2PPV-123456.mp4").as_deref(),
+            Some("FC2-123456")
+        );
+        assert_eq!(
+            extract_code("HEYZO-1234.mp4").as_deref(),
+            Some("HEYZO-1234")
+        );
         assert_eq!(extract_code("heyzo1234.mp4").as_deref(), Some("HEYZO-1234"));
         assert_eq!(
             extract_code("HEYDOUGA-4030-1234.mp4").as_deref(),
             Some("HEYDOUGA-4030-1234")
         );
         assert_eq!(extract_code("T28-557.mp4").as_deref(), Some("T28-557"));
-        assert_eq!(extract_code("011515_001.mp4").as_deref(), Some("011515-001"));
+        assert_eq!(
+            extract_code("011515_001.mp4").as_deref(),
+            Some("011515-001")
+        );
     }
 
     #[test]
@@ -403,6 +430,9 @@ mod tests {
             normalize_code(&extract_code("hhd800.com@STARS-145_UNCENSORED.mp4").unwrap()),
             "STARS-145"
         );
-        assert_eq!(extract_normalized_code("ABP-984-UC.mp4").as_deref(), Some("ABP-984"));
+        assert_eq!(
+            extract_normalized_code("ABP-984-UC.mp4").as_deref(),
+            Some("ABP-984")
+        );
     }
 }

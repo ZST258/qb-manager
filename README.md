@@ -79,10 +79,10 @@ Never remux while the torrent is still in qB (would break piece hashes).
 #### CLI (library backfill)
 
 ```bash
-qb-manager faststart --path /emby/pikpak
-qb-manager faststart --path /emby/pikpak/SSIS-708
-qb-manager faststart --path /path/to/file.mp4
-qb-manager faststart --path /emby/pikpak --dry-run
+qb optimize /emby/pikpak
+qb optimize /emby/pikpak/SSIS-708
+qb optimize /path/to/file.mp4
+qb optimize /emby/pikpak --dry-run
 ```
 
 Exit: `0` ok/skip · `2` some failures · `1` error
@@ -117,11 +117,11 @@ Host `qb-manager` drains queues and also scans **newly added** hashes every 5 mi
 #### Host CLI (manual)
 
 ```bash
-qb-manager --config /etc/qb-manager/config.yaml check-format --hash <HASH>
-qb-manager --config /etc/qb-manager/config.yaml check-format --path /path/to/content
-qb-manager --config /etc/qb-manager/config.yaml check-dup --hash <HASH>
-qb-manager --config /etc/qb-manager/config.yaml check-dup --name "SSIS-588.mp4"
-qb-manager --config /etc/qb-manager/config.yaml faststart --path /emby/pikpak
+qb --config /etc/qb-manager/config.yaml check <HASH>
+qb --config /etc/qb-manager/config.yaml check /path/to/content
+qb --config /etc/qb-manager/config.yaml check SSIS-588
+qb --config /etc/qb-manager/config.yaml optimize /emby/pikpak
+qb --config /etc/qb-manager/config.yaml doctor
 ```
 
 Exit codes:
@@ -136,6 +136,13 @@ cargo build --release
 ```
 
 Binary: `target/release/qb-manager`
+
+The portable release uses fat LTO, one codegen unit, symbol stripping, and
+`panic=abort`. To tune the binary for the bigdisk CPU, build on that host with:
+
+```bash
+./scripts/build-native.sh
+```
 
 ## Config
 
@@ -157,7 +164,7 @@ Important fields:
 ## Run
 
 ```bash
-./target/release/qb-manager --config ./config.yaml
+./target/release/qb-manager --config ./config.yaml run
 ```
 
 ```bash
@@ -170,11 +177,11 @@ Short name: `qb` → same binary as `qb-manager`.
 ### Search (grep)
 
 ```bash
-qb grep SSIS          # list all SSIS* in library + qB
-qb grep SSIS-522      # exact / normalized code
-qb grep abp984
-qb grep SSIS --lib-only
-qb grep SSIS -q       # quiet paths only
+qb find SSIS          # list all SSIS* in library + qB
+qb find SSIS-522      # exact / normalized code
+qb find abp984
+qb find SSIS --source library
+qb find SSIS -q       # quiet paths only
 ```
 
 Exit: `0` hits · `1` no match · other = error
@@ -182,8 +189,8 @@ Exit: `0` hits · `1` no match · other = error
 ### Duplicate check (short)
 
 ```bash
-qb dup SSIS-522
-qb check-dup --name SSIS-522   # legacy
+qb check SSIS-522
+qb check HASH --only duplicate
 ```
 
 Exit: `0` ok · `2` duplicate · `3` no code · `1` error

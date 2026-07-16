@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml
+ExecStart=/usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml run
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true

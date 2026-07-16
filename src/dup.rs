@@ -63,26 +63,15 @@ impl DupState {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create dup state dir {}", parent.display()))?;
-        }
-        let raw = serde_json::to_string_pretty(self).context("serialize dup state")?;
-        fs::write(path, raw).with_context(|| format!("write dup state {}", path.display()))
+        crate::jobs::write_atomic(path, self)
+            .with_context(|| format!("write dup state {}", path.display()))
     }
 
     pub fn get(&self, hash: &str) -> Option<&DupStateEntry> {
         self.entries.get(hash)
     }
 
-    pub fn set(
-        &mut self,
-        hash: &str,
-        status: &str,
-        code: &str,
-        name: &str,
-        match_summary: &str,
-    ) {
+    pub fn set(&mut self, hash: &str, status: &str, code: &str, name: &str, match_summary: &str) {
         self.entries.insert(
             hash.to_string(),
             DupStateEntry {
@@ -146,7 +135,11 @@ pub fn build_library_index(cfg: &Config) -> HashMap<String, PathBuf> {
 }
 
 /// Index other torrents by normalized code (exclude self_hash).
-pub fn build_qb_index(torrents: &[Torrent], self_hash: &str, strip: &[String]) -> HashMap<String, Vec<(String, String)>> {
+pub fn build_qb_index(
+    torrents: &[Torrent],
+    self_hash: &str,
+    strip: &[String],
+) -> HashMap<String, Vec<(String, String)>> {
     let mut index: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for t in torrents {
         if t.hash.eq_ignore_ascii_case(self_hash) {
@@ -161,7 +154,10 @@ pub fn build_qb_index(torrents: &[Torrent], self_hash: &str, strip: &[String]) -
             code = extract_normalized_code_with_strip(&leaf, strip);
         }
         if let Some(c) = code {
-            index.entry(c).or_default().push((t.hash.clone(), t.name.clone()));
+            index
+                .entry(c)
+                .or_default()
+                .push((t.hash.clone(), t.name.clone()));
         }
     }
     index
@@ -174,6 +170,18 @@ pub fn check_duplicate(
     content_path: &str,
     torrents: &[Torrent],
     library: &HashMap<String, PathBuf>,
+) -> DupReport {
+    let qb_index = build_qb_index(torrents, hash, &cfg.rules.code_strip_patterns);
+    check_duplicate_indexed(cfg, hash, name, content_path, library, &qb_index)
+}
+
+pub fn check_duplicate_indexed(
+    cfg: &Config,
+    hash: &str,
+    name: &str,
+    content_path: &str,
+    library: &HashMap<String, PathBuf>,
+    qb_index: &HashMap<String, Vec<(String, String)>>,
 ) -> DupReport {
     let strip = &cfg.rules.code_strip_patterns;
     let mut code = extract_code_with_strip(name, strip);
@@ -211,9 +219,11 @@ pub fn check_duplicate(
     }
 
     if cfg.dup_check.check_qb {
-        let qb_index = build_qb_index(torrents, hash, strip);
         if let Some(peers) = qb_index.get(&norm) {
             for (ph, pn) in peers {
+                if ph.eq_ignore_ascii_case(hash) {
+                    continue;
+                }
                 matches.push(DupMatch {
                     source: "qb",
                     code: norm.clone(),
@@ -262,12 +272,7 @@ pub fn format_report(report: &DupReport) -> String {
         report.hash, report.name
     );
     for (i, m) in report.matches.iter().enumerate() {
-        out.push_str(&format!(
-            "\nmatch[{}]={} {}",
-            i + 1,
-            m.source,
-            m.detail
-        ));
+        out.push_str(&format!("\nmatch[{}]={} {}", i + 1, m.source, m.detail));
     }
     out
 }

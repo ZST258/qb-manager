@@ -67,6 +67,15 @@ pub struct DaemonConfig {
     pub poll_interval_secs: u64,
     #[serde(default)]
     pub dry_run: bool,
+    /// Persistent jobs and archive journals.
+    #[serde(default = "default_job_dir")]
+    pub job_dir: PathBuf,
+    /// Maximum concurrent ffprobe processes.
+    #[serde(default = "default_probe_concurrency")]
+    pub probe_concurrency: usize,
+    /// Maximum concurrent ffmpeg remux processes.
+    #[serde(default = "default_remux_concurrency")]
+    pub remux_concurrency: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -291,7 +300,7 @@ fn default_poll_error_threshold() -> u32 {
 }
 
 fn default_api_key() -> String {
-    "".to_string()
+    String::new()
 }
 
 fn default_min_file_size_mb() -> u64 {
@@ -307,6 +316,18 @@ fn default_video_exts() -> Vec<String> {
 
 fn default_poll_interval() -> u64 {
     300
+}
+
+fn default_job_dir() -> PathBuf {
+    PathBuf::from("/var/lib/qb-manager/jobs")
+}
+
+fn default_probe_concurrency() -> usize {
+    2
+}
+
+fn default_remux_concurrency() -> usize {
+    1
 }
 
 fn default_true() -> bool {
@@ -411,6 +432,7 @@ impl Config {
         self.qbittorrent.endpoint = self.qbittorrent.endpoint.trim_end_matches('/').to_string();
         self.paths.download_dir = normalize_path(&self.paths.download_dir);
         self.paths.dest_dir = normalize_path(&self.paths.dest_dir);
+        self.daemon.job_dir = normalize_path(&self.daemon.job_dir);
         for m in &mut self.paths.path_map {
             m.from = normalize_path(&m.from);
             m.to = normalize_path(&m.to);
@@ -418,7 +440,7 @@ impl Config {
         // Prefer longer prefixes first.
         self.paths
             .path_map
-            .sort_by(|a, b| b.from.as_os_str().len().cmp(&a.from.as_os_str().len()));
+            .sort_by_key(|entry| std::cmp::Reverse(entry.from.as_os_str().len()));
         self.rules.video_exts = self
             .rules
             .video_exts
@@ -498,6 +520,12 @@ impl Config {
         }
         if self.daemon.poll_interval_secs == 0 {
             bail!("daemon.poll_interval_secs must be >= 1");
+        }
+        if self.daemon.job_dir.as_os_str().is_empty() {
+            bail!("daemon.job_dir is required");
+        }
+        if self.daemon.probe_concurrency == 0 || self.daemon.remux_concurrency == 0 {
+            bail!("daemon probe/remux concurrency must be >= 1");
         }
         if self.dead_torrent.download_dead_after_days == 0 {
             bail!("dead_torrent.download_dead_after_days must be >= 1");

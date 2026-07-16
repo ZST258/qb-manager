@@ -2,16 +2,38 @@
 //! Does NOT replace archive-time delete_small_files — that stays in process.rs.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::qb::{QbClient, Torrent};
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SkipSmallState {
+    #[serde(default)]
+    checked: HashMap<String, u64>,
+}
+
+impl SkipSmallState {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        crate::jobs::write_atomic(path, self)
+    }
+}
+
 /// Returns number of files newly set to priority 0.
-pub fn skip_small_files_in_active(
+pub async fn skip_small_files_in_active(
     cfg: &Config,
     client: &mut QbClient,
     torrents: &[Torrent],
+    state: &mut SkipSmallState,
 ) -> Result<usize> {
     if !cfg.skip_small_files.enabled {
         return Ok(0);
@@ -21,6 +43,9 @@ pub fn skip_small_files_in_active(
     let mut torrents_touched = 0usize;
 
     for t in torrents {
+        if state.checked.get(&t.hash) == Some(&cfg.rules.min_file_size_mb) {
+            continue;
+        }
         if !torrent_has_metadata(t) {
             continue;
         }
@@ -32,7 +57,7 @@ pub fn skip_small_files_in_active(
             continue;
         }
 
-        let files = match client.list_files(&t.hash) {
+        let files = match client.list_files(&t.hash).await {
             Ok(f) => f,
             Err(e) => {
                 warn!(
@@ -62,11 +87,20 @@ pub fn skip_small_files_in_active(
             }
         }
         if ids.is_empty() {
+            state
+                .checked
+                .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
             continue;
         }
 
-        match client.set_file_priority(&t.hash, &ids, 0, cfg.daemon.dry_run) {
+        match client
+            .set_file_priority(&t.hash, &ids, 0, cfg.daemon.dry_run)
+            .await
+        {
             Ok(()) => {
+                state
+                    .checked
+                    .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
                 total_skipped += ids.len();
                 torrents_touched += 1;
                 info!(
@@ -104,10 +138,8 @@ fn torrent_has_metadata(t: &Torrent) -> bool {
         return true;
     }
     // qB may omit has_metadata; treat non-meta states with size as ready
-    !matches!(
-        t.state.as_str(),
-        "metaDL" | "forcedMetaDL" | "unknown"
-    ) && (t.total_size > 0 || t.size > 0 || !t.content_path.is_empty())
+    !matches!(t.state.as_str(), "metaDL" | "forcedMetaDL" | "unknown")
+        && (t.total_size > 0 || t.size > 0 || !t.content_path.is_empty())
 }
 
 fn truncate(s: &str, max: usize) -> String {
