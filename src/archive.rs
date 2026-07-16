@@ -431,7 +431,7 @@ fn validate_live_torrent_before_detach(
     let source = cfg
         .validate_download_path(Path::new(&live.content_path))
         .context("revalidate live qBittorrent content path before detach")?;
-    if source != PathBuf::from(&job.source) {
+    if source != Path::new(&job.source) {
         bail!(
             "torrent {} content path changed before detach (planned={}, live={}); torrent remains attached",
             job.hash,
@@ -1021,7 +1021,7 @@ fn source_cleanup_manifest_from_job(job: &ArchiveJobRecord) -> Result<SourceClea
     if job.library_kind == "local" && cleanup.local_same_filesystem.is_none() {
         bail!("local archive cleanup identity has no persisted transfer mode");
     }
-    if cleanup.root_identity.canonical_path != PathBuf::from(&job.source) {
+    if cleanup.root_identity.canonical_path != Path::new(&job.source) {
         bail!("archive source cleanup identity belongs to a different path");
     }
     Ok(cleanup)
@@ -2333,7 +2333,7 @@ fn validate_layout_summary_integrity(summary: &LocalLayoutSummary) -> Result<()>
 }
 
 fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
-    if encoded.len() % 2 != 0 {
+    if !encoded.len().is_multiple_of(2) {
         bail!("local archive cleanup path has invalid hex encoding");
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
