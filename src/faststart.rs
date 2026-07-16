@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tracing::{info, warn};
@@ -99,18 +100,21 @@ fn probe_streams(cfg: &Config, path: &Path) -> Result<StreamInfo> {
     } else {
         cfg.codec_check.ffprobe_path.trim()
     };
-    let output = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=start_time:stream=index,codec_type,codec_name,disposition",
-            "-of",
-            "json",
-            path.to_str().context("path utf8")?,
-        ])
-        .output()
-        .with_context(|| format!("run {ffprobe}"))?;
+    let mut command = Command::new(ffprobe);
+    command.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=start_time:stream=index,codec_type,codec_name,disposition",
+        "-of",
+        "json",
+        path.to_str().context("path utf8")?,
+    ]);
+    let output = crate::command::output_with_timeout(
+        &mut command,
+        Duration::from_secs(cfg.faststart.probe_timeout_secs),
+    )
+    .with_context(|| format!("run {ffprobe}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ffprobe exit {}: {}", output.status, stderr.trim());
@@ -287,10 +291,13 @@ fn run_ffmpeg_remux(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -> Resul
     }
     args.push(dst.to_string_lossy().into_owned());
 
-    let output = Command::new(ffmpeg)
-        .args(&args)
-        .output()
-        .with_context(|| format!("run {ffmpeg}"))?;
+    let mut command = Command::new(ffmpeg);
+    command.args(&args);
+    let output = crate::command::output_with_timeout(
+        &mut command,
+        Duration::from_secs(cfg.faststart.remux_timeout_secs),
+    )
+    .with_context(|| format!("run {ffmpeg}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // retry without optional audio map syntax if needed
@@ -330,10 +337,13 @@ fn run_ffmpeg_remux_strict(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -
     }
     args.push(dst.to_string_lossy().into_owned());
 
-    let output = Command::new(ffmpeg)
-        .args(&args)
-        .output()
-        .with_context(|| format!("run {ffmpeg}"))?;
+    let mut command = Command::new(ffmpeg);
+    command.args(&args);
+    let output = crate::command::output_with_timeout(
+        &mut command,
+        Duration::from_secs(cfg.faststart.remux_timeout_secs),
+    )
+    .with_context(|| format!("run {ffmpeg}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ffmpeg exit {}: {}", output.status, stderr.trim());
@@ -458,9 +468,37 @@ pub fn faststart_tree(cfg: &Config, root: &Path, dry_run: bool) -> Result<Fastst
         // CLI may still want to run; enabled gate is for daemon. Caller decides.
     }
     let targets = collect_targets(root, &cfg.faststart.exts)?;
+    let workers = cfg.runtime.remux_concurrency.min(targets.len()).max(1);
+    let mut indexed_results = Vec::with_capacity(targets.len());
+    if workers == 1 {
+        indexed_results.extend(
+            targets
+                .iter()
+                .enumerate()
+                .map(|(index, path)| (index, faststart_file(cfg, path, dry_run))),
+        );
+    } else {
+        let results = std::sync::Mutex::new(Vec::with_capacity(targets.len()));
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let results = &results;
+                let targets = &targets;
+                scope.spawn(move || {
+                    for (index, path) in targets.iter().enumerate().skip(worker).step_by(workers) {
+                        let result = faststart_file(cfg, path, dry_run);
+                        results
+                            .lock()
+                            .expect("faststart result lock")
+                            .push((index, result));
+                    }
+                });
+            }
+        });
+        indexed_results = results.into_inner().expect("faststart result lock");
+        indexed_results.sort_by_key(|(index, _)| *index);
+    }
     let mut summary = FaststartSummary::default();
-    for p in targets {
-        let r = faststart_file(cfg, &p, dry_run);
+    for (_, r) in indexed_results {
         match r.action {
             FaststartAction::Skipped => {
                 info!(path = %r.path.display(), detail = %r.detail, "faststart skip");

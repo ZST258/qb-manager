@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -5,12 +7,19 @@ use tracing::{info, warn};
 
 use crate::codec::short_hash;
 use crate::config::Config;
+use crate::state::StateStore;
 
+#[derive(Clone)]
 pub struct Notifier {
     enabled: bool,
     client: Client,
     bot_token: String,
     chat_id: String,
+    instance_name: String,
+    language: String,
+    allowed_user_ids: Vec<i64>,
+    message_thread_id: Option<i64>,
+    notify_startup_enabled: bool,
     pub events_dead: bool,
     pub events_archive_error: bool,
     pub events_poll_error: bool,
@@ -21,6 +30,7 @@ pub struct Notifier {
     pub poll_error_threshold: u32,
     poll_fail_streak: u32,
     dry_run: bool,
+    state: Option<Arc<StateStore>>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,24 +39,45 @@ pub struct CallbackAction {
     pub data: String,
     pub message_id: Option<i64>,
     pub chat_id: String,
+    pub from_user_id: i64,
 }
 
 #[derive(Debug, Clone)]
 pub enum CodecAction {
-    Delete { hash_short: String },
+    RequestDelete { hash_short: String },
     Ignore { hash_short: String },
 }
 
 #[derive(Debug, Clone)]
 pub enum DupAction {
-    Delete { hash_short: String },
+    RequestDelete { hash_short: String },
     Ignore { hash_short: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum DeadAction {
+    RequestDelete { hash_short: String },
+    Keep { hash_short: String },
 }
 
 #[derive(Debug, Clone)]
 pub enum TgAction {
     Codec(CodecAction),
     Dup(DupAction),
+    Dead(DeadAction),
+    Confirm { action_id: String },
+    Cancel { action_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionResultKind {
+    Muted,
+    Kept,
+    Deleted,
+    DeleteFailed,
+    Cancelled,
+    Expired,
+    Recovered,
 }
 
 impl Notifier {
@@ -60,6 +91,11 @@ impl Notifier {
                 .expect("notify http client"),
             bot_token: n.telegram.bot_token.trim().to_string(),
             chat_id: n.telegram.chat_id.trim().to_string(),
+            instance_name: cfg.instance.name.clone(),
+            language: n.telegram.language.clone(),
+            allowed_user_ids: n.telegram.allowed_user_ids.clone(),
+            message_thread_id: n.telegram.message_thread_id,
+            notify_startup_enabled: n.telegram.notify_startup,
             events_dead: n.events.dead_torrent,
             events_archive_error: n.events.archive_error,
             events_poll_error: n.events.poll_error,
@@ -69,13 +105,20 @@ impl Notifier {
             batch_dead: n.batch_dead_per_poll,
             poll_error_threshold: n.poll_error_threshold.max(1),
             poll_fail_streak: 0,
-            dry_run: cfg.daemon.dry_run,
+            dry_run: cfg.is_observe(),
+            state: None,
         }
     }
 
     pub fn with_client(cfg: &Config, client: Client) -> Self {
         let mut notifier = Self::from_config(cfg);
         notifier.client = client;
+        notifier
+    }
+
+    pub fn with_client_and_state(cfg: &Config, client: Client, state: Arc<StateStore>) -> Self {
+        let mut notifier = Self::with_client(cfg, client);
+        notifier.state = Some(state);
         notifier
     }
 
@@ -95,25 +138,16 @@ impl Notifier {
             info!(%text, "dry_run: skip telegram notify");
             return;
         }
-        if let Err(e) = self.send_telegram(text, None).await {
-            warn!(error = %format!("{e:#}"), "telegram notify failed");
-        }
+        let html = self.render_card("ℹ️", "Notice", "通知", None, &[], Some(text), None);
+        let _ = self.send_rendered(&html, None).await;
     }
 
     fn api_url(&self, method: &str) -> String {
         format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
     }
 
-    async fn send_telegram(&self, text: &str, reply_markup: Option<Value>) -> Result<()> {
-        let text = truncate_tg(text, 4000);
-        let mut body = json!({
-            "chat_id": self.chat_id,
-            "text": text,
-            "disable_web_page_preview": true,
-        });
-        if let Some(rm) = reply_markup {
-            body["reply_markup"] = rm;
-        }
+    async fn send_telegram(&self, html: &str, reply_markup: Option<Value>) -> Result<Option<i64>> {
+        let body = self.send_message_body(html, reply_markup);
         let resp = self
             .client
             .post(self.api_url("sendMessage"))
@@ -128,91 +162,378 @@ impl Notifier {
         if !status.is_success() {
             bail!("telegram HTTP {status}: {body_text}");
         }
+        let mut message_id = None;
         if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
             if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
                 bail!("telegram api error: {body_text}");
             }
+            message_id = v.pointer("/result/message_id").and_then(Value::as_i64);
         }
         info!("telegram message sent");
-        Ok(())
+        Ok(message_id)
+    }
+
+    fn send_message_body(&self, html: &str, reply_markup: Option<Value>) -> Value {
+        let text = if html.chars().count() > 4000 {
+            format!("<pre>{}</pre>", escape_html(&truncate_tg(html, 3000)))
+        } else {
+            html.to_string()
+        };
+        let mut body = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if let Some(thread_id) = self.message_thread_id {
+            body["message_thread_id"] = json!(thread_id);
+        }
+        if let Some(rm) = reply_markup {
+            body["reply_markup"] = rm;
+        }
+        body
     }
 
     pub async fn notify_dead_batch(&self, lines: &[String]) {
         if !self.enabled || !self.events_dead || lines.is_empty() {
             return;
         }
-        let mut msg = format!("[qb-manager] 死种删除 x{}\n", lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            msg.push_str(&format!("{}. {}\n", i + 1, line));
+        let shown = lines.len().min(10);
+        let mut details = String::new();
+        for (index, line) in lines.iter().take(shown).enumerate() {
+            details.push_str(&format!("{}. {}\n", index + 1, line));
         }
-        self.send(msg.trim_end()).await;
+        if lines.len() > shown {
+            details.push_str(&format!("… +{} more", lines.len() - shown));
+        }
+        let count = lines.len().to_string();
+        let html = self.render_card(
+            "🧹",
+            "Dead torrents removed",
+            "死种已清理",
+            None,
+            &[(self.label("Count", "数量"), count.as_str())],
+            Some(details.trim_end()),
+            None,
+        );
+        self.send_rendered(&html, None).await;
     }
 
     pub async fn notify_dead_one(&self, line: &str) {
         if !self.enabled || !self.events_dead {
             return;
         }
-        self.send(&format!("[qb-manager] 死种删除\n{line}")).await;
+        let html = self.render_card(
+            "🧹",
+            "Dead torrent removed",
+            "死种已清理",
+            None,
+            &[],
+            Some(line),
+            None,
+        );
+        self.send_rendered(&html, None).await;
+    }
+
+    pub async fn notify_dead_candidate(
+        &self,
+        hash: &str,
+        episode_started_at: i64,
+        name: &str,
+        line: &str,
+        review_delete: bool,
+    ) {
+        if !self.enabled || !self.events_dead {
+            return;
+        }
+        let short = short_hash(hash);
+        let html = self.render_card(
+            "⚠️",
+            "Dead torrent candidate",
+            "死种候选",
+            Some(name),
+            &[(self.label("Hash", "哈希"), short.as_str())],
+            Some(line),
+            Some(if review_delete {
+                self.label(
+                    "Review the current state before deleting.",
+                    "删除前会再次核对实时状态。",
+                )
+            } else {
+                self.label(
+                    "Report only; no deletion has been scheduled.",
+                    "仅报告；没有安排删除操作。",
+                )
+            }),
+        );
+        let keyboard = review_delete.then(|| {
+            json!({
+                "inline_keyboard": [[
+                    {
+                        "text": self.label("Review deletion", "审核删除"),
+                        "callback_data": format!("deadask:{short}")
+                    },
+                    {
+                        "text": self.label("Keep", "保留"),
+                        "callback_data": format!("deadkeep:{short}")
+                    }
+                ]]
+            })
+        });
+        let _ = self
+            .queue_or_send(
+                &format!("dead_candidate:{hash}:{episode_started_at}"),
+                "dead_candidate",
+                &html,
+                keyboard,
+            )
+            .await;
     }
 
     pub async fn notify_archive_error(&self, hash: &str, name: &str, err: &str) {
         if !self.enabled || !self.events_archive_error {
             return;
         }
-        self.send(&format!(
-            "[qb-manager] 归档错误\nhash={hash}\nname={name}\nerror={err}"
-        ))
-        .await;
+        let html = self.render_card(
+            "❌",
+            "Archive failed",
+            "归档失败",
+            Some(name),
+            &[(self.label("Hash", "哈希"), short_hash(hash).as_str())],
+            Some(err),
+            Some(self.label(
+                "The source was retained for recovery.",
+                "源文件会保留以便恢复。",
+            )),
+        );
+        self.send_rendered(&html, None).await;
     }
 
     pub async fn notify_archive_success(&self, hash: &str, name: &str, dest: &str) {
         if !self.enabled || !self.events_archive_success {
             return;
         }
-        self.send(&format!(
-            "[qb-manager] 归档成功\nhash={hash}\nname={name}\ndest={dest}"
-        ))
-        .await;
+        let short = short_hash(hash);
+        let html = self.render_card(
+            "✅",
+            "Archive completed",
+            "归档完成",
+            Some(name),
+            &[
+                (self.label("Hash", "哈希"), short.as_str()),
+                (self.label("Destination", "目标"), dest),
+            ],
+            None,
+            None,
+        );
+        self.send_rendered(&html, None).await;
     }
 
-    pub async fn notify_codec_incompatible(&self, hash: &str, text: &str) {
+    pub async fn notify_codec_incompatible(&self, hash: &str, text: &str) -> bool {
         if !self.enabled || !self.events_codec_incompatible {
-            return;
+            return false;
         }
         if self.dry_run {
             info!(%text, "dry_run: skip codec telegram notify");
-            return;
+            return false;
         }
         let sh = short_hash(hash);
+        let html = self.render_card(
+            "⚠️",
+            "Playback compatibility issue",
+            "播放兼容性问题",
+            None,
+            &[(self.label("Hash", "哈希"), sh.as_str())],
+            Some(text),
+            Some(self.label(
+                "Deleting removes the torrent and its files.",
+                "删除会同时移除任务和文件。",
+            )),
+        );
         let keyboard = json!({
             "inline_keyboard": [[
-                {"text": "删除种子+文件", "callback_data": format!("cfdel:{sh}")},
-                {"text": "忽略", "callback_data": format!("cfign:{sh}")}
+                {"text": self.label("Delete torrent + files", "删除任务和文件"), "callback_data": format!("cfask:{sh}")},
+                {"text": self.label("Keep", "保留"), "callback_data": format!("cfign:{sh}")}
             ]]
         });
-        if let Err(e) = self.send_telegram(text, Some(keyboard)).await {
-            warn!(error = %format!("{e:#}"), "codec telegram notify failed");
-        }
+        self.queue_or_send(
+            &format!("codec_incompatible:{hash}"),
+            "codec_incompatible",
+            &html,
+            Some(keyboard),
+        )
+        .await
     }
 
-    pub async fn notify_duplicate(&self, hash: &str, text: &str) {
+    pub async fn notify_duplicate(&self, hash: &str, text: &str) -> bool {
         if !self.enabled || !self.events_duplicate {
-            return;
+            return false;
         }
         if self.dry_run {
             info!(%text, "dry_run: skip duplicate telegram notify");
-            return;
+            return false;
         }
         let sh = short_hash(hash);
+        let html = self.render_card(
+            "⚠️",
+            "Duplicate torrent detected",
+            "发现重复任务",
+            None,
+            &[(self.label("Hash", "哈希"), sh.as_str())],
+            Some(text),
+            Some(self.label(
+                "Deleting removes the new task and its files.",
+                "删除会移除新任务及其文件。",
+            )),
+        );
         let keyboard = json!({
             "inline_keyboard": [[
-                {"text": "删除任务+文件", "callback_data": format!("dupdel:{sh}")},
-                {"text": "保留", "callback_data": format!("dupign:{sh}")}
+                {"text": self.label("Delete task + files", "删除任务和文件"), "callback_data": format!("dupask:{sh}")},
+                {"text": self.label("Keep", "保留"), "callback_data": format!("dupign:{sh}")}
             ]]
         });
-        if let Err(e) = self.send_telegram(text, Some(keyboard)).await {
-            warn!(error = %format!("{e:#}"), "duplicate telegram notify failed");
+        self.queue_or_send(
+            &format!("duplicate:{hash}"),
+            "duplicate",
+            &html,
+            Some(keyboard),
+        )
+        .await
+    }
+
+    fn label<'a>(&self, en: &'a str, zh: &'a str) -> &'a str {
+        if self.language.eq_ignore_ascii_case("zh-cn") {
+            zh
+        } else {
+            en
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_card(
+        &self,
+        icon: &str,
+        title_en: &str,
+        title_zh: &str,
+        summary: Option<&str>,
+        fields: &[(&str, &str)],
+        details: Option<&str>,
+        warning: Option<&str>,
+    ) -> String {
+        let title = self.label(title_en, title_zh);
+        let mut html = format!(
+            "{icon} <b>{} · {}</b>",
+            escape_html(&truncate_tg(&self.instance_name, 40)),
+            escape_html(title)
+        );
+        if let Some(summary) = summary.filter(|value| !value.is_empty()) {
+            html.push('\n');
+            html.push_str(&escape_html(&truncate_tg(summary, 240)));
+        }
+        for (label, value) in fields {
+            html.push_str(&format!(
+                "\n<b>{}:</b> <code>{}</code>",
+                escape_html(label),
+                escape_html(&truncate_tg(value, 300))
+            ));
+        }
+        if let Some(details) = details.filter(|value| !value.is_empty()) {
+            html.push_str("\n\n<pre>");
+            html.push_str(&escape_html(&truncate_tg(details, 2200)));
+            html.push_str("</pre>");
+        }
+        if let Some(warning) = warning.filter(|value| !value.is_empty()) {
+            html.push_str("\n<i>");
+            html.push_str(&escape_html(&truncate_tg(warning, 300)));
+            html.push_str("</i>");
+        }
+        html
+    }
+
+    async fn send_rendered(&self, html: &str, reply_markup: Option<Value>) -> bool {
+        let event_key = format!("event:{}", uuid::Uuid::new_v4().simple());
+        self.queue_or_send(&event_key, "generic", html, reply_markup)
+            .await
+    }
+
+    async fn queue_or_send(
+        &self,
+        event_key: &str,
+        kind: &str,
+        html: &str,
+        reply_markup: Option<Value>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.dry_run {
+            info!("dry_run: skip rendered Telegram notification");
+            return false;
+        }
+        if let Some(state) = &self.state {
+            let payload = json!({
+                "html": html,
+                "reply_markup": reply_markup,
+            });
+            return match state.enqueue_notification(event_key, kind, &self.language, &payload) {
+                Ok(_) => true,
+                Err(error) => {
+                    warn!(error = %error, %event_key, "queue Telegram notification failed");
+                    false
+                }
+            };
+        }
+        if let Err(error) = self.send_telegram(html, reply_markup).await {
+            warn!(error = %format!("{error:#}"), "Telegram notification failed");
+            return false;
+        }
+        true
+    }
+
+    pub async fn flush_outbox(&self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let items = match state.pending_notifications(16) {
+            Ok(items) => items,
+            Err(error) => {
+                warn!(error = %error, "read Telegram outbox failed");
+                return;
+            }
+        };
+        for item in items {
+            let html = item
+                .payload
+                .get("html")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let markup = item
+                .payload
+                .get("reply_markup")
+                .filter(|value| !value.is_null())
+                .cloned();
+            match self.send_telegram(html, markup).await {
+                Ok(message_id) => {
+                    if let Err(error) = state.mark_notification_delivered(&item.id, message_id) {
+                        warn!(error = %error, "mark Telegram outbox item delivered failed");
+                    }
+                }
+                Err(error) => {
+                    if let Err(store_error) = state.retry_notification(&item, &format!("{error:#}"))
+                    {
+                        warn!(error = %store_error, "reschedule Telegram outbox item failed");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn received_text(&self) -> &'static str {
+        self.label("Received", "已收到")
+    }
+
+    pub fn text<'a>(&self, en: &'a str, zh: &'a str) -> &'a str {
+        self.label(en, zh)
     }
 
     pub fn on_poll_ok(&mut self) {
@@ -230,19 +551,40 @@ impl Notifier {
                     .poll_fail_streak
                     .is_multiple_of(self.poll_error_threshold))
         {
-            self.send(&format!(
-                "[qb-manager] 轮询失败 x{}\nerror={err}",
-                self.poll_fail_streak
-            ))
-            .await;
+            let count = self.poll_fail_streak.to_string();
+            let html = self.render_card(
+                "❌",
+                "qBittorrent polling failed",
+                "qBittorrent 轮询失败",
+                None,
+                &[(
+                    self.label("Consecutive failures", "连续失败"),
+                    count.as_str(),
+                )],
+                Some(err),
+                None,
+            );
+            self.send_rendered(&html, None).await;
         }
     }
 
     pub async fn notify_startup(&self) {
-        if !self.enabled {
+        if !self.enabled || !self.notify_startup_enabled {
             return;
         }
-        self.send("[qb-manager] 通知已启用，服务已启动").await;
+        let html = self.render_card(
+            "✅",
+            "Service is ready",
+            "服务已就绪",
+            Some(self.label(
+                "Telegram notifications are enabled.",
+                "Telegram 通知已启用。",
+            )),
+            &[],
+            None,
+            None,
+        );
+        self.send_rendered(&html, None).await;
     }
 
     /// Poll Telegram getUpdates (long poll timeout 0 for quick drain).
@@ -315,10 +657,19 @@ impl Notifier {
                 })
                 .unwrap_or_default();
             let message_id = cq.pointer("/message/message_id").and_then(|x| x.as_i64());
+            let from_user_id = cq
+                .pointer("/from/id")
+                .and_then(|value| value.as_i64())
+                .unwrap_or_default();
             // only accept from configured chat
             if chat_id != self.chat_id {
                 warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
                 let _ = self.answer_callback(&id, Some("unauthorized chat")).await;
+                continue;
+            }
+            if !self.allowed_user_ids.is_empty() && !self.allowed_user_ids.contains(&from_user_id) {
+                warn!(from_user_id, "ignore callback from unauthorized user");
+                let _ = self.answer_callback(&id, Some("unauthorized user")).await;
                 continue;
             }
             out.push(CallbackAction {
@@ -326,6 +677,7 @@ impl Notifier {
                 data,
                 message_id,
                 chat_id,
+                from_user_id,
             });
         }
         Ok(out)
@@ -354,15 +706,151 @@ impl Notifier {
         Ok(())
     }
 
-    pub async fn edit_message(&self, message_id: i64, text: &str) -> Result<()> {
+    pub async fn edit_delete_confirmation(
+        &self,
+        message_id: i64,
+        action_id: &str,
+        subject: &str,
+    ) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
+        let html = self.render_card(
+            "⚠️",
+            "Confirm permanent deletion",
+            "确认永久删除",
+            Some(subject),
+            &[],
+            None,
+            Some(self.label(
+                "This removes both the qBittorrent task and its files.",
+                "该操作会同时删除 qBittorrent 任务和文件。",
+            )),
+        );
         let body = json!({
             "chat_id": self.chat_id,
             "message_id": message_id,
-            "text": truncate_tg(text, 4000),
+            "text": html,
+            "parse_mode": "HTML",
             "disable_web_page_preview": true,
+            "reply_markup": {
+                "inline_keyboard": [[
+                    {
+                        "text": self.label("Confirm permanent deletion", "确认永久删除"),
+                        "callback_data": format!("confirm:{action_id}")
+                    },
+                    {
+                        "text": self.label("Cancel", "取消"),
+                        "callback_data": format!("cancel:{action_id}")
+                    }
+                ]]
+            }
+        });
+        let response = self
+            .client
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("edit delete confirmation: {}", error.without_url())
+            })?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("edit delete confirmation HTTP {status}: {text}");
+        }
+        Ok(())
+    }
+
+    pub async fn edit_action_result(
+        &self,
+        message_id: i64,
+        kind: ActionResultKind,
+        hash: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let (icon, title_en, title_zh, warning) = match kind {
+            ActionResultKind::Muted => (
+                "🔕",
+                "Alert muted",
+                "已关闭此项提醒",
+                Some(self.label(
+                    "The torrent was kept; matching alerts will not repeat.",
+                    "任务已保留；同类提醒不会重复发送。",
+                )),
+            ),
+            ActionResultKind::Kept => (
+                "🛡️",
+                "Torrent kept",
+                "任务已保留",
+                Some(self.label(
+                    "No qBittorrent task or file was deleted.",
+                    "没有删除 qBittorrent 任务或文件。",
+                )),
+            ),
+            ActionResultKind::Deleted => (
+                "✅",
+                "Deletion completed",
+                "删除已完成",
+                Some(self.label(
+                    "The live torrent was revalidated before deletion.",
+                    "删除前已重新核对实时任务。",
+                )),
+            ),
+            ActionResultKind::DeleteFailed => (
+                "❌",
+                "Deletion failed",
+                "删除失败",
+                Some(self.label(
+                    "Review the error; qb-manager will not delete local paths directly.",
+                    "请检查错误；qb-manager 不会绕过 qBittorrent 直接删除本地目录。",
+                )),
+            ),
+            ActionResultKind::Cancelled => (
+                "🛡️",
+                "Deletion cancelled",
+                "已取消删除",
+                Some(self.label(
+                    "No qBittorrent task or file was deleted.",
+                    "没有删除 qBittorrent 任务或文件。",
+                )),
+            ),
+            ActionResultKind::Expired => (
+                "⌛",
+                "Confirmation expired",
+                "确认已过期",
+                Some(self.label(
+                    "Request a new review if deletion is still needed.",
+                    "如仍需删除，请重新发起审核。",
+                )),
+            ),
+            ActionResultKind::Recovered => (
+                "🟢",
+                "Torrent recovered",
+                "任务已恢复",
+                Some(self.label(
+                    "Deletion was cancelled after the live state check.",
+                    "实时状态核对后已取消删除。",
+                )),
+            ),
+        };
+        let short = hash.map(short_hash);
+        let fields: Vec<(&str, &str)> = short
+            .as_deref()
+            .map(|value| vec![(self.label("Hash", "哈希"), value)])
+            .unwrap_or_default();
+        let html = self.render_card(icon, title_en, title_zh, None, &fields, detail, warning);
+        let body = json!({
+            "chat_id": self.chat_id,
+            "message_id": message_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+            "reply_markup": {"inline_keyboard": []},
         });
         let resp = self
             .client
@@ -379,9 +867,15 @@ impl Notifier {
         Ok(())
     }
 
+    /// Compatibility wrapper for integrations that still submit a plain result detail.
+    pub async fn edit_message(&self, message_id: i64, text: &str) -> Result<()> {
+        self.edit_action_result(message_id, ActionResultKind::Kept, None, Some(text))
+            .await
+    }
+
     pub fn parse_codec_action(data: &str) -> Option<CodecAction> {
-        if let Some(rest) = data.strip_prefix("cfdel:") {
-            return Some(CodecAction::Delete {
+        if let Some(rest) = data.strip_prefix("cfask:") {
+            return Some(CodecAction::RequestDelete {
                 hash_short: rest.to_string(),
             });
         }
@@ -394,8 +888,8 @@ impl Notifier {
     }
 
     pub fn parse_dup_action(data: &str) -> Option<DupAction> {
-        if let Some(rest) = data.strip_prefix("dupdel:") {
-            return Some(DupAction::Delete {
+        if let Some(rest) = data.strip_prefix("dupask:") {
+            return Some(DupAction::RequestDelete {
                 hash_short: rest.to_string(),
             });
         }
@@ -408,11 +902,31 @@ impl Notifier {
     }
 
     pub fn parse_tg_action(data: &str) -> Option<TgAction> {
+        if let Some(action_id) = data.strip_prefix("confirm:") {
+            return Some(TgAction::Confirm {
+                action_id: action_id.to_string(),
+            });
+        }
+        if let Some(action_id) = data.strip_prefix("cancel:") {
+            return Some(TgAction::Cancel {
+                action_id: action_id.to_string(),
+            });
+        }
         if let Some(a) = Self::parse_codec_action(data) {
             return Some(TgAction::Codec(a));
         }
         if let Some(a) = Self::parse_dup_action(data) {
             return Some(TgAction::Dup(a));
+        }
+        if let Some(hash_short) = data.strip_prefix("deadask:") {
+            return Some(TgAction::Dead(DeadAction::RequestDelete {
+                hash_short: hash_short.to_string(),
+            }));
+        }
+        if let Some(hash_short) = data.strip_prefix("deadkeep:") {
+            return Some(TgAction::Dead(DeadAction::Keep {
+                hash_short: hash_short.to_string(),
+            }));
         }
         None
     }
@@ -425,4 +939,110 @@ fn truncate_tg(s: &str, max: usize) -> String {
     let mut out = s.chars().take(max.saturating_sub(20)).collect::<String>();
     out.push_str("\n…(truncated)");
     out
+}
+
+pub fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notifier(language: &str) -> Notifier {
+        Notifier {
+            enabled: true,
+            client: Client::new(),
+            bot_token: "test-token".to_string(),
+            chat_id: "123".to_string(),
+            instance_name: "bigdisk <primary>".to_string(),
+            language: language.to_string(),
+            allowed_user_ids: vec![42],
+            message_thread_id: Some(9),
+            notify_startup_enabled: false,
+            events_dead: true,
+            events_archive_error: true,
+            events_poll_error: true,
+            events_archive_success: true,
+            events_codec_incompatible: true,
+            events_duplicate: true,
+            batch_dead: true,
+            poll_error_threshold: 3,
+            poll_fail_streak: 0,
+            dry_run: false,
+            state: None,
+        }
+    }
+
+    #[test]
+    fn escapes_untrusted_telegram_html() {
+        assert_eq!(
+            escape_html("A&B <video> \"name\""),
+            "A&amp;B &lt;video&gt; &quot;name&quot;"
+        );
+    }
+
+    #[test]
+    fn truncates_unicode_on_character_boundaries() {
+        let value = "种子".repeat(100);
+        let truncated = truncate_tg(&value, 20);
+        assert!(truncated.is_char_boundary(truncated.len()));
+        assert!(truncated.contains("truncated"));
+    }
+
+    #[test]
+    fn renders_escaped_html_card_with_clear_hierarchy() {
+        let notifier = notifier("en");
+        let html = notifier.render_card(
+            "⚠️",
+            "Archive failed",
+            "归档失败",
+            Some("movie <unsafe>"),
+            &[("Hash", "a&b")],
+            Some("disk <I/O> error"),
+            Some("Source retained"),
+        );
+        assert!(html.starts_with("⚠️ <b>bigdisk &lt;primary&gt; · Archive failed</b>"));
+        assert!(html.contains("movie &lt;unsafe&gt;"));
+        assert!(html.contains("<b>Hash:</b> <code>a&amp;b</code>"));
+        assert!(html.contains("<pre>disk &lt;I/O&gt; error</pre>"));
+        assert!(html.ends_with("<i>Source retained</i>"));
+        assert!(!html.contains("<unsafe>"));
+    }
+
+    #[test]
+    fn telegram_payload_explicitly_uses_html_and_thread() {
+        let notifier = notifier("zh-cn");
+        let body = notifier
+            .send_message_body("✅ <b>服务已就绪</b>", Some(json!({"inline_keyboard": []})));
+        assert_eq!(body["parse_mode"], "HTML");
+        assert_eq!(body["message_thread_id"], 9);
+        assert_eq!(body["disable_web_page_preview"], true);
+        assert_eq!(body["text"], "✅ <b>服务已就绪</b>");
+        assert!(body.get("reply_markup").is_some());
+    }
+
+    #[test]
+    fn parses_two_step_callback_actions() {
+        assert!(matches!(
+            Notifier::parse_tg_action("confirm:abc"),
+            Some(TgAction::Confirm { action_id }) if action_id == "abc"
+        ));
+        assert!(matches!(
+            Notifier::parse_tg_action("deadask:123456789abc"),
+            Some(TgAction::Dead(DeadAction::RequestDelete { hash_short }))
+                if hash_short == "123456789abc"
+        ));
+        assert!(Notifier::parse_tg_action("delete-now").is_none());
+    }
 }

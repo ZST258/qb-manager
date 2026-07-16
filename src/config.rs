@@ -4,14 +4,30 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
+    #[serde(default)]
+    pub instance: InstanceConfig,
     pub qbittorrent: QbittorrentConfig,
     pub paths: PathsConfig,
+    #[serde(default)]
+    pub safety: SafetyConfig,
+    #[serde(default)]
+    pub archive: ArchiveConfig,
+    #[serde(default)]
+    pub hooks: HooksConfig,
+    #[serde(default)]
+    pub organizer: OrganizerConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
     pub rules: RulesConfig,
-    pub daemon: DaemonConfig,
+    #[serde(default, alias = "daemon")]
+    pub runtime: RuntimeConfig,
     #[serde(default)]
     pub dead_torrent: DeadTorrentConfig,
-    #[serde(default)]
+    #[serde(default, rename = "notifications", alias = "notify")]
     pub notify: NotifyConfig,
     #[serde(default)]
     pub codec_check: CodecCheckConfig,
@@ -24,17 +40,34 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QbittorrentConfig {
     pub endpoint: String,
-    #[serde(default = "default_api_key")]
+    #[serde(default)]
+    pub auth: QbAuthConfig,
+    /// Legacy inline credential. New configurations must use auth.api_key_file.
+    #[serde(default)]
     pub api_key: String,
+    /// Legacy username/password fields.
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QbAuthConfig {
+    #[serde(default)]
+    pub api_key_file: PathBuf,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_file: PathBuf,
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathsConfig {
     pub download_dir: PathBuf,
     pub dest_dir: PathBuf,
@@ -45,12 +78,14 @@ pub struct PathsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathMapEntry {
     pub from: PathBuf,
     pub to: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RulesConfig {
     #[serde(default = "default_min_file_size_mb")]
     pub min_file_size_mb: u64,
@@ -62,14 +97,24 @@ pub struct RulesConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct DaemonConfig {
+#[serde(deny_unknown_fields)]
+pub struct RuntimeConfig {
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval_secs: u64,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
+    /// Legacy/config-level observe switch. safety.mode is the authoritative gate.
     #[serde(default)]
     pub dry_run: bool,
     /// Persistent jobs and archive journals.
     #[serde(default = "default_job_dir")]
     pub job_dir: PathBuf,
+    #[serde(default = "default_state_db")]
+    pub state_db: PathBuf,
+    #[serde(default = "default_storage_profile")]
+    pub storage_profile: String,
+    #[serde(default = "default_disk_io_concurrency")]
+    pub disk_io_concurrency: usize,
     /// Maximum concurrent ffprobe processes.
     #[serde(default = "default_probe_concurrency")]
     pub probe_concurrency: usize,
@@ -78,10 +123,146 @@ pub struct DaemonConfig {
     pub remux_concurrency: usize,
 }
 
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            sync_interval_secs: default_sync_interval(),
+            poll_interval_secs: default_poll_interval(),
+            dry_run: false,
+            job_dir: default_job_dir(),
+            state_db: default_state_db(),
+            storage_profile: default_storage_profile(),
+            disk_io_concurrency: default_disk_io_concurrency(),
+            probe_concurrency: default_probe_concurrency(),
+            remux_concurrency: default_remux_concurrency(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct DeadTorrentConfig {
+#[serde(deny_unknown_fields)]
+pub struct InstanceConfig {
+    #[serde(default = "default_instance_name")]
+    pub name: String,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            name: default_instance_name(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyMode {
+    #[default]
+    Observe,
+    Active,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SafetyConfig {
+    #[serde(default)]
+    pub mode: SafetyMode,
+    #[serde(default = "default_required_tags")]
+    pub required_tags: Vec<String>,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            mode: SafetyMode::Observe,
+            required_tags: default_required_tags(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    Fail,
+    Suffix,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub finished: FinishedHookConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishedHookConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_hook_inbox")]
+    pub inbox_dir: PathBuf,
+    #[serde(default = "default_hook_max_attempts")]
+    pub max_attempts: u32,
+}
+
+impl Default for FinishedHookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inbox_dir: default_hook_inbox(),
+            max_attempts: default_hook_max_attempts(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizerStrategy {
+    #[default]
+    OriginalName,
+    MediaCode,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganizerConfig {
+    #[serde(default)]
+    pub strategy: OrganizerStrategy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPreset {
+    #[default]
+    None,
+    JellyfinEdge,
+    Custom,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaConfig {
+    #[serde(default)]
+    pub preset: MediaPreset,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeadTorrentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: DeadTorrentAction,
     /// Incomplete download stalled this long → dead.
     #[serde(default = "default_download_dead_days")]
     pub download_dead_after_days: u64,
@@ -95,7 +276,17 @@ pub struct DeadTorrentConfig {
     pub audit_log: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadTorrentAction {
+    Report,
+    #[default]
+    TelegramConfirm,
+    AutoDelete,
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -109,15 +300,41 @@ pub struct NotifyConfig {
     pub poll_error_threshold: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     #[serde(default)]
     pub bot_token: String,
     #[serde(default)]
+    pub bot_token_file: PathBuf,
+    #[serde(default)]
     pub chat_id: String,
+    #[serde(default = "default_telegram_language")]
+    pub language: String,
+    #[serde(default)]
+    pub allowed_user_ids: Vec<i64>,
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+    #[serde(default)]
+    pub notify_startup: bool,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            bot_token: String::new(),
+            bot_token_file: PathBuf::new(),
+            chat_id: String::new(),
+            language: default_telegram_language(),
+            allowed_user_ids: Vec::new(),
+            message_thread_id: None,
+            notify_startup: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotifyEvents {
     #[serde(default = "default_true")]
     pub dead_torrent: bool,
@@ -147,8 +364,9 @@ impl Default for NotifyEvents {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodecCheckConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     /// Edge Chromium Direct Play video codecs (Jellyfin browserDeviceProfile).
     #[serde(default = "default_allowed_video")]
@@ -163,6 +381,9 @@ pub struct CodecCheckConfig {
     pub require_audio: bool,
     #[serde(default = "default_ffprobe_path")]
     pub ffprobe_path: String,
+    /// Hard deadline for a single ffprobe invocation.
+    #[serde(default = "default_probe_timeout_secs")]
+    pub timeout_secs: u64,
     #[serde(default = "default_codec_state_file")]
     pub state_file: PathBuf,
     #[serde(default = "default_true")]
@@ -176,12 +397,13 @@ pub struct CodecCheckConfig {
 impl Default for CodecCheckConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             allowed_video_codecs: default_allowed_video(),
             allowed_audio_codecs: default_allowed_audio(),
             allowed_containers: default_allowed_containers(),
             require_audio: true,
             ffprobe_path: default_ffprobe_path(),
+            timeout_secs: default_probe_timeout_secs(),
             state_file: default_codec_state_file(),
             scan_completed_in_daemon: true,
             queue_file: default_codec_queue_file(),
@@ -190,8 +412,9 @@ impl Default for CodecCheckConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DupCheckConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_dup_state_file")]
     pub state_file: PathBuf,
@@ -212,7 +435,7 @@ pub struct DupCheckConfig {
 impl Default for DupCheckConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             state_file: default_dup_state_file(),
             queue_file: default_dup_queue_file(),
             scan_new_in_daemon: true,
@@ -225,23 +448,19 @@ impl Default for DupCheckConfig {
 
 /// While downloading: set priority=0 for files smaller than min_file_size_mb.
 /// Archive-time delete_small_files is separate and remains enabled.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkipSmallFilesConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
-}
-
-impl Default for SkipSmallFilesConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 /// Copy-remux MP4 for Edge Direct Play: moov front, primary A/V map, optional ts fix.
 /// Only safe after torrent is removed from qB (not while seeding).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaststartConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     /// Run during archive after qB delete, before move to dest_dir.
     #[serde(default = "default_true")]
@@ -257,6 +476,12 @@ pub struct FaststartConfig {
     pub fix_timestamps_if_needed: bool,
     #[serde(default = "default_ffmpeg_path")]
     pub ffmpeg_path: String,
+    /// Hard deadline for the metadata probe before a remux.
+    #[serde(default = "default_probe_timeout_secs")]
+    pub probe_timeout_secs: u64,
+    /// Hard deadline for one copy-remux. The HDD-oriented default is six hours.
+    #[serde(default = "default_remux_timeout_secs")]
+    pub remux_timeout_secs: u64,
     /// Bytes to scan from file head for `moov`.
     #[serde(default = "default_probe_bytes")]
     pub probe_bytes: u64,
@@ -270,12 +495,14 @@ pub struct FaststartConfig {
 impl Default for FaststartConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             on_archive: true,
             only_if_needed: true,
             map_primary_av_only: true,
             fix_timestamps_if_needed: true,
             ffmpeg_path: default_ffmpeg_path(),
+            probe_timeout_secs: default_probe_timeout_secs(),
+            remux_timeout_secs: default_remux_timeout_secs(),
             probe_bytes: default_probe_bytes(),
             exts: default_faststart_exts(),
             fail_archive_on_error: false,
@@ -299,8 +526,44 @@ fn default_poll_error_threshold() -> u32 {
     3
 }
 
-fn default_api_key() -> String {
-    String::new()
+fn default_config_version() -> u32 {
+    1
+}
+
+fn default_instance_name() -> String {
+    "qb-manager".to_string()
+}
+
+fn default_required_tags() -> Vec<String> {
+    vec!["qb-manager".to_string()]
+}
+
+fn default_sync_interval() -> u64 {
+    15
+}
+
+fn default_state_db() -> PathBuf {
+    PathBuf::from("/var/lib/qb-manager/state.db")
+}
+
+fn default_storage_profile() -> String {
+    "hdd".to_string()
+}
+
+fn default_disk_io_concurrency() -> usize {
+    1
+}
+
+fn default_hook_inbox() -> PathBuf {
+    PathBuf::from(".qb-manager/inbox")
+}
+
+fn default_hook_max_attempts() -> u32 {
+    12
+}
+
+fn default_telegram_language() -> String {
+    "en".to_string()
 }
 
 fn default_min_file_size_mb() -> u64 {
@@ -323,7 +586,7 @@ fn default_job_dir() -> PathBuf {
 }
 
 fn default_probe_concurrency() -> usize {
-    2
+    1
 }
 
 fn default_remux_concurrency() -> usize {
@@ -375,6 +638,14 @@ fn default_ffmpeg_path() -> String {
     "ffmpeg".to_string()
 }
 
+fn default_probe_timeout_secs() -> u64 {
+    120
+}
+
+fn default_remux_timeout_secs() -> u64 {
+    6 * 60 * 60
+}
+
 fn default_probe_bytes() -> u64 {
     2 * 1024 * 1024
 }
@@ -409,7 +680,8 @@ fn default_dup_scan_secs() -> u64 {
 impl Default for DeadTorrentConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
+            action: DeadTorrentAction::TelegramConfirm,
             download_dead_after_days: default_download_dead_days(),
             meta_dead_after_hours: default_meta_dead_hours(),
             delete_files: true,
@@ -429,10 +701,30 @@ impl Config {
     }
 
     fn normalize(&mut self) -> Result<()> {
+        self.apply_media_preset();
         self.qbittorrent.endpoint = self.qbittorrent.endpoint.trim_end_matches('/').to_string();
+        self.instance.name = self.instance.name.trim().to_string();
         self.paths.download_dir = normalize_path(&self.paths.download_dir);
         self.paths.dest_dir = normalize_path(&self.paths.dest_dir);
-        self.daemon.job_dir = normalize_path(&self.daemon.job_dir);
+        self.runtime.job_dir = normalize_path(&self.runtime.job_dir);
+        self.runtime.state_db = normalize_path(&self.runtime.state_db);
+        self.runtime.storage_profile = self.runtime.storage_profile.trim().to_ascii_lowercase();
+        self.hooks.finished.inbox_dir = normalize_path(&self.hooks.finished.inbox_dir);
+        if self.hooks.finished.inbox_dir.is_relative() {
+            self.hooks.finished.inbox_dir =
+                self.paths.download_dir.join(&self.hooks.finished.inbox_dir);
+        }
+        self.resolve_credentials()?;
+        self.safety.required_tags = self
+            .safety
+            .required_tags
+            .iter()
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self.safety.required_tags.sort();
+        self.safety.required_tags.dedup();
+        self.notify.telegram.language = self.notify.telegram.language.trim().to_ascii_lowercase();
         for m in &mut self.paths.path_map {
             m.from = normalize_path(&m.from);
             m.to = normalize_path(&m.to);
@@ -497,6 +789,55 @@ impl Config {
         Ok(())
     }
 
+    fn apply_media_preset(&mut self) {
+        if self.media.preset != MediaPreset::JellyfinEdge {
+            return;
+        }
+        self.codec_check.allowed_video_codecs =
+            ["h264", "hevc"].into_iter().map(str::to_string).collect();
+        self.codec_check.allowed_audio_codecs = ["aac", "mp3", "ac3", "eac3", "opus", "flac"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.codec_check.allowed_containers = ["mp4", "m4v", "mov", "mkv"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.codec_check.require_audio = true;
+        self.faststart.exts = [".mp4", ".m4v", ".mov"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+
+    fn resolve_credentials(&mut self) -> Result<()> {
+        if !self.qbittorrent.auth.username.trim().is_empty() {
+            self.qbittorrent.username = self.qbittorrent.auth.username.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("QB_MANAGER_QB_API_KEY") {
+            if !value.trim().is_empty() {
+                self.qbittorrent.api_key = value.trim().to_string();
+            }
+        } else if !self.qbittorrent.auth.api_key_file.as_os_str().is_empty() {
+            self.qbittorrent.api_key = read_secret(&self.qbittorrent.auth.api_key_file)?;
+        }
+        if let Ok(value) = std::env::var("QB_MANAGER_QB_PASSWORD") {
+            if !value.trim().is_empty() {
+                self.qbittorrent.password = value.trim().to_string();
+            }
+        } else if !self.qbittorrent.auth.password_file.as_os_str().is_empty() {
+            self.qbittorrent.password = read_secret(&self.qbittorrent.auth.password_file)?;
+        }
+        if let Ok(value) = std::env::var("QB_MANAGER_TELEGRAM_BOT_TOKEN") {
+            if !value.trim().is_empty() {
+                self.notify.telegram.bot_token = value.trim().to_string();
+            }
+        } else if !self.notify.telegram.bot_token_file.as_os_str().is_empty() {
+            self.notify.telegram.bot_token = read_secret(&self.notify.telegram.bot_token_file)?;
+        }
+        Ok(())
+    }
+
     /// Translate qB container path to host path using path_map.
     pub fn map_to_host(&self, path: &Path) -> PathBuf {
         let s = path.to_string_lossy().replace('\\', "/");
@@ -514,18 +855,67 @@ impl Config {
         PathBuf::from(s)
     }
 
+    /// Resolve a destructive-action path and prove it is a strict descendant of download_dir.
+    pub fn validate_download_path(&self, path: &Path) -> Result<PathBuf> {
+        let mapped = self.map_to_host(path);
+        let root = std::fs::canonicalize(&self.paths.download_dir).with_context(|| {
+            format!(
+                "canonicalize download_dir {}",
+                self.paths.download_dir.display()
+            )
+        })?;
+        let resolved = std::fs::canonicalize(&mapped)
+            .with_context(|| format!("canonicalize managed path {}", mapped.display()))?;
+        if resolved == root || !resolved.starts_with(&root) {
+            bail!(
+                "managed path {} is not a strict descendant of {}",
+                resolved.display(),
+                root.display()
+            );
+        }
+        Ok(resolved)
+    }
+
     fn validate(&self) -> Result<()> {
+        if self.config_version != 1 {
+            bail!(
+                "unsupported config_version {}; expected 1",
+                self.config_version
+            );
+        }
+        if self.instance.name.is_empty() {
+            bail!("instance.name is required");
+        }
         if self.qbittorrent.endpoint.is_empty() {
             bail!("qbittorrent.endpoint is required");
         }
-        if self.daemon.poll_interval_secs == 0 {
-            bail!("daemon.poll_interval_secs must be >= 1");
+        if self.runtime.sync_interval_secs == 0 {
+            bail!("runtime.sync_interval_secs must be >= 1");
         }
-        if self.daemon.job_dir.as_os_str().is_empty() {
-            bail!("daemon.job_dir is required");
+        if self.runtime.poll_interval_secs == 0 {
+            bail!("runtime.poll_interval_secs must be >= 1");
         }
-        if self.daemon.probe_concurrency == 0 || self.daemon.remux_concurrency == 0 {
-            bail!("daemon probe/remux concurrency must be >= 1");
+        if self.runtime.job_dir.as_os_str().is_empty() {
+            bail!("runtime.job_dir is required");
+        }
+        if self.runtime.state_db.as_os_str().is_empty() {
+            bail!("runtime.state_db is required");
+        }
+        if self.runtime.disk_io_concurrency == 0
+            || self.runtime.probe_concurrency == 0
+            || self.runtime.remux_concurrency == 0
+        {
+            bail!("runtime disk/probe/remux concurrency must be >= 1");
+        }
+        if !matches!(self.runtime.storage_profile.as_str(), "hdd" | "ssd") {
+            bail!("runtime.storage_profile must be hdd or ssd");
+        }
+        if self.safety.mode == SafetyMode::Active && self.safety.required_tags.is_empty() {
+            bail!("safety.required_tags must not be empty in active mode");
+        }
+        for pattern in &self.rules.code_strip_patterns {
+            regex::Regex::new(pattern)
+                .with_context(|| format!("invalid rules.code_strip_patterns regex: {pattern}"))?;
         }
         if self.dead_torrent.download_dead_after_days == 0 {
             bail!("dead_torrent.download_dead_after_days must be >= 1");
@@ -535,6 +925,14 @@ impl Config {
         }
         if self.dead_torrent.audit_log.as_os_str().is_empty() {
             bail!("dead_torrent.audit_log is required");
+        }
+        if self.dead_torrent.enabled
+            && self.dead_torrent.action == DeadTorrentAction::TelegramConfirm
+            && (!self.notify.enabled || !self.notify.events.dead_torrent)
+        {
+            bail!(
+                "dead_torrent.action=telegram_confirm requires notifications and the dead_torrent event"
+            );
         }
         if self.notify.enabled {
             if self.notify.telegram.bot_token.trim().is_empty() {
@@ -546,6 +944,18 @@ impl Config {
             if self.notify.poll_error_threshold == 0 {
                 bail!("notify.poll_error_threshold must be >= 1");
             }
+            if !matches!(self.notify.telegram.language.as_str(), "en" | "zh-cn") {
+                bail!("notify.telegram.language must be en or zh-CN");
+            }
+            let has_destructive_buttons = self.notify.events.codec_incompatible
+                || self.notify.events.duplicate
+                || self.dead_torrent.action == DeadTorrentAction::TelegramConfirm;
+            if self.actions_enabled()
+                && has_destructive_buttons
+                && self.notify.telegram.allowed_user_ids.is_empty()
+            {
+                bail!("notify.telegram.allowed_user_ids is required for destructive actions");
+            }
         }
         if self.codec_check.enabled {
             if self.codec_check.allowed_video_codecs.is_empty() {
@@ -553,6 +963,9 @@ impl Config {
             }
             if self.codec_check.ffprobe_path.is_empty() {
                 bail!("codec_check.ffprobe_path is required");
+            }
+            if self.codec_check.timeout_secs == 0 {
+                bail!("codec_check.timeout_secs must be >= 1");
             }
             if self.codec_check.state_file.as_os_str().is_empty() {
                 bail!("codec_check.state_file is required");
@@ -564,6 +977,9 @@ impl Config {
             }
             if self.faststart.exts.is_empty() {
                 bail!("faststart.exts must not be empty");
+            }
+            if self.faststart.probe_timeout_secs == 0 || self.faststart.remux_timeout_secs == 0 {
+                bail!("faststart probe/remux timeouts must be >= 1");
             }
         }
         if self.dup_check.enabled {
@@ -583,22 +999,154 @@ impl Config {
             && !self.notify.telegram.chat_id.trim().is_empty()
     }
 
+    pub fn is_observe(&self) -> bool {
+        self.runtime.dry_run || self.safety.mode == SafetyMode::Observe
+    }
+
+    pub fn actions_enabled(&self) -> bool {
+        !self.is_observe()
+    }
+
+    pub fn is_strict_dry_run(&self) -> bool {
+        self.runtime.dry_run
+    }
+
+    pub fn tags_are_managed(&self, tags: &str) -> bool {
+        let actual: std::collections::HashSet<&str> = tags
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        self.safety
+            .required_tags
+            .iter()
+            .all(|required| actual.contains(required.as_str()))
+    }
+
     pub fn min_file_size_bytes(&self) -> u64 {
         self.rules.min_file_size_mb.saturating_mul(1024 * 1024)
     }
 
+    pub fn probe_batch_limit(&self) -> usize {
+        if self.runtime.storage_profile == "ssd" {
+            128
+        } else {
+            32
+        }
+    }
+
     pub fn api_key_preview(&self) -> String {
-        let key = self.qbittorrent.api_key.trim();
-        if key.is_empty() {
+        if self.qbittorrent.api_key.trim().is_empty() {
             return "(empty)".to_string();
         }
-        if key.len() <= 10 {
-            return format!("{}***", &key[..key.len().min(4)]);
-        }
-        format!("{}...{}", &key[..4], &key[key.len() - 4..])
+        "(configured)".to_string()
     }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().trim())
+}
+
+fn read_secret(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read credential file {}", path.display()))?;
+    let value = raw.trim().to_string();
+    if value.is_empty() {
+        bail!("credential file is empty: {}", path.display());
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+qbittorrent:
+  endpoint: http://127.0.0.1:8080
+paths:
+  download_dir: /srv/downloads
+  dest_dir: /srv/library
+rules: {}
+"#;
+
+    fn parse(raw: &str) -> Result<Config> {
+        let mut config: Config = serde_yaml::from_str(raw)?;
+        config.normalize()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn minimal_config_has_safe_defaults() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(config.safety.mode, SafetyMode::Observe);
+        assert_eq!(config.safety.required_tags, ["qb-manager"]);
+        assert!(!config.archive.enabled);
+        assert!(!config.dead_torrent.enabled);
+        assert!(!config.codec_check.enabled);
+        assert!(!config.dup_check.enabled);
+        assert!(!config.skip_small_files.enabled);
+        assert!(!config.faststart.enabled);
+        assert!(config.is_observe());
+        assert_eq!(config.runtime.disk_io_concurrency, 1);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let raw = MINIMAL.replace("rules: {}", "rules: {}\nunsafe_delete_all: true");
+        let error = serde_yaml::from_str::<Config>(&raw).unwrap_err();
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn active_mode_requires_a_tag_boundary() {
+        let raw = MINIMAL.replace(
+            "rules: {}",
+            "rules: {}\nsafety:\n  mode: active\n  required_tags: []",
+        );
+        let error = parse(&raw).unwrap_err();
+        assert!(error.to_string().contains("required_tags"));
+    }
+
+    #[test]
+    fn tags_must_include_every_required_value() {
+        let mut config = parse(MINIMAL).unwrap();
+        config.safety.required_tags = vec!["qb-manager".into(), "archive".into()];
+        assert!(config.tags_are_managed("movies, archive, qb-manager"));
+        assert!(!config.tags_are_managed("movies, qb-manager"));
+    }
+
+    #[test]
+    fn jellyfin_edge_preset_applies_known_media_profile() {
+        let raw = MINIMAL.replace(
+            "rules: {}",
+            "rules: {}\nmedia:\n  preset: jellyfin_edge\ncodec_check:\n  allowed_video_codecs: [vp9]",
+        );
+        let config = parse(&raw).unwrap();
+        assert_eq!(config.codec_check.allowed_video_codecs, ["h264", "hevc"]);
+        assert!(config
+            .codec_check
+            .allowed_audio_codecs
+            .contains(&"eac3".to_string()));
+        assert_eq!(config.faststart.exts, [".mp4", ".m4v", ".mov"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_check_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let download = root.path().join("downloads");
+        std::fs::create_dir(&download).unwrap();
+        symlink(outside.path(), download.join("escape")).unwrap();
+        let mut config = parse(MINIMAL).unwrap();
+        config.paths.download_dir = download.clone();
+        let error = config
+            .validate_download_path(&download.join("escape"))
+            .unwrap_err();
+        assert!(error.to_string().contains("not a strict descendant"));
+    }
 }

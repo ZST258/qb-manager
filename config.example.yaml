@@ -1,52 +1,83 @@
+config_version: 1
+
+instance:
+  name: "qb-manager"
+
 qbittorrent:
   endpoint: "http://127.0.0.1:8080"
-  # Preferred auth for qBittorrent >= 5.2.0
-  api_key: ""
-  # Fallback if api_key is empty:
-  # username: "admin"
-  # password: "adminadmin"
+  auth:
+    # qBittorrent 5.2+: create an API key and store it in a 0600 file.
+    api_key_file: "/etc/qb-manager/credentials/qb-api-key"
+    # qBittorrent 4.x alternative:
+    # username: "admin"
+    # password_file: "/run/credentials/qb-password"
 
 paths:
-  download_dir: "/opt/qbittorrent/downloads"
-  dest_dir: "/path/to/your/library"
-  # qB inside docker sees /downloads; host path is download_dir
+  download_dir: "/srv/qbittorrent/downloads"
+  dest_dir: "/srv/media/library"
+  # Translate paths returned by a qBittorrent container to host paths.
   path_map:
     - from: "/downloads"
-      to: "/opt/qbittorrent/downloads"
+      to: "/srv/qbittorrent/downloads"
 
-rules:
-  # Seeding/share policy is managed by qBittorrent (ratio / seeding time).
-  # qb-manager only archives when state is stoppedUP (qB 5.x) or pausedUP (qB 4.x).
-  min_file_size_mb: 128
-  video_exts: [".mp4", ".mkv", ".avi", ".wmv", ".ts"]
-  # Optional extra regexes stripped before code extraction.
-  # Generic domain/@ stripping is built-in (JavSP-style); only add special cases.
-  code_strip_patterns: []
+# New installations are read-only until this is explicitly changed to active.
+# Active mode also requires every torrent to carry all required_tags.
+safety:
+  mode: observe
+  required_tags: ["qb-manager"]
 
-daemon:
+runtime:
+  sync_interval_secs: 15
   poll_interval_secs: 300
-  # Set true for first run to only log actions
-  dry_run: false
-  # Persistent event jobs and crash-resumable archive journals
-  job_dir: "/var/lib/qb-manager/jobs"
-  # Mechanical-disk friendly media concurrency
-  probe_concurrency: 2
+  state_db: "/var/lib/qb-manager/state.db"
+  job_dir: "/var/lib/qb-manager/legacy-jobs"
+  storage_profile: "hdd"
+  disk_io_concurrency: 1
+  probe_concurrency: 1
   remux_concurrency: 1
 
-# Dead torrents: delete only (no archive/move). Audit log is written BEFORE delete.
+hooks:
+  finished:
+    enabled: true
+    inbox_dir: "/srv/qbittorrent/downloads/.qb-manager/inbox"
+    max_attempts: 12
+
+archive:
+  enabled: false
+  # fail never merges into an existing library directory.
+  conflict_policy: fail
+
+organizer:
+  # original_name is generic; media_code enables the built-in code extractor.
+  strategy: original_name
+
+media:
+  preset: none # none | jellyfin_edge | custom
+
+rules:
+  min_file_size_mb: 128
+  video_exts: [".mp4", ".mkv", ".avi", ".wmv", ".ts"]
+  code_strip_patterns: []
+
+# Candidates must remain continuously unhealthy for the whole window.
+# telegram_confirm never deletes until an allowed Telegram user confirms twice.
 dead_torrent:
-  enabled: true
+  enabled: false
+  action: telegram_confirm # report | telegram_confirm | auto_delete
   download_dead_after_days: 3
   meta_dead_after_hours: 12
   delete_files: true
   audit_log: "/var/log/qb-manager/dead-torrents.jsonl"
 
-# Telegram notifications (outbound only in this version)
-notify:
+notifications:
   enabled: false
   telegram:
-    bot_token: "YOUR_BOT_TOKEN"
-    chat_id: "YOUR_CHAT_ID"
+    bot_token_file: "/etc/qb-manager/credentials/telegram-token"
+    chat_id: ""
+    language: "en" # en | zh-CN
+    allowed_user_ids: []
+    # message_thread_id: 123
+    notify_startup: false
   events:
     dead_torrent: true
     archive_error: true
@@ -57,64 +88,40 @@ notify:
   batch_dead_per_poll: true
   poll_error_threshold: 3
 
-# Direct Play check for Edge Chromium (Jellyfin Web). Remux/transcode disabled clients.
-# Defaults match jellyfin-web browserDeviceProfile for edgeChromium.
-# Alerts via Telegram with delete/ignore buttons.
 codec_check:
-  enabled: true
+  enabled: false
   allowed_video_codecs: [h264, avc, hevc, h265]
   allowed_audio_codecs: [aac, mp3, ac3, eac3, opus, flac]
-  # Containers that Edge can Direct Play without remux
   allowed_containers: [mp4, m4v, mov, mkv]
   require_audio: true
   ffprobe_path: "ffprobe"
+  timeout_secs: 120
   state_file: "/var/lib/qb-manager/codec-alerts.json"
   scan_completed_in_daemon: true
-  # Host path; qB container writes hashes to /downloads/.codec-check-queue
-  queue_file: "/opt/qbittorrent/downloads/.codec-check-queue"
+  # Deprecated single-file queue, imported during v0.1 only.
+  queue_file: "/srv/qbittorrent/downloads/.codec-check-queue"
 
-# While downloading: set file priority=0 for files smaller than rules.min_file_size_mb.
-# Does NOT send Telegram. Archive-time delete of small files on disk is separate and kept.
+dup_check:
+  enabled: false
+  state_file: "/var/lib/qb-manager/dup-alerts.json"
+  queue_file: "/srv/qbittorrent/downloads/.dup-check-queue"
+  scan_new_in_daemon: true
+  new_torrent_scan_secs: 300
+  check_library: true
+  check_qb: true
+
 skip_small_files:
-  enabled: true
+  enabled: false
 
-# MP4 Direct Play optimize (copy remux only; after qB remove, before move to dest).
-# - moov faststart, primary A/V map, optional timestamp fix when start_time is wrong.
-# Do NOT remux while torrent is still in qB (breaks hash).
-# CLI: qb-manager faststart --path /emby/pikpak [--dry-run]
 faststart:
-  enabled: true
+  enabled: false
   on_archive: true
   only_if_needed: true
   map_primary_av_only: true
   fix_timestamps_if_needed: true
   ffmpeg_path: "ffmpeg"
+  probe_timeout_secs: 120
+  remux_timeout_secs: 21600
   probe_bytes: 2097152
   exts: [".mp4", ".m4v", ".mov"]
   fail_archive_on_error: false
-
-# Duplicate check: same code already in qB list or dest_dir (library).
-# Telegram buttons: 删除任务+文件 / 保留
-dup_check:
-  enabled: true
-  state_file: "/var/lib/qb-manager/dup-alerts.json"
-  queue_file: "/opt/qbittorrent/downloads/.dup-check-queue"
-  scan_new_in_daemon: true
-  # Align with archive poll (5 minutes)
-  new_torrent_scan_secs: 300
-  check_library: true
-  check_qb: true
-
-# qBittorrent runs inside Docker and CANNOT execute host /usr/local/bin/qb-manager.
-# Use container scripts (mounted at /scripts) as external program instead:
-#   On torrent finished:
-#     /scripts/on-finished.sh "%I"
-# Queues both codec + dup checks; host qb-manager drains queues.
-# New torrents are also scanned by daemon every new_torrent_scan_secs.
-#
-# Host CLI:
-#   qb-manager check-format --hash <HASH>
-#     exit: 0=ok, 2=incompatible, 3=no media, 1=error
-#   qb-manager check-dup --hash <HASH>
-#   qb-manager check-dup --name "SSIS-588.mp4"
-#     exit: 0=ok, 2=duplicate, 3=no code, 1=error

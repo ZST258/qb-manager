@@ -10,14 +10,14 @@ use crate::config::Config;
 use crate::qb::Torrent;
 
 pub fn process_torrent(cfg: &Config, torrent: &Torrent) -> Result<PathBuf> {
-    let content = PathBuf::from(&torrent.content_path);
+    let content = cfg.validate_download_path(Path::new(&torrent.content_path))?;
     if !content.exists() {
         bail!("content path does not exist: {}", content.display());
     }
 
     let work = prepare_work_root(cfg, &content, &torrent.name)?;
     delete_small_files(cfg, &work.root)?;
-    if work.root.is_dir() {
+    if work.root.is_dir() && !cfg.is_observe() {
         remove_empty_dirs(&work.root)?;
     }
 
@@ -38,7 +38,7 @@ pub fn process_torrent(cfg: &Config, torrent: &Torrent) -> Result<PathBuf> {
         resolve_folder_name_with_strip(&work.root, &torrent.name, &cfg.rules.code_strip_patterns);
     let dest_folder = unique_dest_dir(&cfg.paths.dest_dir, &folder_name)?;
 
-    if cfg.daemon.dry_run {
+    if cfg.is_observe() {
         info!(
             from = %work.root.display(),
             to = %dest_folder.display(),
@@ -126,7 +126,7 @@ fn delete_small_files(cfg: &Config, root: &Path) -> Result<()> {
     for entry in walk_files(root)? {
         let meta = fs::metadata(&entry).with_context(|| format!("stat {}", entry.display()))?;
         if meta.len() < min_size {
-            if cfg.daemon.dry_run {
+            if cfg.is_observe() {
                 info!(path = %entry.display(), size = meta.len(), "dry_run: would delete small file");
             } else {
                 fs::remove_file(&entry)
@@ -206,8 +206,10 @@ fn unique_dest_dir(dest_root: &Path, name: &str) -> Result<PathBuf> {
     if !base.exists() {
         return Ok(base);
     }
-    // merge into existing folder
-    Ok(base)
+    bail!(
+        "legacy archive destination already exists; refusing to merge: {}",
+        base.display()
+    )
 }
 
 fn unique_file_path(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
@@ -238,12 +240,8 @@ fn move_path(src: &Path, dest: &Path) -> Result<()> {
             .with_context(|| format!("create parent {}", parent.display()))?;
     }
 
-    if src.is_dir() && dest.exists() && dest.is_dir() {
-        // merge directory contents
-        merge_dir(src, dest)?;
-        // remove emptied source tree
-        let _ = fs::remove_dir_all(src);
-        return Ok(());
+    if dest.exists() {
+        bail!("destination already exists: {}", dest.display());
     }
 
     match fs::rename(src, dest) {
@@ -287,27 +285,6 @@ fn move_path(src: &Path, dest: &Path) -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn merge_dir(src: &Path, dest: &Path) -> Result<()> {
-    for ent in fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))? {
-        let ent = ent?;
-        let from = ent.path();
-        let file_name = ent.file_name();
-        let to = if from.is_dir() {
-            dest.join(&file_name)
-        } else {
-            unique_file_path(dest, &file_name)
-        };
-        if from.is_dir() {
-            fs::create_dir_all(&to)?;
-            merge_dir(&from, &to)?;
-            let _ = fs::remove_dir(&from);
-        } else {
-            move_path(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 fn copy_path(src: &Path, dest: &Path) -> Result<()> {

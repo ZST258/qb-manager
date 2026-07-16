@@ -44,6 +44,12 @@ pub struct Torrent {
     pub infohash_v2: String,
     #[serde(default)]
     pub completion_on: i64,
+    #[serde(default)]
+    pub last_activity: i64,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tags: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,7 +353,7 @@ impl QbClient {
 }
 
 /// File entry from GET /api/v2/torrents/files
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TorrentFile {
     /// File index (qB 4.1+ may include this; fallback to array index in callers).
     #[serde(default)]
@@ -427,4 +433,43 @@ fn normalize_for_compare(path: &std::path::Path) -> std::path::PathBuf {
     let s = path.to_string_lossy().replace('\\', "/");
     let s = s.trim_end_matches('/').to_string();
     std::path::PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_qbittorrent_four_and_five_archive_states() {
+        assert!(is_archive_state("pausedUP"));
+        assert!(is_archive_state("stoppedUP"));
+        assert!(!is_archive_state("uploading"));
+    }
+
+    #[test]
+    fn deserializes_sparse_qb_four_torrent_payload() {
+        let torrent: Torrent = serde_json::from_value(serde_json::json!({
+            "hash": "abc",
+            "name": "release",
+            "progress": 1.0,
+            "ratio": 2.0,
+            "state": "pausedUP"
+        }))
+        .unwrap();
+        assert_eq!(torrent.state, "pausedUP");
+        assert!(torrent.content_path.is_empty());
+        assert!(!torrent.has_metadata);
+    }
+
+    #[test]
+    fn path_prefix_comparison_is_component_aware() {
+        assert!(is_under_dir(
+            std::path::Path::new("/srv/downloads/movie"),
+            std::path::Path::new("/srv/downloads")
+        ));
+        assert!(!is_under_dir(
+            std::path::Path::new("/srv/downloads-escape/movie"),
+            std::path::Path::new("/srv/downloads")
+        ));
+    }
 }

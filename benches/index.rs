@@ -26,6 +26,9 @@ fn torrent(i: usize) -> Torrent {
         infohash_v1: String::new(),
         infohash_v2: String::new(),
         completion_on: 0,
+        last_activity: 0,
+        category: String::new(),
+        tags: String::new(),
     }
 }
 

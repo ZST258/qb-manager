@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use regex::Regex;
 
@@ -16,6 +18,7 @@ static RE_SEP: OnceLock<Regex> = OnceLock::new();
 static RE_NOSEP: OnceLock<Regex> = OnceLock::new();
 static RE_IBW: OnceLock<Regex> = OnceLock::new();
 static RE_PURE_NUM: OnceLock<Regex> = OnceLock::new();
+static EXTRA_REGEXES: OnceLock<RwLock<HashMap<String, Regex>>> = OnceLock::new();
 
 fn re_url() -> &'static Regex {
     RE_URL.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("re_url"))
@@ -152,7 +155,7 @@ pub fn sanitize_name(input: &str, extra_strip: &[String]) -> String {
         if pat.is_empty() {
             continue;
         }
-        if let Ok(re) = Regex::new(pat) {
+        if let Some(re) = cached_extra_regex(pat) {
             s = re.replace_all(&s, " ").into_owned();
         }
     }
@@ -163,6 +166,20 @@ pub fn sanitize_name(input: &str, extra_strip: &[String]) -> String {
         s = s.replace("--", "-");
     }
     s.trim_matches(['-', '_', ' ', '.']).to_string()
+}
+
+fn cached_extra_regex(pattern: &str) -> Option<Regex> {
+    let cache = EXTRA_REGEXES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(regex) = guard.get(pattern) {
+            return Some(regex.clone());
+        }
+    }
+    let regex = Regex::new(pattern).ok()?;
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(pattern.to_string(), regex.clone());
+    }
+    Some(regex)
 }
 
 fn extract_from_sanitized(norm: &str) -> Option<String> {

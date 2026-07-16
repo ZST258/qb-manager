@@ -12,11 +12,20 @@ pub struct TorrentSnapshot {
 
 impl TorrentSnapshot {
     pub async fn initialize(client: &mut QbClient) -> Result<Self> {
-        let torrents = client.list_torrents().await?;
-        Ok(Self {
-            rid: 0,
-            by_hash: torrents.into_iter().map(|t| (t.hash.clone(), t)).collect(),
-        })
+        match client.sync_maindata(0).await {
+            Ok(delta) => {
+                let mut snapshot = Self::default();
+                snapshot.apply(delta)?;
+                Ok(snapshot)
+            }
+            Err(_) => {
+                let torrents = client.list_torrents().await?;
+                Ok(Self {
+                    rid: 0,
+                    by_hash: torrents.into_iter().map(|t| (t.hash.clone(), t)).collect(),
+                })
+            }
+        }
     }
 
     pub async fn refresh(&mut self, client: &mut QbClient) -> Result<()> {
@@ -32,14 +41,16 @@ impl TorrentSnapshot {
     }
 
     fn apply(&mut self, delta: SyncDelta) -> Result<()> {
-        if delta.full_update {
-            self.by_hash.clear();
-        }
+        let mut next = if delta.full_update {
+            HashMap::new()
+        } else {
+            self.by_hash.clone()
+        };
         for hash in delta.torrents_removed {
-            self.by_hash.remove(&hash);
+            next.remove(&hash);
         }
         for (hash, patch) in delta.torrents {
-            let mut value = if let Some(current) = self.by_hash.get(&hash) {
+            let mut value = if let Some(current) = next.get(&hash) {
                 let mut base =
                     serde_json::to_value(current).context("serialize torrent snapshot")?;
                 merge_object(&mut base, patch);
@@ -57,8 +68,9 @@ impl TorrentSnapshot {
             if torrent.hash.is_empty() {
                 torrent.hash = hash.clone();
             }
-            self.by_hash.insert(hash, torrent);
+            next.insert(hash, torrent);
         }
+        self.by_hash = next;
         self.rid = delta.rid;
         Ok(())
     }

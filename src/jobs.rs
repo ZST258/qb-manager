@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,11 +58,11 @@ pub fn prepare_archive(cfg: &Config, torrent: &Torrent, codec_ok: bool) -> Resul
         updated_at: now(),
         last_error: None,
     };
-    write_atomic(&journal_path(&cfg.daemon.job_dir, &torrent.hash), &journal)
+    write_atomic(&journal_path(&cfg.runtime.job_dir, &torrent.hash), &journal)
 }
 
 pub fn set_archive_phase(cfg: &Config, hash: &str, phase: ArchivePhase) -> Result<()> {
-    let path = journal_path(&cfg.daemon.job_dir, hash);
+    let path = journal_path(&cfg.runtime.job_dir, hash);
     let mut journal: ArchiveJournal = read_json(&path)?;
     journal.phase = phase;
     journal.updated_at = now();
@@ -71,7 +71,7 @@ pub fn set_archive_phase(cfg: &Config, hash: &str, phase: ArchivePhase) -> Resul
 }
 
 pub fn set_archive_error(cfg: &Config, hash: &str, error: &str) {
-    let path = journal_path(&cfg.daemon.job_dir, hash);
+    let path = journal_path(&cfg.runtime.job_dir, hash);
     if let Ok(mut journal) = read_json::<ArchiveJournal>(&path) {
         journal.updated_at = now();
         journal.last_error = Some(error.to_string());
@@ -80,7 +80,7 @@ pub fn set_archive_error(cfg: &Config, hash: &str, error: &str) {
 }
 
 pub fn complete_archive(cfg: &Config, hash: &str) -> Result<()> {
-    let path = journal_path(&cfg.daemon.job_dir, hash);
+    let path = journal_path(&cfg.runtime.job_dir, hash);
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
@@ -93,9 +93,9 @@ pub fn resume_archives(
     cfg: &Config,
     live_hashes: &std::collections::HashSet<String>,
 ) -> Result<usize> {
-    fs::create_dir_all(&cfg.daemon.job_dir)?;
+    fs::create_dir_all(&cfg.runtime.job_dir)?;
     let mut completed = 0;
-    for entry in fs::read_dir(&cfg.daemon.job_dir)? {
+    for entry in fs::read_dir(&cfg.runtime.job_dir)? {
         let path = match entry {
             Ok(e) => e.path(),
             Err(_) => continue,
@@ -117,11 +117,7 @@ pub fn resume_archives(
         }
         if job.phase == ArchivePhase::Detached {
             if cfg.faststart.enabled && cfg.faststart.on_archive && job.codec_ok {
-                match faststart_tree(
-                    cfg,
-                    Path::new(&job.torrent.content_path),
-                    cfg.daemon.dry_run,
-                ) {
+                match faststart_tree(cfg, Path::new(&job.torrent.content_path), cfg.is_observe()) {
                     Ok(summary) if summary.failed == 0 || !cfg.faststart.fail_archive_on_error => {}
                     Ok(summary) => {
                         set_archive_error(
@@ -277,16 +273,29 @@ pub fn fail_event(job_dir: &Path, mut job: EventJob, error: &str) -> Result<()> 
 }
 
 pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
     let bytes = serde_json::to_vec(value)?;
-    let mut file = File::create(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {

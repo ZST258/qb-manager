@@ -5,26 +5,27 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use qb_manager::codec::{
-    bad_summary, check_path, find_hash_by_short, format_report, format_telegram_alert, log_report,
-    torrent_check_key, CheckReport, CheckStatus, CodecState,
+    bad_summary, check_path, format_report, format_telegram_alert, log_report, torrent_check_key,
+    CheckReport, CheckStatus, CodecState,
 };
-use qb_manager::config::Config;
-use qb_manager::dead::{append_audit, build_record, classify_dead, now_unix, path_ok_for_dead};
+use qb_manager::config::{Config, DeadTorrentAction};
+use qb_manager::dead::{
+    append_audit, build_record, classify_dead_signal, now_unix, path_ok_for_dead,
+};
 use qb_manager::dup::{
     build_library_index, build_qb_index, check_duplicate_indexed,
-    find_hash_by_short as find_dup_hash_by_short, format_report as format_dup_report,
-    format_telegram_alert as format_dup_telegram, log_report as log_dup_report, match_summary,
-    DupState, DupStatus,
+    format_report as format_dup_report, format_telegram_alert as format_dup_telegram,
+    log_report as log_dup_report, match_summary, DupState, DupStatus, LibraryIndexCache,
 };
 use qb_manager::faststart::{
     faststart_tree, format_summary as format_faststart_summary, FaststartAction,
 };
-use qb_manager::notify::{CodecAction, DupAction, Notifier, TgAction};
-use qb_manager::process::process_torrent;
+use qb_manager::notify::{CallbackAction, Notifier};
 use qb_manager::qb::{is_eligible, QbClient};
 use qb_manager::search::{format_hit, search_library, search_qb};
 use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
@@ -32,7 +33,8 @@ use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
 #[derive(Debug, Parser)]
 #[command(
     name = "qb-manager",
-    about = "qBittorrent archive manager (also installed as `qb`)"
+    about = "Safe, durable qBittorrent archive manager (also installed as `qb`)",
+    version
 )]
 struct Cli {
     /// Path to config.yaml (default: $QB_MANAGER_CONFIG, else /etc/qb-manager/config.yaml, else ./config.yaml)
@@ -45,8 +47,30 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the manager daemon.
-    Run,
+    /// Create a safe starter configuration without overwriting existing files.
+    Init {
+        /// Destination path; defaults to the global --config path.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Telegram message language written into the starter configuration.
+        #[arg(long, value_enum, default_value_t = UiLanguage::En)]
+        language: UiLanguage,
+    },
+    /// Run the manager daemon or one reconciliation pass.
+    Run {
+        /// Run one full pass and exit; it may mutate when active unless --dry-run is also set.
+        #[arg(long)]
+        once: bool,
+        /// Print a pure read-only plan with zero qB, SQLite, filesystem, hook, or Telegram writes.
+        #[arg(long, requires = "once")]
+        dry_run: bool,
+    },
+    /// Show qBittorrent and durable job status.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Find torrents or library entries.
     Find {
         query: String,
@@ -70,7 +94,16 @@ enum Commands {
         dry_run: bool,
     },
     /// Validate configuration and external dependencies.
-    Doctor,
+    Doctor {
+        /// Emit machine-readable JSON; failures still return a non-zero exit code.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or recover durable jobs.
+    Jobs {
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
     /// Run archive / dead / codec / dup daemon (default)
     #[command(hide = true)]
     Daemon,
@@ -152,6 +185,32 @@ enum CheckKind {
     Duplicate,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum UiLanguage {
+    En,
+    ZhCn,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobsCommand {
+    /// List pending and failed jobs.
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry an unresolved hook or notification by durable id.
+    Retry {
+        /// Hook or notification id shown by `qb jobs list`.
+        id: String,
+    },
+    /// Cancel an archive job by torrent hash.
+    Cancel {
+        /// Full torrent hash; no qBittorrent or filesystem data is changed.
+        hash: String,
+    },
+}
+
 fn default_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("QB_MANAGER_CONFIG") {
         let p = p.trim();
@@ -176,7 +235,10 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let is_daemon = matches!(cli.command, Some(Commands::Run | Commands::Daemon));
+    let is_daemon = matches!(
+        &cli.command,
+        Some(Commands::Run { once: false, .. } | Commands::Daemon)
+    );
     let default_filter = if is_daemon { "info" } else { "warn" };
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -185,16 +247,33 @@ async fn run() -> Result<()> {
         .with_target(false)
         .init();
 
-    if cli.command.is_none() {
+    let Some(command) = cli.command else {
         Cli::command().print_help()?;
         println!();
         return Ok(());
+    };
+    if let Commands::Init { output, language } = command {
+        return run_init(output.as_deref().unwrap_or(&cli.config), language);
     }
-    let cfg = Config::load(&cli.config)
+    let mut cfg = Config::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
 
-    match cli.command.expect("checked above") {
-        Commands::Run => run_daemon(cfg).await,
+    match command {
+        Commands::Init { .. } => unreachable!("handled before config loading"),
+        Commands::Run { once, dry_run } => {
+            if once && dry_run {
+                return run_once_dry(&cfg).await;
+            }
+            if dry_run {
+                cfg.runtime.dry_run = true;
+            }
+            if once {
+                run_once(&cfg).await
+            } else {
+                run_daemon(cfg).await
+            }
+        }
+        Commands::Status { json } => run_status(&cfg, json).await,
         Commands::Find {
             query,
             source,
@@ -222,7 +301,8 @@ async fn run() -> Result<()> {
             let code = run_faststart(&cfg, &path, dry_run)?;
             std::process::exit(code);
         }
-        Commands::Doctor => run_doctor(&cfg).await,
+        Commands::Doctor { json } => run_doctor(&cfg, json).await,
+        Commands::Jobs { command } => run_jobs(&cfg, command),
         Commands::Daemon => {
             eprintln!("warning: `daemon` is deprecated; use `run`");
             run_daemon(cfg).await
@@ -277,7 +357,7 @@ fn run_faststart(cfg: &Config, path: &Path, dry_run: bool) -> Result<i32> {
     if !path.exists() {
         bail!("path does not exist: {}", path.display());
     }
-    let dry = dry_run || cfg.daemon.dry_run;
+    let dry = dry_run || cfg.is_observe();
     if dry {
         info!(path = %path.display(), "faststart dry_run");
     }
@@ -357,54 +437,583 @@ fn combine_check_codes(a: i32, b: i32) -> i32 {
     }
 }
 
-async fn run_doctor(cfg: &Config) -> Result<()> {
-    let mut failed = false;
+fn run_init(output: &Path, language: UiLanguage) -> Result<()> {
+    use std::io::Write;
+
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create configuration directory {}", parent.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(output)
+        .with_context(|| format!("create {} (refusing to overwrite)", output.display()))?;
+    let mut template = include_str!("../config.example.yaml").to_string();
+    if matches!(language, UiLanguage::ZhCn) {
+        template = template.replace(
+            "language: \"en\" # en | zh-CN",
+            "language: \"zh-CN\" # en | zh-CN",
+        );
+    }
+    file.write_all(template.as_bytes())?;
+    file.sync_all()?;
+    println!("created {}", output.display());
+    println!(
+        "next: edit paths and credentials, then run `qb-manager --config {} doctor`",
+        output.display()
+    );
+    println!("safety: observe mode is enabled; no destructive action can run");
+    Ok(())
+}
+
+/// Build a plan without creating state, importing hooks, probing media, sending Telegram, or
+/// calling a mutating qBittorrent endpoint.
+async fn run_once_dry(cfg: &Config) -> Result<()> {
+    let mut client = QbClient::new(cfg)?;
+    let version = client.version().await?;
+    let torrents = client.list_torrents().await?;
+    let mut managed = 0usize;
+    let mut archive = 0usize;
+    let mut dead = 0usize;
+    let mut codec = 0usize;
+    let mut duplicate = 0usize;
+    let mut small_files = 0usize;
+
+    println!("mode\tread_only");
+    println!("qbittorrent\t{}", cli_field(&version));
+    for torrent in &torrents {
+        if !cfg.tags_are_managed(&torrent.tags) {
+            continue;
+        }
+        managed += 1;
+        let short_hash = &torrent.hash[..torrent.hash.len().min(12)];
+        let name = cli_field(&torrent.name);
+        let host = cfg.map_to_host(Path::new(&torrent.content_path));
+        if cfg.archive.enabled && is_eligible(torrent, &cfg.paths.download_dir, &host) {
+            archive += 1;
+            println!("plan\tarchive\t{short_hash}\t{name}");
+            continue;
+        }
+        if let Some(signal) = classify_dead_signal(torrent, &cfg.dead_torrent) {
+            dead += 1;
+            println!(
+                "plan\tobserve_dead:{}\t{short_hash}\t{name}",
+                signal.reason.as_str()
+            );
+        }
+        if cfg.codec_check.enabled
+            && cfg.codec_check.scan_completed_in_daemon
+            && torrent.progress >= 1.0
+            && !torrent.content_path.is_empty()
+        {
+            codec += 1;
+            println!("plan\tcheck_codec\t{short_hash}\t{name}");
+        }
+        if cfg.dup_check.enabled && cfg.dup_check.scan_new_in_daemon {
+            duplicate += 1;
+            println!("plan\tcheck_duplicate\t{short_hash}\t{name}");
+        }
+        if cfg.skip_small_files.enabled && torrent.progress < 1.0 {
+            small_files += 1;
+            println!("plan\tinspect_small_files\t{short_hash}\t{name}");
+        }
+    }
+    println!(
+        "summary\ttorrents={} managed={} archive={} dead_signals={} codec={} duplicate={} small_files={}",
+        torrents.len(), managed, archive, dead, codec, duplicate, small_files
+    );
+    println!("side_effects\tnone");
+    Ok(())
+}
+
+async fn run_once(cfg: &Config) -> Result<()> {
+    let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
+    let state = Arc::new(qb_manager::state::StateStore::open(&cfg.runtime.state_db)?);
+    let (interrupted, expired) = state.recover_actions()?;
+    if interrupted > 0 || expired > 0 {
+        warn!(interrupted, expired, "recovered Telegram action state");
+    }
+    let pruned = state.prune_history()?;
+    if pruned > 0 {
+        info!(pruned, "pruned old durable history");
+    }
+    if cfg.actions_enabled() {
+        qb_manager::archive::reconcile_pending(cfg, &state)?;
+    }
+
+    let qb_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("build qBittorrent http client")?;
+    let telegram_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .context("build Telegram http client")?;
+    let mut client = QbClient::with_client(cfg, qb_http)?;
+    let mut snapshot = qb_manager::snapshot::TorrentSnapshot::initialize(&mut client).await?;
+    let notifier = Notifier::with_client_and_state(cfg, telegram_http, state.clone());
+    let mut codec_state = CodecState::load(&cfg.codec_check.state_file);
+    let mut dup_state = DupState::load(&cfg.dup_check.state_file);
+    let skip_state_path = cfg.runtime.job_dir.join("skip-small-state.json");
+    let mut skip_state = SkipSmallState::load(&skip_state_path);
+    let mut library_cache = LibraryIndexCache::default();
+    let mut secs_since_dup_scan = cfg.dup_check.new_torrent_scan_secs;
+    let disk_io = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.disk_io_concurrency));
+
+    poll_once(
+        cfg,
+        &mut client,
+        &notifier,
+        &mut codec_state,
+        &mut dup_state,
+        &mut skip_state,
+        &mut secs_since_dup_scan,
+        &mut snapshot,
+        &state,
+        &disk_io,
+        &mut library_cache,
+        true,
+    )
+    .await?;
+    notifier.flush_outbox().await;
+    println!("completed one reconciliation pass");
+    Ok(())
+}
+
+async fn run_status(cfg: &Config, json: bool) -> Result<()> {
+    let mut client = QbClient::new(cfg)?;
+    let version = client.version().await?;
+    let torrents = client.list_torrents().await?;
+    let managed = torrents
+        .iter()
+        .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+        .count();
+    let completed = torrents
+        .iter()
+        .filter(|torrent| torrent.progress >= 1.0)
+        .count();
+    let downloading = torrents
+        .iter()
+        .filter(|torrent| torrent.progress < 1.0)
+        .count();
+    let state_initialized = cfg.runtime.state_db.is_file();
+    let (hooks, archives, notifications) = if state_initialized {
+        qb_manager::state::StateStore::open(&cfg.runtime.state_db)?.counts()?
+    } else {
+        (0, 0, 0)
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instance": cfg.instance.name,
+                "mode": if cfg.is_observe() { "observe" } else { "active" },
+                "qbittorrent": { "version": version, "connected": true },
+                "torrents": {
+                    "total": torrents.len(),
+                    "managed": managed,
+                    "completed": completed,
+                    "downloading": downloading
+                },
+                "jobs": {
+                    "hooks": hooks,
+                    "archives": archives,
+                    "notifications": notifications
+                },
+                "state": {
+                    "initialized": state_initialized,
+                    "path": cfg.runtime.state_db
+                }
+            }))?
+        );
+    } else {
+        println!("instance\t{}", cfg.instance.name);
+        println!(
+            "mode\t{}",
+            if cfg.is_observe() {
+                "observe"
+            } else {
+                "active"
+            }
+        );
+        println!("qbittorrent\t{version}");
+        println!(
+            "torrents\ttotal={} managed={} completed={} downloading={}",
+            torrents.len(),
+            managed,
+            completed,
+            downloading
+        );
+        println!("jobs\thooks={hooks} archives={archives} notifications={notifications}");
+        println!(
+            "state\t{}\t{}",
+            if state_initialized {
+                "ready"
+            } else {
+                "not_initialized"
+            },
+            cfg.runtime.state_db.display()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DoctorLevel {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorCheck {
+    level: DoctorLevel,
+    name: String,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
+fn doctor_check(
+    checks: &mut Vec<DoctorCheck>,
+    level: DoctorLevel,
+    name: impl Into<String>,
+    detail: impl Into<String>,
+    fix: Option<impl Into<String>>,
+) {
+    checks.push(DoctorCheck {
+        level,
+        name: name.into(),
+        detail: detail.into(),
+        fix: fix.map(Into::into),
+    });
+}
+
+async fn check_binary(bin: &str) -> Result<()> {
+    let mut command = tokio::process::Command::new(bin);
+    command.arg("-version").kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .with_context(|| format!("{bin} timed out after 10s"))??;
+    if !output.status.success() {
+        bail!("exit {}", output.status);
+    }
+    Ok(())
+}
+
+async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
+    let mut checks = Vec::new();
     let mut client = QbClient::new(cfg)?;
     match client.version().await {
-        Ok(version) => println!("ok\tqbittorrent\t{version}"),
+        Ok(version) => doctor_check(
+            &mut checks,
+            DoctorLevel::Pass,
+            "qbittorrent",
+            format!("connected to {version}"),
+            None::<String>,
+        ),
         Err(error) => {
-            failed = true;
-            println!("fail\tqbittorrent\t{error:#}");
+            doctor_check(
+                &mut checks,
+                DoctorLevel::Fail,
+                "qbittorrent",
+                format!("{error:#}"),
+                Some("check qbittorrent.endpoint, credentials, and container networking"),
+            );
         }
     }
     for (name, path) in [
         ("download_dir", &cfg.paths.download_dir),
         ("dest_dir", &cfg.paths.dest_dir),
-        ("job_dir", &cfg.daemon.job_dir),
     ] {
-        if path.is_dir() || (name == "job_dir" && path.parent().is_some_and(Path::is_dir)) {
-            println!("ok\t{name}\t{}", path.display());
+        if path.is_dir() {
+            doctor_check(
+                &mut checks,
+                DoctorLevel::Pass,
+                name,
+                path.display().to_string(),
+                None::<String>,
+            );
         } else {
-            failed = true;
-            println!("fail\t{name}\t{}", path.display());
+            let required = name == "download_dir" || cfg.archive.enabled;
+            doctor_check(
+                &mut checks,
+                if required {
+                    DoctorLevel::Fail
+                } else {
+                    DoctorLevel::Warn
+                },
+                name,
+                format!("{} is not a directory", path.display()),
+                Some(format!(
+                    "create {} and grant the service user access",
+                    path.display()
+                )),
+            );
         }
     }
-    for (name, bin) in [
-        ("ffprobe", cfg.codec_check.ffprobe_path.as_str()),
-        ("ffmpeg", cfg.faststart.ffmpeg_path.as_str()),
+    let state_parent = cfg
+        .runtime
+        .state_db
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    doctor_check(
+        &mut checks,
+        if state_parent.is_dir() {
+            DoctorLevel::Pass
+        } else {
+            DoctorLevel::Fail
+        },
+        "state_dir",
+        state_parent.display().to_string(),
+        (!state_parent.is_dir())
+            .then(|| format!("create {} for durable state", state_parent.display())),
+    );
+
+    for (enabled, name, bin) in [
+        (
+            cfg.codec_check.enabled,
+            "ffprobe",
+            cfg.codec_check.ffprobe_path.as_str(),
+        ),
+        (
+            cfg.faststart.enabled,
+            "ffmpeg",
+            cfg.faststart.ffmpeg_path.as_str(),
+        ),
     ] {
-        match tokio::process::Command::new(bin)
-            .arg("-version")
-            .output()
-            .await
-        {
-            Ok(output) if output.status.success() => println!("ok\t{name}\t{bin}"),
-            Ok(output) => {
-                failed = true;
-                println!("fail\t{name}\texit {}", output.status);
-            }
-            Err(error) => {
-                failed = true;
-                println!("fail\t{name}\t{error}");
+        if !enabled {
+            continue;
+        }
+        match check_binary(bin).await {
+            Ok(()) => doctor_check(&mut checks, DoctorLevel::Pass, name, bin, None::<String>),
+            Err(error) => doctor_check(
+                &mut checks,
+                DoctorLevel::Fail,
+                name,
+                format!("{error:#}"),
+                Some(format!("install {name} or update its configured path")),
+            ),
+        }
+    }
+
+    doctor_check(
+        &mut checks,
+        if cfg.is_observe() {
+            DoctorLevel::Warn
+        } else {
+            DoctorLevel::Pass
+        },
+        "safety_mode",
+        if cfg.is_observe() {
+            "observe mode: mutations are disabled"
+        } else {
+            "active mode with required tag scope"
+        },
+        cfg.is_observe()
+            .then_some("after dry-run review, set safety.mode to active when ready"),
+    );
+    if !cfg.qbittorrent.api_key.is_empty()
+        && cfg.qbittorrent.auth.api_key_file.as_os_str().is_empty()
+    {
+        doctor_check(
+            &mut checks,
+            DoctorLevel::Warn,
+            "qb_credentials",
+            "an inline API key is configured",
+            Some("move it to qbittorrent.auth.api_key_file with mode 0600"),
+        );
+    }
+    for (name, path) in [
+        ("qb_api_key_file", &cfg.qbittorrent.auth.api_key_file),
+        ("telegram_token_file", &cfg.notify.telegram.bot_token_file),
+    ] {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        match secret_permissions(path) {
+            Ok(true) => doctor_check(
+                &mut checks,
+                DoctorLevel::Pass,
+                name,
+                format!("{} has private permissions", path.display()),
+                None::<String>,
+            ),
+            Ok(false) => doctor_check(
+                &mut checks,
+                DoctorLevel::Warn,
+                name,
+                format!("{} is readable by group or others", path.display()),
+                Some(format!("chmod 600 {}", path.display())),
+            ),
+            Err(error) => doctor_check(
+                &mut checks,
+                DoctorLevel::Fail,
+                name,
+                format!("{error:#}"),
+                Some("create the credential file and grant only the service user access"),
+            ),
+        }
+    }
+
+    if let Ok(torrents) = client.list_torrents().await {
+        let managed = torrents
+            .iter()
+            .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+            .count();
+        doctor_check(
+            &mut checks,
+            if managed == 0 {
+                DoctorLevel::Warn
+            } else {
+                DoctorLevel::Pass
+            },
+            "managed_scope",
+            format!(
+                "{managed}/{} torrents have all required tags",
+                torrents.len()
+            ),
+            (managed == 0).then_some("tag intended torrents with every safety.required_tags value"),
+        );
+    }
+
+    let failed = checks.iter().any(|check| check.level == DoctorLevel::Fail);
+    let warnings = checks
+        .iter()
+        .filter(|check| check.level == DoctorLevel::Warn)
+        .count();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": !failed,
+                "warnings": warnings,
+                "checks": checks
+            }))?
+        );
+    } else {
+        for check in &checks {
+            let level = match check.level {
+                DoctorLevel::Pass => "PASS",
+                DoctorLevel::Warn => "WARN",
+                DoctorLevel::Fail => "FAIL",
+            };
+            println!("{level}\t{}\t{}", check.name, check.detail);
+            if let Some(fix) = &check.fix {
+                println!("FIX\t{}\t{fix}", check.name);
             }
         }
     }
-    let pending = qb_manager::jobs::count_pending(&cfg.daemon.job_dir).unwrap_or(0);
-    println!("ok\tpending_jobs\t{pending}");
     if failed {
         bail!("doctor found one or more problems")
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn secret_permissions(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("read credential metadata {}", path.display()))?;
+    Ok(metadata.is_file() && metadata.permissions().mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+fn secret_permissions(path: &Path) -> Result<bool> {
+    Ok(std::fs::metadata(path)?.is_file())
+}
+
+fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
+    if !cfg.runtime.state_db.is_file() {
+        bail!(
+            "state database does not exist: {}",
+            cfg.runtime.state_db.display()
+        );
+    }
+    let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    match command {
+        JobsCommand::List { json } => {
+            let hooks = state.unresolved_hook_events(1_000)?;
+            let archives = state.pending_archive_jobs()?;
+            let notifications = state.unresolved_notifications(1_000)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hooks": hooks,
+                        "archives": archives,
+                        "notifications": notifications
+                    }))?
+                );
+            } else if hooks.is_empty() && archives.is_empty() && notifications.is_empty() {
+                println!("no pending jobs");
+            } else {
+                for event in hooks {
+                    println!(
+                        "hook\t{}\t{}\t{}\tattempts={}\t{}",
+                        event.id,
+                        event.state,
+                        event.hash,
+                        event.attempts,
+                        event.last_error.as_deref().unwrap_or("")
+                    );
+                }
+                for job in archives {
+                    println!(
+                        "archive\t{}\t{}\t{}\t{}",
+                        job.hash,
+                        job.state,
+                        job.destination,
+                        job.last_error.as_deref().unwrap_or("")
+                    );
+                }
+                for item in notifications {
+                    println!(
+                        "notification\t{}\t{}\t{}\tattempts={}\t{}",
+                        item.id,
+                        item.state,
+                        item.kind,
+                        item.attempts,
+                        item.last_error.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        JobsCommand::Retry { id } => {
+            if state.requeue_hook_event(&id)? {
+                println!("requeued hook event {id}");
+            } else if state.requeue_notification(&id)? {
+                println!("requeued Telegram notification {id}");
+            } else {
+                bail!("unresolved hook or notification not found: {id}");
+            }
+        }
+        JobsCommand::Cancel { hash } => {
+            let Some(job) = state.archive_job(&hash)? else {
+                bail!("archive job not found: {hash}");
+            };
+            if !state.cancel_archive_job(&hash)? {
+                bail!("archive job is already completed or cancelled: {hash}");
+            }
+            println!("cancelled automatic recovery for {hash}");
+            println!("source\t{}", job.source);
+            println!("staging\t{}", job.staging);
+            println!("destination\t{}", job.destination);
+            println!("no qBittorrent or filesystem data was changed");
+        }
+    }
+    Ok(())
+}
+
+fn cli_field(value: &str) -> String {
+    value.replace(['\t', '\r', '\n'], " ")
 }
 
 /// Exit: 0 = hits, 1 = no match, 2 = error (via Result)
@@ -508,10 +1117,33 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         "skip_small_files (download-time priority=0; archive delete kept)"
     );
     info!(
-        poll_interval_secs = cfg.daemon.poll_interval_secs,
-        dry_run = cfg.daemon.dry_run,
+        poll_interval_secs = cfg.runtime.poll_interval_secs,
+        dry_run = cfg.is_observe(),
         "daemon"
     );
+
+    let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
+    let state = Arc::new(qb_manager::state::StateStore::open(&cfg.runtime.state_db)?);
+    let (interrupted, expired) = state.recover_actions()?;
+    if interrupted > 0 || expired > 0 {
+        warn!(interrupted, expired, "recovered Telegram action state");
+    }
+    let pruned = state.prune_history()?;
+    if pruned > 0 {
+        info!(pruned, "pruned old durable history");
+    }
+    let disk_io = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.disk_io_concurrency));
+    info!(
+        state_db = %state.path().display(),
+        lock = %_instance_lock.path().display(),
+        "durable state ready"
+    );
+    if cfg.actions_enabled() {
+        let recovered = qb_manager::archive::reconcile_pending(&cfg, &state)?;
+        if recovered > 0 {
+            info!(recovered, "reconciled durable archive jobs");
+        }
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -522,72 +1154,166 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         .context("install signal handler")?;
     }
 
-    let shared_http = reqwest::Client::builder()
+    let qb_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
-        .context("build shared http client")?;
-    let mut notifier = Notifier::with_client(&cfg, shared_http.clone());
-    if notifier.is_enabled() {
-        notifier.notify_startup().await;
-    }
+        .context("build qBittorrent http client")?;
+    let telegram_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .context("build Telegram http client")?;
+    let mut notifier = Notifier::with_client_and_state(&cfg, telegram_http, state.clone());
 
-    let mut client = QbClient::with_client(&cfg, shared_http)?;
-    match client.version().await {
-        Ok(v) => info!(version = %v, "connected to qBittorrent"),
-        Err(e) => warn!(error = %e, "failed to query app/version (will retry in loop)"),
+    let mut client = QbClient::with_client(&cfg, qb_http)?;
+    let connected = match client.version().await {
+        Ok(version) => {
+            info!(%version, "connected to qBittorrent");
+            true
+        }
+        Err(error) => {
+            warn!(error = %error, "failed to query app/version; runtime will retry");
+            false
+        }
+    };
+    if connected && notifier.is_enabled() {
+        notifier.notify_startup().await;
     }
 
     let mut codec_state = CodecState::load(&cfg.codec_check.state_file);
     let mut dup_state = DupState::load(&cfg.dup_check.state_file);
-    let skip_state_path = cfg.daemon.job_dir.join("skip-small-state.json");
+    let mut library_cache = LibraryIndexCache::default();
+    let skip_state_path = cfg.runtime.job_dir.join("skip-small-state.json");
     let mut skip_small_state = SkipSmallState::load(&skip_state_path);
-    let mut tg_offset: i64 = 0;
     let mut secs_since_dup_scan: u64 = cfg.dup_check.new_torrent_scan_secs; // scan on first loop
-    let mut snapshot = qb_manager::snapshot::TorrentSnapshot::initialize(&mut client).await?;
-    let live_hashes = snapshot.values().map(|t| t.hash.clone()).collect();
-    let resumed = qb_manager::jobs::resume_archives(&cfg, &live_hashes)?;
-    if resumed > 0 {
-        info!(resumed, "recovered archive jobs");
-    }
-    let mut next_poll = tokio::time::Instant::now();
-
-    while running.load(Ordering::SeqCst) {
-        if notifier.is_enabled() {
-            handle_telegram_actions(
-                &cfg,
-                &mut client,
-                &notifier,
-                &mut codec_state,
-                &mut dup_state,
-                &mut tg_offset,
-            )
-            .await;
-        } else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if tokio::time::Instant::now() >= next_poll {
-            match poll_once(
-                &cfg,
-                &mut client,
-                &notifier,
-                &mut codec_state,
-                &mut dup_state,
-                &mut skip_small_state,
-                &mut secs_since_dup_scan,
-                &mut snapshot,
-            )
+    let mut snapshot = if connected {
+        qb_manager::snapshot::TorrentSnapshot::initialize(&mut client)
             .await
-            {
-                Ok(()) => notifier.on_poll_ok(),
-                Err(e) => {
-                    error!(error = %format!("{e:#}"), "poll failed");
-                    notifier.on_poll_err(&format!("{e:#}")).await;
+            .unwrap_or_default()
+    } else {
+        qb_manager::snapshot::TorrentSnapshot::default()
+    };
+    if connected {
+        let live_hashes = snapshot
+            .values()
+            .map(|torrent| torrent.hash.clone())
+            .collect();
+        let resumed = qb_manager::jobs::resume_archives(&cfg, &live_hashes)?;
+        if resumed > 0 {
+            info!(resumed, "recovered legacy archive jobs");
+        }
+    }
+
+    if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
+        qb_manager::hooks::ensure_inbox(&cfg.hooks.finished.inbox_dir)?;
+    }
+    let (hook_wake_tx, mut hook_wake_rx) = tokio::sync::mpsc::channel(1);
+    let _hook_watcher = if cfg.hooks.finished.enabled {
+        match qb_manager::hooks::HookWatcher::start(&cfg.hooks.finished.inbox_dir, hook_wake_tx) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                warn!(error = %error, "hook file watcher unavailable; timer fallback remains active");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (callback_tx, mut callback_rx) = tokio::sync::mpsc::channel(64);
+    let telegram_task = if notifier.is_enabled() {
+        let poller = notifier.clone();
+        let state = state.clone();
+        let running = running.clone();
+        Some(tokio::spawn(async move {
+            let mut offset = state.telegram_offset().unwrap_or(0);
+            while running.load(Ordering::SeqCst) {
+                let actions = poller.poll_callbacks(&mut offset).await;
+                if let Err(error) = state.set_telegram_offset(offset) {
+                    warn!(error = %error, "persist Telegram offset failed");
+                }
+                for action in actions {
+                    let _ = poller
+                        .answer_callback(&action.id, Some(poller.received_text()))
+                        .await;
+                    if callback_tx.send(action).await.is_err() {
+                        return;
+                    }
                 }
             }
-            secs_since_dup_scan = secs_since_dup_scan.saturating_add(cfg.daemon.poll_interval_secs);
-            next_poll =
-                tokio::time::Instant::now() + Duration::from_secs(cfg.daemon.poll_interval_secs);
+        }))
+    } else {
+        None
+    };
+
+    let start = tokio::time::Instant::now();
+    let mut sync_tick = tokio::time::interval_at(
+        start + Duration::from_secs(cfg.runtime.sync_interval_secs),
+        Duration::from_secs(cfg.runtime.sync_interval_secs),
+    );
+    let mut maintenance_tick =
+        tokio::time::interval_at(start, Duration::from_secs(cfg.runtime.poll_interval_secs));
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut outbox_tick = tokio::time::interval(Duration::from_secs(2));
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while running.load(Ordering::SeqCst) {
+        let maintenance = tokio::select! {
+            _ = maintenance_tick.tick() => Some(true),
+            _ = sync_tick.tick() => Some(false),
+            Some(_) = hook_wake_rx.recv() => Some(false),
+            Some(action) = callback_rx.recv() => {
+                handle_telegram_action(
+                    &cfg,
+                    &mut client,
+                    &notifier,
+                    &mut codec_state,
+                    &mut dup_state,
+                    &state,
+                    action,
+                ).await;
+                None
+            }
+            _ = outbox_tick.tick() => {
+                notifier.flush_outbox().await;
+                None
+            }
+            _ = shutdown_tick.tick() => None,
+        };
+        let Some(maintenance) = maintenance else {
+            continue;
+        };
+        match poll_once(
+            &cfg,
+            &mut client,
+            &notifier,
+            &mut codec_state,
+            &mut dup_state,
+            &mut skip_small_state,
+            &mut secs_since_dup_scan,
+            &mut snapshot,
+            &state,
+            &disk_io,
+            &mut library_cache,
+            maintenance,
+        )
+        .await
+        {
+            Ok(()) => notifier.on_poll_ok(),
+            Err(error) => {
+                let message = format!("{error:#}");
+                error!(error = %message, "poll failed");
+                notifier.on_poll_err(&message).await;
+            }
         }
+        if maintenance {
+            secs_since_dup_scan =
+                secs_since_dup_scan.saturating_add(cfg.runtime.poll_interval_secs);
+        }
+    }
+
+    if let Some(task) = telegram_task {
+        task.abort();
     }
 
     info!("qb-manager stopped");
@@ -655,17 +1381,19 @@ async fn run_check_format(
                     && prev.as_deref() != Some("ignored")
                     && prev.as_deref() != Some("deleted");
             if should_notify {
-                notifier
+                let queued = notifier
                     .notify_codec_incompatible(&report.hash, &format_telegram_alert(&report))
                     .await;
-                state.set(
-                    &report.hash,
-                    "alerted",
-                    &report.name,
-                    &report.content_path,
-                    &bad_summary(&report),
-                );
-                state.save(&cfg.codec_check.state_file)?;
+                if queued {
+                    state.set(
+                        &report.hash,
+                        "alerted",
+                        &report.name,
+                        &report.content_path,
+                        &bad_summary(&report),
+                    );
+                    state.save(&cfg.codec_check.state_file)?;
+                }
             } else {
                 info!(hash = %report.hash, prev = ?prev, "skip notify (already handled)");
             }
@@ -674,242 +1402,25 @@ async fn run_check_format(
     }
 }
 
-async fn handle_telegram_actions(
+async fn handle_telegram_action(
     cfg: &Config,
     client: &mut QbClient,
     notifier: &Notifier,
     codec_state: &mut CodecState,
     dup_state: &mut DupState,
-    offset: &mut i64,
+    state: &qb_manager::state::StateStore,
+    action: CallbackAction,
 ) {
-    if !notifier.is_enabled() {
-        return;
-    }
-    let actions = notifier.poll_callbacks(offset).await;
-    for act in actions {
-        let parsed = match Notifier::parse_tg_action(&act.data) {
-            Some(a) => a,
-            None => {
-                let _ = notifier
-                    .answer_callback(&act.id, Some("unknown action"))
-                    .await;
-                continue;
-            }
-        };
-        match parsed {
-            TgAction::Codec(CodecAction::Ignore { hash_short }) => {
-                let Some(full) = find_hash_by_short(codec_state, &hash_short) else {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("unknown hash"))
-                        .await;
-                    continue;
-                };
-                if let Some(e) = codec_state.get(&full).cloned() {
-                    codec_state.set(&full, "ignored", &e.name, &e.content_path, &e.bad_summary);
-                } else {
-                    codec_state.set(&full, "ignored", "", "", "");
-                }
-                let _ = codec_state.save(&cfg.codec_check.state_file);
-                let _ = notifier.answer_callback(&act.id, Some("已忽略")).await;
-                if let Some(mid) = act.message_id {
-                    let _ = notifier
-                        .edit_message(mid, &format!("[qb-manager] 已忽略\nhash={full}\n不再告警"))
-                        .await;
-                }
-                info!(hash = %full, "codec alert ignored via telegram");
-            }
-            TgAction::Codec(CodecAction::Delete { hash_short }) => {
-                let full = find_hash_by_short(codec_state, &hash_short).or(resolve_hash_from_live(
-                    client,
-                    &hash_short,
-                )
-                .await);
-                let Some(full) = full else {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("unknown hash"))
-                        .await;
-                    continue;
-                };
-
-                let entry = codec_state.get(&full).cloned();
-                let content_path = entry
-                    .as_ref()
-                    .map(|e| e.content_path.clone())
-                    .unwrap_or_default();
-                let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-
-                let err_msg = delete_torrent_and_files(cfg, client, &full, &content_path).await;
-
-                codec_state.set(
-                    &full,
-                    "deleted",
-                    &name,
-                    &content_path,
-                    entry.as_ref().map(|e| e.bad_summary.as_str()).unwrap_or(""),
-                );
-                let _ = codec_state.save(&cfg.codec_check.state_file);
-
-                if let Some(e) = err_msg {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("部分失败，见消息"))
-                        .await;
-                    if let Some(mid) = act.message_id {
-                        let _ = notifier.edit_message(
-                            mid,
-                            &format!(
-                                "[qb-manager] 删除请求已处理（可能部分失败）\nhash={full}\nname={name}\nerror={e}"
-                            ),
-                        ).await;
-                    }
-                } else {
-                    let _ = notifier.answer_callback(&act.id, Some("已删除")).await;
-                    if let Some(mid) = act.message_id {
-                        let _ = notifier
-                            .edit_message(
-                                mid,
-                                &format!("[qb-manager] 已删除种子+文件\nhash={full}\nname={name}"),
-                            )
-                            .await;
-                    }
-                }
-            }
-            TgAction::Dup(DupAction::Ignore { hash_short }) => {
-                let Some(full) = find_dup_hash_by_short(dup_state, &hash_short) else {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("unknown hash"))
-                        .await;
-                    continue;
-                };
-                if let Some(e) = dup_state.get(&full).cloned() {
-                    dup_state.set(&full, "ignored", &e.code, &e.name, &e.match_summary);
-                } else {
-                    dup_state.set(&full, "ignored", "", "", "");
-                }
-                let _ = dup_state.save(&cfg.dup_check.state_file);
-                let _ = notifier.answer_callback(&act.id, Some("已保留")).await;
-                if let Some(mid) = act.message_id {
-                    let _ = notifier
-                        .edit_message(
-                            mid,
-                            &format!("[qb-manager] 重复任务已保留\nhash={full}\n不再告警"),
-                        )
-                        .await;
-                }
-                info!(hash = %full, "dup alert ignored via telegram");
-            }
-            TgAction::Dup(DupAction::Delete { hash_short }) => {
-                let full = find_dup_hash_by_short(dup_state, &hash_short)
-                    .or(resolve_hash_from_live(client, &hash_short).await);
-                let Some(full) = full else {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("unknown hash"))
-                        .await;
-                    continue;
-                };
-
-                let entry = dup_state.get(&full).cloned();
-                let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-                let code = entry.as_ref().map(|e| e.code.clone()).unwrap_or_default();
-                let summary = entry
-                    .as_ref()
-                    .map(|e| e.match_summary.clone())
-                    .unwrap_or_default();
-
-                // resolve content path from live torrent if possible
-                let content_path = client
-                    .torrent_by_hash(&full)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|t| {
-                        cfg.map_to_host(std::path::Path::new(&t.content_path))
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .unwrap_or_default();
-
-                let err_msg = delete_torrent_and_files(cfg, client, &full, &content_path).await;
-
-                dup_state.set(&full, "deleted", &code, &name, &summary);
-                let _ = dup_state.save(&cfg.dup_check.state_file);
-
-                if let Some(e) = err_msg {
-                    let _ = notifier
-                        .answer_callback(&act.id, Some("部分失败，见消息"))
-                        .await;
-                    if let Some(mid) = act.message_id {
-                        let _ = notifier.edit_message(
-                            mid,
-                            &format!(
-                                "[qb-manager] 重复任务删除（可能部分失败）\nhash={full}\nname={name}\nerror={e}"
-                            ),
-                        ).await;
-                    }
-                } else {
-                    let _ = notifier.answer_callback(&act.id, Some("已删除")).await;
-                    if let Some(mid) = act.message_id {
-                        let _ = notifier.edit_message(
-                            mid,
-                            &format!(
-                                "[qb-manager] 已删除重复任务+文件\nhash={full}\nname={name}\ncode={code}"
-                            ),
-                        ).await;
-                    }
-                }
-            }
-        }
-    }
-}
-
-async fn resolve_hash_from_live(client: &mut QbClient, hash_short: &str) -> Option<String> {
-    client.list_torrents().await.ok().and_then(|list| {
-        let mut m: Vec<String> = list
-            .into_iter()
-            .map(|t| t.hash)
-            .filter(|h| h.starts_with(hash_short))
-            .collect();
-        if m.len() == 1 {
-            m.pop()
-        } else {
-            None
-        }
-    })
-}
-
-/// Delete torrent+files. Returns optional error message if partially failed.
-async fn delete_torrent_and_files(
-    cfg: &Config,
-    client: &mut QbClient,
-    full: &str,
-    content_path: &str,
-) -> Option<String> {
-    let mut err_msg = None;
-    if cfg.daemon.dry_run {
-        info!(hash = %full, "dry_run: would delete torrent+files via telegram");
-        return None;
-    }
-    match client.delete_torrent(full, true, false).await {
-        Ok(()) => info!(hash = %full, "deleted torrent+files via telegram"),
-        Err(e) => {
-            warn!(hash = %full, error = %format!("{e:#}"), "delete torrent failed; try files only");
-            err_msg = Some(format!("{e:#}"));
-        }
-    }
-    if !content_path.is_empty() {
-        let p = std::path::Path::new(content_path);
-        if p.exists() {
-            let res = if p.is_dir() {
-                std::fs::remove_dir_all(p)
-            } else {
-                std::fs::remove_file(p)
-            };
-            match res {
-                Ok(()) => info!(path = %content_path, "removed content path"),
-                Err(e) => warn!(path = %content_path, error = %e, "remove content path failed"),
-            }
-        }
-    }
-    err_msg
+    qb_manager::telegram_actions::handle(
+        cfg,
+        client,
+        notifier,
+        codec_state,
+        dup_state,
+        state,
+        action,
+    )
+    .await;
 }
 
 async fn drain_codec_queue(
@@ -936,7 +1447,7 @@ async fn drain_codec_queue(
             Ok(true) => alerted += 1,
             Ok(false) => {}
             Err(e) => {
-                let _ = qb_manager::jobs::enqueue_event(&cfg.daemon.job_dir, hash);
+                let _ = qb_manager::jobs::enqueue_event(&cfg.runtime.job_dir, hash);
                 warn!(hash = %hash, error = %format!("{e:#}"), "queue codec check failed");
             }
         }
@@ -1014,19 +1525,21 @@ async fn process_codec_hash(
                     Some("alerted") | Some("ignored") | Some("deleted")
                 );
             if should_notify {
-                notifier
+                let queued = notifier
                     .notify_codec_incompatible(&report.hash, &format_telegram_alert(&report))
                     .await;
-                codec_state.set_checked(
-                    &report.hash,
-                    "alerted",
-                    &report.name,
-                    &report.content_path,
-                    &bad_summary(&report),
-                    check_key,
-                );
-                let _ = codec_state.save(&cfg.codec_check.state_file);
-                Ok(true)
+                if queued {
+                    codec_state.set_checked(
+                        &report.hash,
+                        "alerted",
+                        &report.name,
+                        &report.content_path,
+                        &bad_summary(&report),
+                        check_key,
+                    );
+                    let _ = codec_state.save(&cfg.codec_check.state_file);
+                }
+                Ok(queued)
             } else {
                 Ok(false)
             }
@@ -1084,17 +1597,19 @@ async fn run_check_dup(
                     Some("alerted") | Some("ignored") | Some("deleted")
                 );
             if should_notify && report.hash != "name" {
-                notifier
+                let queued = notifier
                     .notify_duplicate(&report.hash, &format_dup_telegram(&report))
                     .await;
-                state.set(
-                    &report.hash,
-                    "alerted",
-                    report.code.as_deref().unwrap_or(""),
-                    &report.name,
-                    &match_summary(&report),
-                );
-                state.save(&cfg.dup_check.state_file)?;
+                if queued {
+                    state.set(
+                        &report.hash,
+                        "alerted",
+                        report.code.as_deref().unwrap_or(""),
+                        &report.name,
+                        &match_summary(&report),
+                    );
+                    state.save(&cfg.dup_check.state_file)?;
+                }
             } else if report.hash == "name" {
                 // name-only CLI: notify without state key if force
                 if force_notify {
@@ -1141,7 +1656,7 @@ async fn drain_dup_queue(
             Ok(true) => alerted += 1,
             Ok(false) => {}
             Err(e) => {
-                let _ = qb_manager::jobs::enqueue_event(&cfg.daemon.job_dir, hash);
+                let _ = qb_manager::jobs::enqueue_event(&cfg.runtime.job_dir, hash);
                 warn!(hash = %hash, error = %format!("{e:#}"), "queue dup check failed");
             }
         }
@@ -1202,18 +1717,20 @@ async fn process_dup_hash(
                     Some("alerted") | Some("ignored") | Some("deleted")
                 );
             if should_notify {
-                notifier
+                let queued = notifier
                     .notify_duplicate(&report.hash, &format_dup_telegram(&report))
                     .await;
-                dup_state.set(
-                    &report.hash,
-                    "alerted",
-                    report.code.as_deref().unwrap_or(""),
-                    &report.name,
-                    &match_summary(&report),
-                );
-                let _ = dup_state.save(&cfg.dup_check.state_file);
-                Ok(true)
+                if queued {
+                    dup_state.set(
+                        &report.hash,
+                        "alerted",
+                        report.code.as_deref().unwrap_or(""),
+                        &report.name,
+                        &match_summary(&report),
+                    );
+                    let _ = dup_state.save(&cfg.dup_check.state_file);
+                }
+                Ok(queued)
             } else {
                 let _ = dup_state.save(&cfg.dup_check.state_file);
                 Ok(false)
@@ -1239,12 +1756,17 @@ async fn scan_new_torrents_dup(
 
     // first run: seed seen set without alerting (avoid storm on restart)
     if dup_state.seen_hashes.is_empty() && !torrents.is_empty() {
-        for t in torrents {
+        let mut seeded = 0usize;
+        for t in torrents
+            .iter()
+            .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+        {
             dup_state.mark_seen(&t.hash);
+            seeded += 1;
         }
         let _ = dup_state.save(&cfg.dup_check.state_file);
         info!(
-            n = torrents.len(),
+            n = seeded,
             "dup: seeded seen_hashes (no alerts on first scan)"
         );
         return Ok(0);
@@ -1253,6 +1775,9 @@ async fn scan_new_torrents_dup(
     let mut alerted = 0usize;
     let mut dirty = false;
     for t in torrents {
+        if !cfg.tags_are_managed(&t.tags) {
+            continue;
+        }
         if dup_state.has_seen(&t.hash) {
             continue;
         }
@@ -1277,35 +1802,47 @@ async fn probe_completed(
     cfg: &Config,
     torrents: &[qb_manager::qb::Torrent],
     state: &CodecState,
+    disk_io: &Arc<tokio::sync::Semaphore>,
 ) -> std::collections::HashMap<String, (String, Result<CheckReport>)> {
-    if !cfg.codec_check.enabled {
+    if !cfg.codec_check.enabled || !cfg.codec_check.scan_completed_in_daemon {
         return std::collections::HashMap::new();
     }
-    let limit = Arc::new(tokio::sync::Semaphore::new(cfg.daemon.probe_concurrency));
     let mut set = tokio::task::JoinSet::new();
+    let probe_limit = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.probe_concurrency));
     for torrent in torrents
         .iter()
-        .filter(|t| t.progress >= 1.0 && !t.content_path.is_empty())
+        .filter(|torrent| {
+            torrent.progress >= 1.0
+                && !torrent.content_path.is_empty()
+                && cfg.tags_are_managed(&torrent.tags)
+        })
+        .filter(|torrent| {
+            let key = torrent_check_key(cfg, torrent);
+            !state.get(&torrent.hash).is_some_and(|entry| {
+                entry.check_key == key
+                    || matches!(entry.status.as_str(), "ignored" | "deleted" | "alerted")
+            })
+        })
+        .take(cfg.probe_batch_limit())
     {
         let key = torrent_check_key(cfg, torrent);
-        if state
-            .get(&torrent.hash)
-            .is_some_and(|entry| entry.check_key == key)
-        {
-            continue;
-        }
         let host = cfg.map_to_host(Path::new(&torrent.content_path));
         if !host.exists() {
             continue;
         }
         let cfg = cfg.clone();
         let torrent = torrent.clone();
-        let permit = limit.clone();
+        let permit = disk_io.clone();
+        let probe_permit = probe_limit.clone();
         set.spawn(async move {
             let _permit = permit
                 .acquire_owned()
                 .await
                 .expect("probe semaphore closed");
+            let _probe_permit = probe_permit
+                .acquire_owned()
+                .await
+                .expect("probe concurrency semaphore closed");
             let hash = torrent.hash.clone();
             let result = tokio::task::spawn_blocking(move || {
                 check_path(&cfg, &host, &torrent.hash, &torrent.name)
@@ -1334,50 +1871,118 @@ async fn poll_once(
     skip_small_state: &mut SkipSmallState,
     secs_since_dup_scan: &mut u64,
     snapshot: &mut qb_manager::snapshot::TorrentSnapshot,
+    state: &qb_manager::state::StateStore,
+    disk_io: &Arc<tokio::sync::Semaphore>,
+    library_cache: &mut LibraryIndexCache,
+    maintenance: bool,
 ) -> Result<()> {
     snapshot.refresh(client).await?;
     let torrents = snapshot.to_vec();
-    let library = if cfg.dup_check.enabled && cfg.dup_check.check_library {
-        build_library_index(cfg)
+
+    if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
+        qb_manager::hooks::ensure_inbox(&cfg.hooks.finished.inbox_dir)?;
+        qb_manager::hooks::import_inbox(&cfg.hooks.finished.inbox_dir, state)?;
+        qb_manager::hooks::import_legacy_inbox(&cfg.paths.download_dir, state)?;
+    }
+    let event_jobs = state.pending_hook_events(32)?;
+    let library = if cfg.dup_check.enabled
+        && cfg.dup_check.check_library
+        && (maintenance || !event_jobs.is_empty())
+    {
+        let _permit = disk_io
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
+        library_cache.snapshot(cfg, false)
     } else {
         std::collections::HashMap::new()
     };
-    // Process external-program queue from qB container first
-    let mut codec_alerted = drain_codec_queue(cfg, client, notifier, codec_state).await;
-    let mut dup_alerted =
-        drain_dup_queue(cfg, client, notifier, dup_state, &torrents, &library).await;
-    let _ = qb_manager::jobs::import_event_queue(&cfg.paths.download_dir, &cfg.daemon.job_dir);
-    let event_jobs = qb_manager::jobs::pending_events(&cfg.daemon.job_dir).unwrap_or_default();
-    if !event_jobs.is_empty() {
-        let qb_index = build_qb_index(&torrents, "", &cfg.rules.code_strip_patterns);
-        for job in event_jobs {
-            let codec = if cfg.codec_check.enabled {
-                process_codec_hash(cfg, client, notifier, codec_state, &job.hash, false).await
-            } else {
-                Ok(false)
-            };
-            let duplicate = if cfg.dup_check.enabled {
-                process_dup_hash(
-                    cfg, client, notifier, dup_state, &torrents, &library, &qb_index, &job.hash,
-                    false,
-                )
-                .await
-            } else {
-                Ok(false)
-            };
-            match (codec, duplicate) {
-                (Ok(c), Ok(d)) => {
-                    codec_alerted += usize::from(c);
-                    dup_alerted += usize::from(d);
-                    let _ = qb_manager::jobs::complete_event(&cfg.daemon.job_dir, &job.hash);
-                }
-                (c, d) => {
-                    let error = format!("codec={:?}; duplicate={:?}", c.err(), d.err());
-                    let _ = qb_manager::jobs::fail_event(&cfg.daemon.job_dir, job, &error);
-                }
+
+    // Process the durable, at-least-once completion events first. Missing torrent/path is
+    // retryable because qB and bind mounts can lag behind the external-program hook.
+    let qb_index = if event_jobs.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        build_qb_index(&torrents, "", &cfg.rules.code_strip_patterns)
+    };
+    let mut codec_alerted = 0usize;
+    let mut dup_alerted = 0usize;
+    for event in event_jobs {
+        let Some(torrent) = torrents.iter().find(|torrent| {
+            torrent.hash.eq_ignore_ascii_case(&event.hash) || torrent.hash.starts_with(&event.hash)
+        }) else {
+            state.retry_hook_event(
+                &event,
+                "torrent is not visible in qBittorrent yet",
+                cfg.hooks.finished.max_attempts,
+            )?;
+            continue;
+        };
+        if !cfg.tags_are_managed(&torrent.tags) {
+            state.complete_hook_event(&event.id)?;
+            continue;
+        }
+        if torrent.content_path.is_empty() {
+            state.retry_hook_event(
+                &event,
+                "torrent content_path is not ready",
+                cfg.hooks.finished.max_attempts,
+            )?;
+            continue;
+        }
+        let mapped = cfg.map_to_host(Path::new(&torrent.content_path));
+        if !mapped.exists() {
+            state.retry_hook_event(
+                &event,
+                "mapped content path is not visible yet",
+                cfg.hooks.finished.max_attempts,
+            )?;
+            continue;
+        }
+        let codec = if cfg.codec_check.enabled {
+            process_codec_hash(cfg, client, notifier, codec_state, &event.hash, false).await
+        } else {
+            Ok(false)
+        };
+        let duplicate = if cfg.dup_check.enabled {
+            process_dup_hash(
+                cfg,
+                client,
+                notifier,
+                dup_state,
+                &torrents,
+                &library,
+                &qb_index,
+                &event.hash,
+                false,
+            )
+            .await
+        } else {
+            Ok(false)
+        };
+        match (codec, duplicate) {
+            (Ok(codec_sent), Ok(dup_sent)) => {
+                codec_alerted += usize::from(codec_sent);
+                dup_alerted += usize::from(dup_sent);
+                state.complete_hook_event(&event.id)?;
+            }
+            (codec, duplicate) => {
+                state.retry_hook_event(
+                    &event,
+                    &format!("codec={:?}; duplicate={:?}", codec.err(), duplicate.err()),
+                    cfg.hooks.finished.max_attempts,
+                )?;
             }
         }
     }
+
+    if !maintenance {
+        return Ok(());
+    }
+
+    // Import deprecated single-file queues during the v0.1 compatibility window.
+    codec_alerted += drain_codec_queue(cfg, client, notifier, codec_state).await;
+    dup_alerted += drain_dup_queue(cfg, client, notifier, dup_state, &torrents, &library).await;
 
     // new-torrent dup scan if interval elapsed
     if cfg.dup_check.enabled
@@ -1392,25 +1997,26 @@ async fn poll_once(
     }
 
     // Download-time: priority=0 for small files (no Telegram). Archive delete_small_files kept.
-    let skip_small_n =
-        match skip_small_files_in_active(cfg, client, &torrents, skip_small_state).await {
-            Ok(n) => {
-                let _ = skip_small_state.save(&cfg.daemon.job_dir.join("skip-small-state.json"));
-                n
+    let skip_small_n = match skip_small_files_in_active(cfg, client, &torrents, skip_small_state)
+        .await
+    {
+        Ok((n, state_changed)) => {
+            if state_changed {
+                let _ = skip_small_state.save(&cfg.runtime.job_dir.join("skip-small-state.json"));
             }
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "skip_small_files failed");
-                0
-            }
-        };
+            n
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "skip_small_files failed");
+            0
+        }
+    };
 
     let mut archived = 0usize;
     let mut dead = 0usize;
     let now = now_unix();
     let mut dead_lines: Vec<String> = Vec::new();
-    let live_hashes: std::collections::HashSet<String> =
-        torrents.iter().map(|t| t.hash.clone()).collect();
-    let mut probe_results = probe_completed(cfg, &torrents, codec_state).await;
+    let mut probe_results = probe_completed(cfg, &torrents, codec_state, disk_io).await;
 
     // drop alerted entries for torrents no longer present (except ignored/deleted keep optional)
     // keep state history; no prune needed for small sets
@@ -1418,9 +2024,18 @@ async fn poll_once(
     for mut t in torrents {
         // 1) Archive completed + seeding stopped by qB
         let host_path = cfg.map_to_host(std::path::Path::new(&t.content_path));
-        if is_eligible(&t, &cfg.paths.download_dir, &host_path) {
+        if cfg.archive.enabled
+            && cfg.tags_are_managed(&t.tags)
+            && is_eligible(&t, &cfg.paths.download_dir, &host_path)
+        {
+            if state
+                .archive_job(&t.hash)?
+                .is_some_and(|job| matches!(job.state.as_str(), "cancelled" | "completed"))
+            {
+                info!(hash = %t.hash, "archive job is terminal; skip automatic reprocessing");
+                continue;
+            }
             t.content_path = host_path.to_string_lossy().into_owned();
-            archived += 1;
             info!(
                 hash = %t.hash,
                 name = %t.name,
@@ -1470,21 +2085,23 @@ async fn poll_once(
                                     && prev.as_deref() != Some("deleted")
                                     && prev.as_deref() != Some("alerted")
                                 {
-                                    notifier
+                                    let queued = notifier
                                         .notify_codec_incompatible(
                                             &t.hash,
                                             &format_telegram_alert(&report),
                                         )
                                         .await;
-                                    codec_state.set(
-                                        &t.hash,
-                                        "alerted",
-                                        &t.name,
-                                        &t.content_path,
-                                        &bad_summary(&report),
-                                    );
-                                    let _ = codec_state.save(&cfg.codec_check.state_file);
-                                    codec_alerted += 1;
+                                    if queued {
+                                        codec_state.set(
+                                            &t.hash,
+                                            "alerted",
+                                            &t.name,
+                                            &t.content_path,
+                                            &bad_summary(&report),
+                                        );
+                                        let _ = codec_state.save(&cfg.codec_check.state_file);
+                                        codec_alerted += 1;
+                                    }
                                 }
                             }
                         }
@@ -1495,104 +2112,46 @@ async fn poll_once(
                 }
             }
 
-            if !cfg.daemon.dry_run {
-                if let Err(e) = qb_manager::jobs::prepare_archive(cfg, &t, codec_ok_for_faststart) {
-                    let err = format!("persist archive journal: {e:#}");
-                    notifier.notify_archive_error(&t.hash, &t.name, &err).await;
-                    continue;
-                }
-            }
-
-            if let Err(e) = client
-                .delete_torrent(&t.hash, false, cfg.daemon.dry_run)
-                .await
-            {
-                let err = format!("{e:#}");
-                error!(hash = %t.hash, error = %err, "archive delete torrent failed");
-                notifier.notify_archive_error(&t.hash, &t.name, &err).await;
+            if cfg.is_observe() {
+                info!(hash = %t.hash, "observe: archive plan accepted without mutation");
                 continue;
             }
-            if !cfg.daemon.dry_run {
-                if let Err(e) = qb_manager::jobs::set_archive_phase(
-                    cfg,
-                    &t.hash,
-                    qb_manager::jobs::ArchivePhase::Detached,
-                ) {
-                    error!(hash = %t.hash, error = %e, "archive journal update failed");
-                    continue;
-                }
-            }
-
-            if !cfg.daemon.dry_run {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-
-            // After leaving qB: copy-remux for Direct Play (safe; not while seeding).
-            if cfg.faststart.enabled
-                && cfg.faststart.on_archive
-                && codec_ok_for_faststart
-                && !t.content_path.is_empty()
+            let _disk_permit = disk_io
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
+            match qb_manager::archive::archive_torrent(
+                cfg,
+                state,
+                client,
+                &t,
+                codec_ok_for_faststart,
+            )
+            .await
             {
-                let content = std::path::Path::new(&t.content_path);
-                if content.exists() {
-                    match faststart_tree(cfg, content, cfg.daemon.dry_run) {
-                        Ok(sum) => {
-                            info!(
-                                hash = %t.hash,
-                                total = sum.total,
-                                skipped = sum.skipped,
-                                remuxed = sum.remuxed,
-                                failed = sum.failed,
-                                "faststart on archive"
-                            );
-                            if sum.failed > 0 && cfg.faststart.fail_archive_on_error {
-                                let err = format!("faststart failed for {} file(s)", sum.failed);
-                                error!(hash = %t.hash, error = %err, "archive aborted");
-                                notifier.notify_archive_error(&t.hash, &t.name, &err).await;
-                                qb_manager::jobs::set_archive_error(cfg, &t.hash, &err);
-                                continue;
-                            }
-                        }
-                        Err(e) => {
-                            let err = format!("{e:#}");
-                            warn!(hash = %t.hash, error = %err, "faststart on archive error");
-                            if cfg.faststart.fail_archive_on_error {
-                                notifier.notify_archive_error(&t.hash, &t.name, &err).await;
-                                qb_manager::jobs::set_archive_error(cfg, &t.hash, &err);
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            if !cfg.daemon.dry_run {
-                let _ = qb_manager::jobs::set_archive_phase(
-                    cfg,
-                    &t.hash,
-                    qb_manager::jobs::ArchivePhase::Optimized,
-                );
-            }
-
-            match process_torrent(cfg, &t) {
-                Ok(dest) => {
-                    if !cfg.daemon.dry_run {
-                        let _ = qb_manager::jobs::set_archive_phase(
-                            cfg,
-                            &t.hash,
-                            qb_manager::jobs::ArchivePhase::Moved,
-                        );
-                        let _ = qb_manager::jobs::complete_archive(cfg, &t.hash);
-                    }
-                    info!(hash = %t.hash, dest = %dest.display(), "archived");
+                Ok(destination) => {
+                    archived += 1;
+                    library_cache.mark_dirty();
                     notifier
-                        .notify_archive_success(&t.hash, &t.name, &dest.display().to_string())
+                        .notify_archive_success(
+                            &t.hash,
+                            &t.name,
+                            &destination.display().to_string(),
+                        )
                         .await;
                 }
-                Err(e) => {
-                    let err = format!("{e:#}");
-                    qb_manager::jobs::set_archive_error(cfg, &t.hash, &err);
-                    error!(hash = %t.hash, error = %err, "archive process failed");
-                    notifier.notify_archive_error(&t.hash, &t.name, &err).await;
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if state
+                        .archive_job(&t.hash)?
+                        .is_some_and(|job| !matches!(job.state.as_str(), "cancelled" | "completed"))
+                    {
+                        state.update_archive_state(&t.hash, "needs_attention", Some(&message))?;
+                    }
+                    error!(hash = %t.hash, error = %message, "archive transaction failed");
+                    notifier
+                        .notify_archive_error(&t.hash, &t.name, &message)
+                        .await;
                 }
             }
             continue;
@@ -1603,6 +2162,7 @@ async fn poll_once(
             && cfg.codec_check.scan_completed_in_daemon
             && t.progress >= 1.0
             && !t.content_path.is_empty()
+            && cfg.tags_are_managed(&t.tags)
         {
             let host = cfg.map_to_host(std::path::Path::new(&t.content_path));
             if host.exists() {
@@ -1623,22 +2183,24 @@ async fn poll_once(
                         Ok(report) => {
                             if report.status == CheckStatus::Incompatible {
                                 log_report(&report);
-                                notifier
+                                let queued = notifier
                                     .notify_codec_incompatible(
                                         &t.hash,
                                         &format_telegram_alert(&report),
                                     )
                                     .await;
-                                codec_state.set_checked(
-                                    &t.hash,
-                                    "alerted",
-                                    &t.name,
-                                    &host.to_string_lossy(),
-                                    &bad_summary(&report),
-                                    check_key.clone(),
-                                );
-                                let _ = codec_state.save(&cfg.codec_check.state_file);
-                                codec_alerted += 1;
+                                if queued {
+                                    codec_state.set_checked(
+                                        &t.hash,
+                                        "alerted",
+                                        &t.name,
+                                        &host.to_string_lossy(),
+                                        &bad_summary(&report),
+                                        check_key.clone(),
+                                    );
+                                    let _ = codec_state.save(&cfg.codec_check.state_file);
+                                    codec_alerted += 1;
+                                }
                             } else if report.status == CheckStatus::Ok {
                                 codec_state.set_checked(
                                     &t.hash,
@@ -1669,64 +2231,126 @@ async fn poll_once(
             }
         }
 
-        // 3) Dead torrent cleanup
-        if let Some((reason, detail)) = classify_dead(&t, &cfg.dead_torrent, now) {
+        // 3) Dead torrent handling. A candidate must remain continuously unhealthy for the
+        // configured window; added_on is never used as a deletion shortcut.
+        if cfg.tags_are_managed(&t.tags) {
+            let Some(signal) = classify_dead_signal(&t, &cfg.dead_torrent) else {
+                if !cfg.is_strict_dry_run() {
+                    state.clear_observations(&t.hash)?;
+                }
+                continue;
+            };
+            let episode_started_at = if cfg.is_strict_dry_run() {
+                None
+            } else {
+                state.observe_condition(
+                    &t.hash,
+                    signal.reason.as_str(),
+                    true,
+                    t.progress,
+                    t.amount_left,
+                    &t.state,
+                    now,
+                    signal.threshold_secs,
+                )?
+            };
+            let Some(episode_started_at) = episode_started_at else {
+                continue;
+            };
             if !path_ok_for_dead(&t, cfg) {
                 continue;
             }
+
             dead += 1;
             info!(
                 hash = %t.hash,
-                name = %t.name,
-                reason = reason.as_str(),
+                reason = signal.reason.as_str(),
                 state = %t.state,
                 progress = t.progress,
-                "dead torrent"
+                "dead torrent continuous threshold reached"
             );
-
-            let record = build_record(
-                &t,
-                reason,
-                &detail,
-                cfg.dead_torrent.delete_files,
-                cfg.daemon.dry_run,
-                now,
-            );
-
-            if let Err(e) = append_audit(&cfg.dead_torrent.audit_log, &record) {
-                let err = format!("{e:#}");
-                error!(
-                    hash = %t.hash,
-                    error = %err,
-                    "audit log failed; skip delete to avoid unlogged removal"
-                );
-                notifier
-                    .notify_archive_error(&t.hash, &t.name, &format!("audit failed: {err}"))
-                    .await;
-                continue;
-            }
-
-            if let Err(e) = client
-                .delete_torrent(&t.hash, cfg.dead_torrent.delete_files, cfg.daemon.dry_run)
-                .await
-            {
-                let err = format!("{e:#}");
-                error!(hash = %t.hash, error = %err, "dead torrent delete failed");
-                notifier
-                    .notify_archive_error(&t.hash, &t.name, &format!("dead delete failed: {err}"))
-                    .await;
-                continue;
-            }
-            info!(hash = %t.hash, reason = reason.as_str(), "dead torrent removed");
-
             let line = format!(
                 "{} | {} | prog={:.3} | state={} | hash={}",
-                reason.as_str(),
+                signal.reason.as_str(),
                 truncate(&t.name, 80),
                 t.progress,
                 t.state,
                 &t.hash[..t.hash.len().min(12)]
             );
+
+            if cfg.dead_torrent.action != DeadTorrentAction::AutoDelete {
+                notifier
+                    .notify_dead_candidate(
+                        &t.hash,
+                        episode_started_at,
+                        &t.name,
+                        &line,
+                        cfg.dead_torrent.action == DeadTorrentAction::TelegramConfirm,
+                    )
+                    .await;
+                info!(
+                    hash = %t.hash,
+                    action = ?cfg.dead_torrent.action,
+                    "dead torrent candidate retained for review"
+                );
+                continue;
+            }
+
+            if cfg.is_observe() {
+                info!(hash = %t.hash, "observe: would auto-delete dead torrent after audit");
+                continue;
+            }
+
+            let mut record = build_record(
+                &t,
+                signal.reason,
+                &signal.detail,
+                cfg.dead_torrent.delete_files,
+                false,
+                now,
+            );
+            if let Err(error) = append_audit(&cfg.dead_torrent.audit_log, &record) {
+                let message = format!("{error:#}");
+                error!(
+                    hash = %t.hash,
+                    error = %message,
+                    "audit log failed; skip delete to avoid unlogged removal"
+                );
+                notifier
+                    .notify_archive_error(&t.hash, &t.name, &format!("audit failed: {message}"))
+                    .await;
+                continue;
+            }
+            if let Err(error) = client
+                .delete_torrent(&t.hash, cfg.dead_torrent.delete_files, false)
+                .await
+            {
+                let message = format!("{error:#}");
+                record.set_phase("delete_failed", now_unix());
+                let _ = append_audit(&cfg.dead_torrent.audit_log, &record);
+                error!(hash = %t.hash, error = %message, "dead torrent delete failed");
+                notifier
+                    .notify_archive_error(
+                        &t.hash,
+                        &t.name,
+                        &format!("dead delete failed: {message}"),
+                    )
+                    .await;
+                continue;
+            }
+            record.set_phase("delete_completed", now_unix());
+            if let Err(error) = append_audit(&cfg.dead_torrent.audit_log, &record) {
+                error!(hash = %t.hash, error = %error, "dead delete completion audit failed");
+                notifier
+                    .notify_archive_error(
+                        &t.hash,
+                        &t.name,
+                        &format!("delete completed but completion audit failed: {error:#}"),
+                    )
+                    .await;
+            }
+            state.clear_observations(&t.hash)?;
+            info!(hash = %t.hash, reason = signal.reason.as_str(), "dead torrent removed");
             if notifier.batch_dead {
                 dead_lines.push(line);
             } else {
@@ -1734,9 +2358,6 @@ async fn poll_once(
             }
         }
     }
-
-    // prune alerted entries for gone torrents? keep for telegram delete path
-    let _ = live_hashes;
 
     if !dead_lines.is_empty() {
         notifier.notify_dead_batch(&dead_lines).await;
@@ -1791,6 +2412,21 @@ mod cli_tests {
             cli.command,
             Some(Commands::Optimize { dry_run: true, .. })
         ));
+        let cli = Cli::try_parse_from(["qb", "run", "--once", "--dry-run"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Run {
+                once: true,
+                dry_run: true
+            })
+        ));
+        let cli = Cli::try_parse_from(["qb", "jobs", "list", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Jobs {
+                command: JobsCommand::List { json: true }
+            })
+        ));
     }
 
     #[test]
@@ -1799,5 +2435,70 @@ mod cli_tests {
         assert_eq!(combine_check_codes(3, 3), 3);
         assert_eq!(combine_check_codes(3, 2), 2);
         assert_eq!(combine_check_codes(1, 2), 1);
+    }
+
+    #[tokio::test]
+    async fn pure_dry_run_does_not_create_local_state() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0_u8; 4096];
+                let count = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(request.lines().next().unwrap_or_default().to_string());
+                let body = if request.contains("/api/v2/app/version") {
+                    "5.2.3"
+                } else {
+                    "[]"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.yaml");
+        let state_db = root.path().join("state/state.db");
+        let job_dir = root.path().join("jobs");
+        let hook_dir = root.path().join("downloads/.qb-manager/inbox");
+        std::fs::create_dir(root.path().join("downloads")).unwrap();
+        std::fs::create_dir(root.path().join("library")).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: {endpoint}\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
+                root.path().join("downloads").display(),
+                root.path().join("library").display(),
+                state_db.display(),
+                job_dir.display(),
+                hook_dir.display(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+
+        run_once_dry(&config).await.unwrap();
+        server.join().unwrap();
+
+        assert!(!state_db.exists());
+        assert!(!job_dir.exists());
+        assert!(!hook_dir.exists());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
     }
 }

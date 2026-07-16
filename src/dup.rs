@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -52,6 +53,36 @@ pub struct DupStateEntry {
     pub name: String,
     pub match_summary: String,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct LibraryIndexCache {
+    index: HashMap<String, PathBuf>,
+    refreshed_at: Option<Instant>,
+    dirty: bool,
+}
+
+impl LibraryIndexCache {
+    pub fn snapshot(&mut self, cfg: &Config, force: bool) -> HashMap<String, PathBuf> {
+        let refresh_secs = if cfg.runtime.storage_profile == "ssd" {
+            5 * 60
+        } else {
+            30 * 60
+        };
+        let expired = self
+            .refreshed_at
+            .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(refresh_secs));
+        if force || self.dirty || expired {
+            self.index = build_library_index(cfg);
+            self.refreshed_at = Some(Instant::now());
+            self.dirty = false;
+        }
+        self.index.clone()
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
 }
 
 impl DupState {

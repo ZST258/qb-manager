@@ -17,6 +17,13 @@ pub enum DeadReason {
     ErrorState,
 }
 
+#[derive(Debug, Clone)]
+pub struct DeadSignal {
+    pub reason: DeadReason,
+    pub detail: String,
+    pub threshold_secs: i64,
+}
+
 impl DeadReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -27,9 +34,10 @@ impl DeadReason {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DeadRecord {
-    pub deleted_at: String,
+    pub recorded_at: String,
+    pub phase: String,
     pub reason: String,
     pub reason_detail: String,
     pub hash: String,
@@ -108,56 +116,56 @@ pub fn classify_dead(
     if age_secs < 0 {
         return None;
     }
-    let age_hours = age_secs as f64 / 3600.0;
-    let age_days = age_secs as f64 / 86400.0;
+    let signal = classify_dead_signal(t, cfg)?;
+    (age_secs >= signal.threshold_secs).then_some((signal.reason, signal.detail))
+}
 
-    // B: metadata timeout
-    let meta_missing = !t.has_metadata || matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
-    if meta_missing {
-        let limit = (cfg.meta_dead_after_hours as i64).saturating_mul(3600);
-        if age_secs >= limit {
-            let detail = format!(
-                "meta timeout: has_metadata={}, state={}, age_hours={:.2}, limit_hours={}",
-                t.has_metadata, t.state, age_hours, cfg.meta_dead_after_hours
-            );
-            return Some((DeadReason::MetaTimeout, detail));
-        }
-        // Still waiting for metadata; do not also apply stalled rule yet.
+/// Return the current dead-torrent signal without applying an age shortcut.
+/// The daemon persists this signal and requires it to remain continuous for threshold_secs.
+pub fn classify_dead_signal(t: &Torrent, cfg: &DeadTorrentConfig) -> Option<DeadSignal> {
+    if !cfg.enabled {
         return None;
     }
+    let explicit_meta_state = matches!(t.state.as_str(), "metaDL" | "forcedMetaDL");
+    let metadata_evidence = t.has_metadata
+        || (!explicit_meta_state && (t.total_size > 0 || t.size > 0 || !t.content_path.is_empty()));
+    if explicit_meta_state || !metadata_evidence {
+        return Some(DeadSignal {
+            reason: DeadReason::MetaTimeout,
+            detail: format!(
+                "metadata unavailable continuously: state={}, has_metadata={}",
+                t.state, t.has_metadata
+            ),
+            threshold_secs: (cfg.meta_dead_after_hours as i64).saturating_mul(3600),
+        });
+    }
 
-    // Error / missing files after age window → treat as dead download
     if matches!(t.state.as_str(), "error" | "missingFiles") {
-        let limit = (cfg.download_dead_after_days as i64).saturating_mul(86400);
-        if age_secs >= limit {
-            let detail = format!(
-                "error state={}, age_days={:.2}, progress={:.4}",
-                t.state, age_days, t.progress
-            );
-            return Some((DeadReason::ErrorState, detail));
-        }
-        return None;
+        return Some(DeadSignal {
+            reason: DeadReason::ErrorState,
+            detail: format!(
+                "error state continuously: state={}, progress={:.4}",
+                t.state, t.progress
+            ),
+            threshold_secs: (cfg.download_dead_after_days as i64).saturating_mul(86400),
+        });
     }
 
-    // A: stalled incomplete download
-    if t.progress >= 1.0 {
-        return None;
+    if t.progress < 1.0
+        && is_incomplete_download_state(&t.state)
+        && t.num_seeds == 0
+        && t.dlspeed == 0
+    {
+        return Some(DeadSignal {
+            reason: DeadReason::StalledDownload,
+            detail: format!(
+                "no progress signal: state={}, progress={:.4}, seeds={}, complete={}, dlspeed={}",
+                t.state, t.progress, t.num_seeds, t.num_complete, t.dlspeed
+            ),
+            threshold_secs: (cfg.download_dead_after_days as i64).saturating_mul(86400),
+        });
     }
-    if !is_incomplete_download_state(&t.state) {
-        return None;
-    }
-    if t.num_seeds != 0 || t.dlspeed != 0 {
-        return None;
-    }
-    let limit = (cfg.download_dead_after_days as i64).saturating_mul(86400);
-    if age_secs < limit {
-        return None;
-    }
-    let detail = format!(
-        "stalled download: state={}, age_days={:.2}, progress={:.4}, seeds={}, complete={}, dlspeed={}",
-        t.state, age_days, t.progress, t.num_seeds, t.num_complete, t.dlspeed
-    );
-    Some((DeadReason::StalledDownload, detail))
+    None
 }
 
 fn is_incomplete_download_state(state: &str) -> bool {
@@ -194,7 +202,8 @@ pub fn build_record(
     now: i64,
 ) -> DeadRecord {
     DeadRecord {
-        deleted_at: format_unix(now),
+        recorded_at: format_unix(now),
+        phase: "delete_prepared".to_string(),
         reason: reason.as_str().to_string(),
         reason_detail: detail.to_string(),
         hash: t.hash.clone(),
@@ -221,20 +230,38 @@ pub fn build_record(
     }
 }
 
+impl DeadRecord {
+    pub fn set_phase(&mut self, phase: &str, now: i64) {
+        self.phase = phase.to_string();
+        self.recorded_at = format_unix(now);
+    }
+}
+
 /// Append one JSON line. Must succeed before API delete.
 pub fn append_audit(path: &Path, record: &DeadRecord) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create audit log dir {}", parent.display()))?;
     }
+    let created = !path.exists();
     let line = serde_json::to_string(record).context("serialize dead record")?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options
         .open(path)
         .with_context(|| format!("open audit log {}", path.display()))?;
     writeln!(f, "{line}").with_context(|| format!("write audit log {}", path.display()))?;
-    f.flush()?;
+    f.sync_all()?;
+    if created {
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
     info!(path = %path.display(), hash = %record.hash, reason = %record.reason, "dead torrent audited");
     Ok(())
 }
@@ -266,12 +293,16 @@ mod tests {
             infohash_v1: "abc".into(),
             infohash_v2: String::new(),
             completion_on: 0,
+            last_activity: 0,
+            category: String::new(),
+            tags: String::new(),
         }
     }
 
     fn cfg() -> DeadTorrentConfig {
         DeadTorrentConfig {
             enabled: true,
+            action: crate::config::DeadTorrentAction::AutoDelete,
             download_dead_after_days: 3,
             meta_dead_after_hours: 12,
             delete_files: true,
@@ -321,5 +352,38 @@ mod tests {
         assert!(classify_dead(&t, &c, now).is_none());
         let t2 = sample("stoppedUP", 1.0, now - 10 * 86400);
         assert!(classify_dead(&t2, &c, now).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_is_private_and_records_phases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("dead.jsonl");
+        let torrent = sample("stalledDL", 0.2, 1);
+        let mut record = build_record(
+            &torrent,
+            DeadReason::StalledDownload,
+            "no progress",
+            true,
+            false,
+            10,
+        );
+        append_audit(&path, &record).unwrap();
+        record.set_phase("delete_completed", 11);
+        append_audit(&path, &record).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["phase"], "delete_prepared");
+        assert_eq!(lines[1]["phase"], "delete_completed");
     }
 }

@@ -34,15 +34,25 @@ pub async fn skip_small_files_in_active(
     client: &mut QbClient,
     torrents: &[Torrent],
     state: &mut SkipSmallState,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     if !cfg.skip_small_files.enabled {
-        return Ok(0);
+        return Ok((0, false));
     }
     let min = cfg.min_file_size_bytes() as i64;
     let mut total_skipped = 0usize;
     let mut torrents_touched = 0usize;
+    let live: std::collections::HashSet<&str> = torrents
+        .iter()
+        .map(|torrent| torrent.hash.as_str())
+        .collect();
+    let old_len = state.checked.len();
+    state.checked.retain(|hash, _| live.contains(hash.as_str()));
+    let mut state_changed = state.checked.len() != old_len;
 
     for t in torrents {
+        if !cfg.tags_are_managed(&t.tags) {
+            continue;
+        }
         if state.checked.get(&t.hash) == Some(&cfg.rules.min_file_size_mb) {
             continue;
         }
@@ -87,20 +97,26 @@ pub async fn skip_small_files_in_active(
             }
         }
         if ids.is_empty() {
-            state
-                .checked
-                .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
+            if !cfg.is_strict_dry_run() {
+                let previous = state
+                    .checked
+                    .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
+                state_changed |= previous != Some(cfg.rules.min_file_size_mb);
+            }
             continue;
         }
 
         match client
-            .set_file_priority(&t.hash, &ids, 0, cfg.daemon.dry_run)
+            .set_file_priority(&t.hash, &ids, 0, cfg.is_observe())
             .await
         {
             Ok(()) => {
-                state
-                    .checked
-                    .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
+                if !cfg.is_strict_dry_run() {
+                    let previous = state
+                        .checked
+                        .insert(t.hash.clone(), cfg.rules.min_file_size_mb);
+                    state_changed |= previous != Some(cfg.rules.min_file_size_mb);
+                }
                 total_skipped += ids.len();
                 torrents_touched += 1;
                 info!(
@@ -130,7 +146,7 @@ pub async fn skip_small_files_in_active(
     } else {
         debug!("skip_small: nothing to skip");
     }
-    Ok(total_skipped)
+    Ok((total_skipped, state_changed))
 }
 
 fn torrent_has_metadata(t: &Torrent) -> bool {

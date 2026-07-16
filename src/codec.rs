@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -317,18 +318,21 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
     if ffprobe.is_empty() {
         bail!("ffprobe_path is empty");
     }
-    let output = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=index,codec_type,codec_name,width,height:format=format_name",
-            "-of",
-            "json",
-            path.to_str().context("path utf8")?,
-        ])
-        .output()
-        .with_context(|| format!("run {ffprobe}"))?;
+    let mut command = Command::new(ffprobe);
+    command.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=index,codec_type,codec_name,width,height:format=format_name",
+        "-of",
+        "json",
+        path.to_str().context("path utf8")?,
+    ]);
+    let output = crate::command::output_with_timeout(
+        &mut command,
+        Duration::from_secs(cfg.codec_check.timeout_secs),
+    )
+    .with_context(|| format!("run {ffprobe}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ffprobe exit {}: {}", output.status, stderr.trim());

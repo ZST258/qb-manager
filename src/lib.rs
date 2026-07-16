@@ -1,9 +1,12 @@
+pub mod archive;
 pub mod code;
 pub mod codec;
+pub mod command;
 pub mod config;
 pub mod dead;
 pub mod dup;
 pub mod faststart;
+pub mod hooks;
 pub mod jobs;
 pub mod notify;
 pub mod process;
@@ -11,3 +14,5 @@ pub mod qb;
 pub mod search;
 pub mod skip_small;
 pub mod snapshot;
+pub mod state;
+pub mod telegram_actions;
