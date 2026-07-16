@@ -85,8 +85,20 @@ pub async fn handle(
 
     let normalized_data = normalize_bot_command(update.data.trim());
     let data = normalized_data.as_ref();
+    let edit_message_id = if update.is_message {
+        None
+    } else {
+        update.message_id
+    };
     if matches!(data, "/start" | "/menu" | "/help") || data == "tm:menu" {
-        log_send_error(send_menu(notifier, chat_id, role).await, "menu", chat_id);
+        finish_navigation(
+            send_menu(notifier, chat_id, edit_message_id, role).await,
+            notifier,
+            update,
+            "menu",
+            chat_id,
+        )
+        .await;
         return true;
     }
     if data == "/add" {
@@ -113,19 +125,25 @@ pub async fn handle(
         return true;
     }
     if data == "/torrents" || data == "tm:list" {
-        log_send_error(
-            send_list(cfg, client, notifier, chat_id).await,
+        finish_navigation(
+            send_list(cfg, client, notifier, chat_id, edit_message_id).await,
+            notifier,
+            update,
             "torrent list",
             chat_id,
-        );
+        )
+        .await;
         return true;
     }
     if data == "/status" || data == "tm:status" {
-        log_send_error(
-            send_status(cfg, client, notifier, state, chat_id, role).await,
+        finish_navigation(
+            send_status(cfg, client, notifier, state, chat_id, edit_message_id, role).await,
+            notifier,
+            update,
             "status",
             chat_id,
-        );
+        )
+        .await;
         return true;
     }
     if data.starts_with("magnet:?xt=") {
@@ -142,11 +160,23 @@ pub async fn handle(
         .await;
     }
     if let Some(selector) = data.strip_prefix("tm:show:") {
-        log_send_error(
-            send_detail(cfg, client, notifier, chat_id, selector, role).await,
+        finish_navigation(
+            send_detail(
+                cfg,
+                client,
+                notifier,
+                chat_id,
+                edit_message_id,
+                selector,
+                role,
+            )
+            .await,
+            notifier,
+            update,
             "torrent detail",
             chat_id,
-        );
+        )
+        .await;
         return true;
     }
     for (prefix, action) in [
@@ -444,7 +474,12 @@ async fn execute_payload(
     Ok(())
 }
 
-async fn send_menu(notifier: &Notifier, chat_id: i64, role: TorrentRole) -> Result<()> {
+async fn send_menu(
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+    role: TorrentRole,
+) -> Result<()> {
     let html = format!("<b>QB / CONTROL DECK</b>\n<code>● ONLINE · {role:?}</code>\n\n<b>受管任务控制台</b>\n所有视图均受 required tags 边界保护。\n\n<i>选择一个工作区开始。</i>");
     let keyboard = json!({"inline_keyboard":[[
         {"text":"📋 Torrent","callback_data":"tm:list"},
@@ -452,10 +487,7 @@ async fn send_menu(notifier: &Notifier, chat_id: i64, role: TorrentRole) -> Resu
     ],[
         {"text":"刷新控制舱","callback_data":"tm:menu"}
     ]]});
-    notifier
-        .send_management_html(chat_id, &html, Some(keyboard))
-        .await?;
-    Ok(())
+    render_view(notifier, chat_id, message_id, &html, Some(keyboard)).await
 }
 
 async fn send_status(
@@ -464,6 +496,7 @@ async fn send_status(
     notifier: &Notifier,
     state: &StateStore,
     chat_id: i64,
+    message_id: Option<i64>,
     role: TorrentRole,
 ) -> Result<()> {
     let torrents = managed_torrents(cfg, client.list_torrents().await?);
@@ -514,8 +547,7 @@ async fn send_status(
             }
         }
     }
-    notifier.send_management_html(chat_id, &html, Some(json!({"inline_keyboard":[[{"text":"打开 Torrent","callback_data":"tm:list"},{"text":"刷新","callback_data":"tm:status"}],[{"text":"返回控制舱","callback_data":"tm:menu"}]]}))).await?;
-    Ok(())
+    render_view(notifier, chat_id, message_id, &html, Some(json!({"inline_keyboard":[[{"text":"打开 Torrent","callback_data":"tm:list"},{"text":"刷新","callback_data":"tm:status"}],[{"text":"返回控制舱","callback_data":"tm:menu"}]]}))).await
 }
 
 async fn send_list(
@@ -523,6 +555,7 @@ async fn send_list(
     client: &mut QbClient,
     notifier: &Notifier,
     chat_id: i64,
+    message_id: Option<i64>,
 ) -> Result<()> {
     let torrents = managed_torrents(cfg, client.list_torrents().await?);
     let active = torrents
@@ -546,10 +579,18 @@ async fn send_list(
         ));
         rows.push(vec![json!({"text":format!("{:.0}% · {}",torrent.progress*100.0,truncate(&torrent.name,24)),"callback_data":format!("tm:show:{short}")})]);
     }
-    notifier
-        .send_management_html(chat_id, &html, Some(json!({"inline_keyboard":rows})))
-        .await?;
-    Ok(())
+    rows.push(vec![
+        json!({"text":"遥测状态","callback_data":"tm:status"}),
+        json!({"text":"返回控制舱","callback_data":"tm:menu"}),
+    ]);
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":rows})),
+    )
+    .await
 }
 
 async fn send_detail(
@@ -557,6 +598,7 @@ async fn send_detail(
     client: &mut QbClient,
     notifier: &Notifier,
     chat_id: i64,
+    message_id: Option<i64>,
     selector: &str,
     role: TorrentRole,
 ) -> Result<()> {
@@ -584,10 +626,33 @@ async fn send_detail(
         ]);
     }
     rows.push(vec![json!({"text":"⬅️ 返回","callback_data":"tm:list"})]);
-    notifier
-        .send_management_html(chat_id, &html, Some(json!({"inline_keyboard":rows})))
-        .await?;
-    Ok(())
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":rows})),
+    )
+    .await
+}
+
+async fn render_view(
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+    html: &str,
+    keyboard: Option<Value>,
+) -> Result<()> {
+    if let Some(message_id) = message_id {
+        notifier
+            .edit_management_html(chat_id, message_id, html, keyboard)
+            .await
+    } else {
+        notifier
+            .send_management_html(chat_id, html, keyboard)
+            .await
+            .map(|_| ())
+    }
 }
 
 fn escape(value: &str) -> String {
@@ -620,6 +685,19 @@ fn normalize_bot_command(value: &str) -> std::borrow::Cow<'_, str> {
 fn log_send_error(result: Result<()>, view: &'static str, chat_id: i64) {
     if let Err(error) = result {
         warn!(%error, %chat_id, view, "Telegram management reply failed");
+    }
+}
+
+async fn finish_navigation(
+    result: Result<()>,
+    notifier: &Notifier,
+    update: &CallbackAction,
+    view: &'static str,
+    chat_id: i64,
+) {
+    log_send_error(result, view, chat_id);
+    if let Err(error) = notifier.answer_callback(&update.id, None).await {
+        warn!(%error, %chat_id, view, "answer Telegram navigation callback failed");
     }
 }
 fn truncate(value: &str, max: usize) -> String {

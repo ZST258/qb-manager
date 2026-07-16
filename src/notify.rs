@@ -251,6 +251,39 @@ impl Notifier {
         Ok(value.pointer("/result/message_id").and_then(Value::as_i64))
     }
 
+    /// Replace an existing Telegram management card in place. This keeps button-driven
+    /// navigation in one message instead of filling the chat with transient screens.
+    pub async fn edit_management_html(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<()> {
+        let mut body = self.send_message_body(html, reply_markup);
+        body["chat_id"] = json!(chat_id);
+        body["message_id"] = json!(message_id);
+        body.as_object_mut()
+            .map(|object| object.remove("message_thread_id"));
+        let resp = self
+            .client
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Telegram management edit: {}", error.without_url())
+            })?;
+        let status = resp.status();
+        let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
+        // Refreshing an unchanged screen is a successful no-op from the user's perspective.
+        if !status.is_success() && !text.contains("message is not modified") {
+            bail!("Telegram management edit failed: HTTP {status}: {text}");
+        }
+        Ok(())
+    }
+
     pub async fn admin_is_in_group(&self, group_id: i64) -> bool {
         if !self.management_enabled || self.admin_user_id <= 0 {
             return false;
