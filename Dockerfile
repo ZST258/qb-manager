@@ -2,6 +2,7 @@
 FROM rust:1.88-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY config.example.yaml ./
 COPY src ./src
 COPY benches ./benches
 RUN cargo build --locked --release
