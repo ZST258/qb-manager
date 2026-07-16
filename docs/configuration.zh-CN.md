@@ -559,6 +559,14 @@ passkey。Unix 新文件权限为 `0600`，但备份、保留策略和日志轮�
 
 ## Telegram 通知
 
+### Telegram 管理与群组审批
+
+`notifications.telegram.management.enabled` 用于开启 v0.3 控制舱。只配置一个正数
+`admin_user_id`；未填写时可用正数私人 `chat_id` 兼容迁移。群组 update 必须先由 Telegram
+确认 Admin 当前仍在群里，否则失败关闭并完全静默。Admin 在私聊中按 `(群组, 用户)` 授予
+Reader 或建议者；Reader 只读，建议者的每项修改都是固定 3600 秒过期的持久提案。删除数据
+还需要 Admin 在 60 秒内进行第二次确认。非 Admin 私聊和未授权/不安全群组不收到任何回复。
+
 ```yaml
 notifications:
   enabled: false

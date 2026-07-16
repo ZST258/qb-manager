@@ -345,6 +345,31 @@ pub struct TelegramConfig {
     pub message_thread_id: Option<i64>,
     #[serde(default)]
     pub notify_startup: bool,
+    #[serde(default)]
+    pub management: TelegramManagementConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramManagementConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The sole administrator. When omitted, a positive private notification chat_id is used for
+    /// backwards-compatible migration.
+    #[serde(default)]
+    pub admin_user_id: i64,
+    #[serde(default = "default_proposal_ttl_secs")]
+    pub proposal_ttl_secs: u64,
+}
+
+impl Default for TelegramManagementConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            admin_user_id: 0,
+            proposal_ttl_secs: default_proposal_ttl_secs(),
+        }
+    }
 }
 
 impl Default for TelegramConfig {
@@ -357,6 +382,7 @@ impl Default for TelegramConfig {
             allowed_user_ids: Vec::new(),
             message_thread_id: None,
             notify_startup: false,
+            management: TelegramManagementConfig::default(),
         }
     }
 }
@@ -575,6 +601,10 @@ fn default_required_tags() -> Vec<String> {
 
 fn default_sync_interval() -> u64 {
     15
+}
+
+const fn default_proposal_ttl_secs() -> u64 {
+    3600
 }
 
 fn default_state_db() -> PathBuf {
@@ -1043,6 +1073,15 @@ impl Config {
         {
             bail!("safety.required_tags must not contain commas when automatic tagging is enabled");
         }
+        if self.notify.telegram.management.enabled {
+            let admin = self.telegram_admin_user_id();
+            if admin <= 0 {
+                bail!("notifications.telegram.management requires one positive admin_user_id or private chat_id");
+            }
+            if self.notify.telegram.management.proposal_ttl_secs != 3600 {
+                bail!("notifications.telegram.management.proposal_ttl_secs must be 3600");
+            }
+        }
         for pattern in &self.rules.code_strip_patterns {
             regex::Regex::new(pattern)
                 .with_context(|| format!("invalid rules.code_strip_patterns regex: {pattern}"))?;
@@ -1127,6 +1166,18 @@ impl Config {
         self.notify.enabled
             && !self.notify.telegram.bot_token.trim().is_empty()
             && !self.notify.telegram.chat_id.trim().is_empty()
+    }
+
+    pub fn telegram_admin_user_id(&self) -> i64 {
+        if self.notify.telegram.management.admin_user_id > 0 {
+            self.notify.telegram.management.admin_user_id
+        } else {
+            self.notify
+                .telegram
+                .chat_id
+                .parse::<i64>()
+                .unwrap_or_default()
+        }
     }
 
     pub fn is_observe(&self) -> bool {
@@ -1244,6 +1295,22 @@ rules: {}
         );
         let error = parse(&raw).unwrap_err();
         assert!(error.to_string().contains("commas"));
+    }
+
+    #[test]
+    fn telegram_management_requires_one_private_admin_and_fixed_ttl() {
+        let enabled = MINIMAL.replace(
+            "rules: {}",
+            "rules: {}\nnotifications:\n  enabled: false\n  telegram:\n    management:\n      enabled: true\n      admin_user_id: 42\n      proposal_ttl_secs: 3600",
+        );
+        assert_eq!(parse(&enabled).unwrap().telegram_admin_user_id(), 42);
+        let missing = enabled.replace("admin_user_id: 42", "admin_user_id: 0");
+        assert!(parse(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("admin_user_id"));
+        let wrong_ttl = enabled.replace("proposal_ttl_secs: 3600", "proposal_ttl_secs: 60");
+        assert!(parse(&wrong_ttl).unwrap_err().to_string().contains("3600"));
     }
 
     #[test]

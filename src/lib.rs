@@ -21,3 +21,5 @@ pub mod skip_small;
 pub mod snapshot;
 pub mod state;
 pub mod telegram_actions;
+pub mod telegram_management;
+pub mod torrent_control;

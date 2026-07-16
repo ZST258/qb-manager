@@ -130,6 +130,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage qBittorrent tasks inside the required-tag boundary.
+    #[command(alias = "task")]
+    Torrent {
+        #[command(subcommand)]
+        command: TorrentCliCommand,
+    },
     /// Run archive / dead / codec / dup daemon (default)
     #[command(hide = true)]
     Daemon,
@@ -203,6 +209,60 @@ enum SearchSource {
     All,
     Library,
     Qb,
+}
+
+#[derive(Debug, Subcommand)]
+enum TorrentCliCommand {
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        torrent: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        #[arg(required=true, num_args=1.., value_name="MAGNET")]
+        magnets: Vec<String>,
+        #[arg(long)]
+        paused: bool,
+    },
+    Start {
+        torrents: Vec<String>,
+    },
+    Stop {
+        torrents: Vec<String>,
+    },
+    Recheck {
+        torrents: Vec<String>,
+    },
+    Reannounce {
+        torrents: Vec<String>,
+    },
+    ForceStart {
+        torrent: String,
+    },
+    ForceStop {
+        torrent: String,
+    },
+    Manage {
+        hash: String,
+    },
+    Unmanage {
+        torrent: String,
+    },
+    Delete {
+        torrent: String,
+        #[arg(long)]
+        delete_files: bool,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -681,6 +741,7 @@ async fn run() -> Result<()> {
         Commands::Jobs { command } => run_jobs(&cfg, command),
         Commands::Lib { command } => run_lib(&cli.config, &cfg, command).await,
         Commands::Set { .. } => unreachable!("handled before effective config loading"),
+        Commands::Torrent { command } => run_torrent_cli(&cfg, command).await,
         Commands::Daemon => {
             eprintln!("warning: `daemon` is deprecated; use `run`");
             run_daemon(cfg).await
@@ -728,6 +789,116 @@ async fn run() -> Result<()> {
             std::process::exit(code);
         }
     }
+}
+
+async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()> {
+    use qb_manager::torrent_control::{execute, managed_torrents, resolve_managed, TorrentCommand};
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    let mut client = QbClient::new(cfg)?;
+    match command {
+        TorrentCliCommand::List {
+            state: wanted,
+            query,
+            json,
+        } => {
+            let mut torrents = managed_torrents(cfg, client.list_torrents().await?);
+            if let Some(wanted) = wanted {
+                torrents.retain(|torrent| torrent.state.eq_ignore_ascii_case(&wanted));
+            }
+            if let Some(query) = query {
+                let query = query.to_ascii_lowercase();
+                torrents.retain(|torrent| torrent.name.to_ascii_lowercase().contains(&query));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&torrents)?);
+            } else {
+                for torrent in torrents {
+                    println!(
+                        "{}\t{:.1}%\t{}\t{}",
+                        &torrent.hash[..12],
+                        torrent.progress * 100.0,
+                        torrent.state,
+                        torrent.name
+                    );
+                }
+            }
+        }
+        TorrentCliCommand::Show { torrent, json } => {
+            let listed = client.list_torrents().await?;
+            let torrent = resolve_managed(cfg, &listed, &torrent)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&torrent)?);
+            } else {
+                println!(
+                    "{}\n{}\nstate={} progress={:.2}% ratio={:.2} tags={}",
+                    torrent.hash,
+                    torrent.name,
+                    torrent.state,
+                    torrent.progress * 100.0,
+                    torrent.ratio,
+                    torrent.tags
+                );
+            }
+        }
+        TorrentCliCommand::Add { magnets, paused } => {
+            if magnets.len() > 20 {
+                bail!("at most 20 magnets may be added at once");
+            }
+            for magnet in magnets {
+                client
+                    .add_magnet(&magnet, &cfg.safety.required_tags, paused)
+                    .await?;
+                println!("added magnet with required tags");
+            }
+        }
+        TorrentCliCommand::Delete {
+            torrent,
+            delete_files,
+            yes,
+        } => {
+            if !yes {
+                bail!("deletion requires --yes; deleting data also requires --delete-files");
+            }
+            let result = execute(
+                cfg,
+                &mut client,
+                &state,
+                &torrent,
+                TorrentCommand::Delete { delete_files },
+            )
+            .await?;
+            println!("{}\t{}", result.action, result.name);
+        }
+        other => {
+            let (selectors, action) = match other {
+                TorrentCliCommand::Start { torrents } => (torrents, TorrentCommand::Start),
+                TorrentCliCommand::Stop { torrents } => (torrents, TorrentCommand::Stop),
+                TorrentCliCommand::Recheck { torrents } => (torrents, TorrentCommand::Recheck),
+                TorrentCliCommand::Reannounce { torrents } => {
+                    (torrents, TorrentCommand::Reannounce)
+                }
+                TorrentCliCommand::ForceStart { torrent } => {
+                    (vec![torrent], TorrentCommand::ForceStart(true))
+                }
+                TorrentCliCommand::ForceStop { torrent } => {
+                    (vec![torrent], TorrentCommand::ForceStart(false))
+                }
+                TorrentCliCommand::Manage { hash } => (vec![hash], TorrentCommand::Manage),
+                TorrentCliCommand::Unmanage { torrent } => {
+                    (vec![torrent], TorrentCommand::Unmanage)
+                }
+                _ => unreachable!(),
+            };
+            if selectors.is_empty() {
+                bail!("provide at least one torrent");
+            }
+            for selector in selectors {
+                let result = execute(cfg, &mut client, &state, &selector, action.clone()).await?;
+                println!("{}\t{}\t{}", result.action, &result.hash[..12], result.name);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_set(config_path: &Path, base: &Config, args: &[String], json: bool) -> Result<()> {
@@ -1143,6 +1314,20 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         .iter()
         .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
         .count();
+    let download_speed: i64 = torrents.iter().map(|torrent| torrent.dlspeed.max(0)).sum();
+    let upload_speed: i64 = torrents.iter().map(|torrent| torrent.upspeed.max(0)).sum();
+    let completed = torrents
+        .iter()
+        .filter(|torrent| is_download_complete(torrent))
+        .count();
+    let force_started = torrents
+        .iter()
+        .filter(|torrent| torrent.force_start)
+        .count();
+    let errors = torrents
+        .iter()
+        .filter(|torrent| torrent.state.contains("error") || torrent.state.contains("missing"))
+        .count();
     let (downloading, seeding, archive_ready) = torrents.iter().fold(
         (0_usize, 0_usize, 0_usize),
         |(downloading, seeding, archive_ready), torrent| match torrent_lifecycle(
@@ -1190,6 +1375,9 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         .iter()
         .map(|library| {
             let status = statuses.get(&library.id);
+            let total_bytes = fs2::total_space(library.root()).ok();
+            let available_bytes = fs2::available_space(library.root()).ok();
+            let used_bytes = total_bytes.zip(available_bytes).map(|(total, available)| total.saturating_sub(available));
             serde_json::json!({
                 "id": library.id,
                 "name": library.name,
@@ -1203,6 +1391,12 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                 "index": status.map_or("never", |status| status.index_state.as_str()),
                 "indexed_at": status.and_then(|status| status.indexed_at),
                 "entries": status.map_or(0, |status| status.entry_count),
+                "capacity": {
+                    "total_bytes": total_bytes,
+                    "used_bytes": used_bytes,
+                    "available_bytes": available_bytes,
+                    "used_percent": total_bytes.zip(used_bytes).and_then(|(total, used)| (total > 0).then_some(used as f64 * 100.0 / total as f64))
+                }
             })
         })
         .collect::<Vec<_>>();
@@ -1219,6 +1413,11 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                     "downloading": downloading,
                     "seeding": seeding,
                     "archive_ready": archive_ready
+                    ,"completed": completed,
+                    "errors": errors,
+                    "force_started": force_started,
+                    "download_speed_bytes_sec": download_speed,
+                    "upload_speed_bytes_sec": upload_speed
                 },
                 "jobs": {
                     "hooks": hooks,
@@ -1239,52 +1438,125 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             }))?
         );
     } else {
-        println!("instance\t{}", cfg.instance.name);
+        status_heading("QB-MANAGER");
+        println!("  Instance       {}", cfg.instance.name);
         println!(
-            "mode\t{}",
+            "  Mode           {}",
             if cfg.is_observe() {
-                "observe"
+                "OBSERVE"
             } else {
-                "active"
+                "ACTIVE"
             }
         );
-        println!("qbittorrent\t{version}");
         println!(
-            "torrents\ttotal={} managed={} downloading={} seeding={} archive_ready={}",
-            torrents.len(),
-            managed,
-            downloading,
-            seeding,
-            archive_ready
+            "  Automation     tag-new={}  clear-force={}",
+            cfg.safety.auto_tag_new_torrents, cfg.safety.clear_force_start_on_download_complete
         );
-        println!("jobs\thooks={hooks} archives={archives} notifications={notifications}");
+        println!();
+        status_heading("QBITTORRENT");
+        println!("  Version        {version}");
+        println!("  Tasks          {managed} managed / {} total  ·  {completed} complete  ·  {errors} error", torrents.len());
+        println!("  Lifecycle      {downloading} downloading  ·  {seeding} seeding  ·  {archive_ready} archive ready");
         println!(
-            "libraries\tactive={} revision={} assignments={}",
+            "  Transfer       ↓ {}/s  ·  ↑ {}/s",
+            human_bytes(download_speed.max(0) as u64),
+            human_bytes(upload_speed.max(0) as u64)
+        );
+        println!("  Force Start    {force_started}");
+        println!();
+        status_heading("JOBS");
+        println!("  Hooks          {hooks}");
+        println!("  Archives       {archives}");
+        println!("  Notifications  {notifications}");
+        println!();
+        status_heading("LIBRARIES");
+        println!(
+            "  Route          {}  ·  revision {}  ·  {} assignment(s)",
             catalog.active_library, catalog.revision, assignment_count
         );
         for library in &library_rows {
+            let active = if library["active"].as_bool() == Some(true) {
+                " · ACTIVE"
+            } else {
+                ""
+            };
             println!(
-                "library\t{}\t{}\tactive={}\thealth={}\tindex={}\tentries={}\t{}",
+                "\n  ● {}  [{}{}]",
                 library["id"].as_str().unwrap_or("?"),
-                library["kind"].as_str().unwrap_or("?"),
-                library["active"].as_bool().unwrap_or(false),
-                library["health"].as_str().unwrap_or("unknown"),
-                library["index"].as_str().unwrap_or("never"),
-                library["entries"].as_u64().unwrap_or(0),
+                library["kind"].as_str().unwrap_or("?").to_ascii_uppercase(),
+                active
+            );
+            println!(
+                "    Path         {}",
                 library["path"].as_str().unwrap_or("")
             );
-        }
-        println!(
-            "state\t{}\t{}",
-            if state_initialized {
-                "ready"
+            println!(
+                "    State        health={}  index={}  entries={}",
+                library["health"].as_str().unwrap_or("unknown"),
+                library["index"].as_str().unwrap_or("never"),
+                library["entries"].as_u64().unwrap_or(0)
+            );
+            if let (Some(total), Some(used), Some(available)) = (
+                library
+                    .pointer("/capacity/total_bytes")
+                    .and_then(|v| v.as_u64()),
+                library
+                    .pointer("/capacity/used_bytes")
+                    .and_then(|v| v.as_u64()),
+                library
+                    .pointer("/capacity/available_bytes")
+                    .and_then(|v| v.as_u64()),
+            ) {
+                let percent = if total > 0 {
+                    used as f64 * 100.0 / total as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "    Capacity     {} used / {} total  ({percent:.1}%)  ·  {} free",
+                    human_bytes(used),
+                    human_bytes(total),
+                    human_bytes(available)
+                );
             } else {
-                "not_initialized"
-            },
-            cfg.runtime.state_db.display()
+                println!("    Capacity     unavailable");
+            }
+        }
+        println!();
+        status_heading("DATABASE");
+        println!(
+            "  State          {}",
+            if state_initialized {
+                "READY"
+            } else {
+                "NOT INITIALIZED"
+            }
         );
+        println!("  Path           {}", cfg.runtime.state_db.display());
     }
     Ok(())
+}
+
+fn status_heading(title: &str) {
+    println!(
+        "{title} {}",
+        "─".repeat(58_usize.saturating_sub(title.len()))
+    );
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -3103,6 +3375,9 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         }
     };
     if connected && notifier.is_enabled() {
+        if let Err(error) = notifier.sync_management_commands().await {
+            warn!(error = %format!("{error:#}"), "register Telegram command menu failed");
+        }
         notifier.notify_startup().await;
     }
 
@@ -3196,9 +3471,6 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                     }
                 };
                 for action in actions {
-                    let _ = poller
-                        .answer_callback(&action.id, Some(poller.received_text()))
-                        .await;
                     if callback_tx.send(action).await.is_err() {
                         return;
                     }

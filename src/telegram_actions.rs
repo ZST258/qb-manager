@@ -29,6 +29,9 @@ pub async fn handle(
     if !notifier.is_enabled() {
         return;
     }
+    if crate::telegram_management::handle(cfg, client, notifier, state, &action).await {
+        return;
+    }
     let parsed = match Notifier::parse_tg_action(&action.data) {
         Some(parsed) => parsed,
         None => {

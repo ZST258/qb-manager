@@ -167,6 +167,14 @@ The default container inbox is `/downloads/.qb-manager/inbox`; map it to
 
 ## Telegram and operations
 
+Version 0.3 adds an opt-in HTML control deck. Exactly one private Admin is configured. In groups,
+the bot first verifies with `getChatMember` that the Admin is still present; failures and absent
+Admins are completely silent. Admin grants each member Reader or Proposer access in private chat.
+Every Proposer mutation becomes a durable one-hour proposal and touches qB only after Admin
+approval. Torrent views and actions are always restricted to all `safety.required_tags`.
+
+Local task management uses `qb torrent list|show|add|start|stop|recheck|reannounce|manage|unmanage|delete`.
+
 Telegram uses escaped `parse_mode: HTML` operational cards. Destructive callbacks require an
 allowed user, a separate confirmation card, and final live revalidation. Callback state, offsets,
 and the notification outbox survive restarts; an interrupted deletion is marked for review rather

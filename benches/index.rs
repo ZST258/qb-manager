@@ -17,6 +17,8 @@ fn torrent(i: usize) -> Torrent {
         magnet_uri: String::new(),
         has_metadata: true,
         dlspeed: 0,
+        upspeed: 0,
+        eta: 0,
         num_seeds: 0,
         num_complete: 0,
         amount_left: 0,

@@ -325,6 +325,8 @@ mod tests {
             magnet_uri: "magnet:?xt=urn:btih:abc".into(),
             has_metadata: true,
             dlspeed: 0,
+            upspeed: 0,
+            eta: 0,
             num_seeds: 0,
             num_complete: 0,
             amount_left: 100,

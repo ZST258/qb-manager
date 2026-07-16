@@ -100,6 +100,15 @@ impl TorrentAutomationState {
         self.save(path)?;
         Ok(true)
     }
+
+    pub fn suppress_retag(torrent: &Torrent, path: &Path) -> Result<()> {
+        let mut state = Self::load(path).unwrap_or_else(|_| Self::fail_closed_baseline(&[]));
+        state.auto_tag_enabled = true;
+        state
+            .processed
+            .insert(torrent.hash.clone(), torrent.added_on);
+        state.save(path)
+    }
 }
 
 pub async fn reconcile(

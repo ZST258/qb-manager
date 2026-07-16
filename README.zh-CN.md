@@ -157,6 +157,13 @@ qBittorrent → 选项 → 下载 → Torrent 完成时运行外部程序
 
 ## Telegram 与运维
 
+v0.3 增加默认关闭的现代化 HTML 控制舱。系统只允许一个私人 Admin。机器人在群组中会先用
+`getChatMember` 确认 Admin 仍在群里；查询失败或 Admin 不在时完全静默。Admin 在私聊中逐个
+授予群员 Reader 或建议者角色；建议者的每项修改都会成为持久化的一小时提案，只有 Admin
+批准后才会接触 qB。所有任务视图和操作始终要求具备全部 `safety.required_tags`。
+
+本机可使用 `qb torrent list|show|add|start|stop|recheck|reannounce|manage|unmanage|delete` 管理任务。
+
 Telegram 使用经过转义的 `parse_mode: HTML` 运维卡片。破坏性 callback 要求用户位于
 白名单中、进入独立确认卡，并在执行前通过最终实时复核。callback 状态、offset 和通知
 outbox 都能跨重启保存；中断的删除会标记为需要复核，不会盲目重放。

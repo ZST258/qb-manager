@@ -37,6 +37,8 @@ pub struct Notifier {
     poll_fail_streak: u32,
     dry_run: bool,
     state: Option<Arc<StateStore>>,
+    management_enabled: bool,
+    admin_user_id: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,9 @@ pub struct CallbackAction {
     pub message_id: Option<i64>,
     pub chat_id: String,
     pub from_user_id: i64,
+    pub from_username: String,
+    pub is_group: bool,
+    pub is_message: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +122,8 @@ impl Notifier {
             poll_fail_streak: 0,
             dry_run: cfg.is_observe(),
             state: None,
+            management_enabled: n.telegram.management.enabled,
+            admin_user_id: cfg.telegram_admin_user_id(),
         }
     }
 
@@ -205,6 +212,163 @@ impl Notifier {
             body["reply_markup"] = rm;
         }
         body
+    }
+
+    pub fn management_enabled(&self) -> bool {
+        self.management_enabled
+    }
+
+    pub fn admin_user_id(&self) -> i64 {
+        self.admin_user_id
+    }
+
+    pub async fn send_management_html(
+        &self,
+        chat_id: i64,
+        html: &str,
+        reply_markup: Option<Value>,
+    ) -> Result<Option<i64>> {
+        let mut body = self.send_message_body(html, reply_markup);
+        body["chat_id"] = json!(chat_id);
+        body.as_object_mut()
+            .map(|object| object.remove("message_thread_id"));
+        let resp = self
+            .client
+            .post(self.api_url("sendMessage"))
+            .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Telegram management send: {}", error.without_url())
+            })?;
+        let status = resp.status();
+        let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram management send failed: HTTP {status}: {text}");
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        Ok(value.pointer("/result/message_id").and_then(Value::as_i64))
+    }
+
+    pub async fn admin_is_in_group(&self, group_id: i64) -> bool {
+        if !self.management_enabled || self.admin_user_id <= 0 {
+            return false;
+        }
+        let response = self
+            .client
+            .post(self.api_url("getChatMember"))
+            .json(&json!({
+                "chat_id": group_id, "user_id": self.admin_user_id
+            }))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await;
+        let Ok(response) = response else { return false };
+        let Ok(bytes) = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        let status = value
+            .pointer("/result/status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        matches!(status, "creator" | "administrator" | "member")
+            || status == "restricted"
+                && value.pointer("/result/is_member").and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Register Telegram's native slash-command menu so typing `/` shows concise guidance.
+    pub async fn sync_management_commands(&self) -> Result<()> {
+        if !self.management_enabled {
+            return Ok(());
+        }
+        self.delete_command_scope(json!({"type":"default"})).await?;
+        self.set_command_scope(json!({"type":"chat","chat_id":self.admin_user_id}), "admin")
+            .await
+    }
+
+    pub async fn sync_member_commands(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        role: Option<&str>,
+    ) -> Result<()> {
+        let scope = json!({"type":"chat_member","chat_id":chat_id,"user_id":user_id});
+        match role {
+            Some(role @ ("reader" | "proposer" | "admin")) => {
+                self.set_command_scope(scope, role).await
+            }
+            _ => self.delete_command_scope(scope).await,
+        }
+    }
+
+    async fn set_command_scope(&self, scope: Value, role: &str) -> Result<()> {
+        let zh = self.language.eq_ignore_ascii_case("zh-cn");
+        let mut commands = if zh {
+            vec![
+                json!({"command":"start","description":"打开 qb-manager 控制舱"}),
+                json!({"command":"menu","description":"返回主菜单"}),
+                json!({"command":"status","description":"查看实时状态与容量"}),
+                json!({"command":"torrents","description":"查看受管 Torrent"}),
+                json!({"command":"help","description":"查看权限与命令说明"}),
+            ]
+        } else {
+            vec![
+                json!({"command":"start","description":"Open the qb-manager control deck"}),
+                json!({"command":"menu","description":"Return to the main menu"}),
+                json!({"command":"status","description":"Show live status and capacity"}),
+                json!({"command":"torrents","description":"Browse managed torrents"}),
+                json!({"command":"help","description":"Show commands and permissions"}),
+            ]
+        };
+        if matches!(role, "proposer" | "admin") {
+            commands.push(if zh {
+                json!({"command":"add","description":"建议添加 Magnet 或种子"})
+            } else {
+                json!({"command":"add","description":"Propose a magnet or torrent"})
+            });
+            commands.push(if zh {
+                json!({"command":"cancel","description":"取消当前输入流程"})
+            } else {
+                json!({"command":"cancel","description":"Cancel the current input flow"})
+            });
+        }
+        let resp = self
+            .client
+            .post(self.api_url("setMyCommands"))
+            .json(&json!({"commands":commands,"scope":scope}))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram setMyCommands: {}", error.without_url()))?;
+        let status = resp.status();
+        let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram setMyCommands failed: HTTP {status}: {text}");
+        }
+        Ok(())
+    }
+
+    async fn delete_command_scope(&self, scope: Value) -> Result<()> {
+        let resp = self
+            .client
+            .post(self.api_url("deleteMyCommands"))
+            .json(&json!({"scope":scope}))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Telegram deleteMyCommands: {}", error.without_url())
+            })?;
+        let status = resp.status();
+        let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram deleteMyCommands failed: HTTP {status}: {text}");
+        }
+        Ok(())
     }
 
     pub async fn notify_dead_batch(&self, lines: &[String]) {
@@ -762,7 +926,7 @@ impl Notifier {
         let body = json!({
             "offset": *offset,
             "timeout": 30,
-            "allowed_updates": ["callback_query"],
+            "allowed_updates": ["callback_query", "message"],
         });
         let resp = self
             .client
@@ -795,42 +959,72 @@ impl Notifier {
             if let Some(id) = upd.get("update_id").and_then(|x| x.as_i64()) {
                 *offset = id + 1;
             }
-            let cq = match upd.get("callback_query") {
-                Some(c) => c,
-                None => continue,
+            let (cq, is_message) = if let Some(value) = upd.get("callback_query") {
+                (value, false)
+            } else if let Some(value) = upd.get("message") {
+                (value, true)
+            } else {
+                continue;
             };
             let data = cq
-                .get("data")
+                .get(if is_message { "text" } else { "data" })
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let id = cq
-                .get("id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
+            let id = if is_message {
+                String::new()
+            } else {
+                cq.get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
             let chat_id = cq
-                .pointer("/message/chat/id")
+                .pointer(if is_message {
+                    "/chat/id"
+                } else {
+                    "/message/chat/id"
+                })
                 .and_then(|x| {
                     x.as_i64()
                         .map(|n| n.to_string())
                         .or_else(|| x.as_str().map(|s| s.to_string()))
                 })
                 .unwrap_or_default();
-            let message_id = cq.pointer("/message/message_id").and_then(|x| x.as_i64());
+            let message_id = cq
+                .pointer(if is_message {
+                    "/message_id"
+                } else {
+                    "/message/message_id"
+                })
+                .and_then(|x| x.as_i64());
             let from_user_id = cq
                 .pointer("/from/id")
                 .and_then(|value| value.as_i64())
                 .unwrap_or_default();
-            // only accept from configured chat
-            if chat_id != self.chat_id {
+            let from_username = cq
+                .pointer("/from/username")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let chat_type = cq
+                .pointer(if is_message {
+                    "/chat/type"
+                } else {
+                    "/message/chat/type"
+                })
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_group = matches!(chat_type, "group" | "supergroup");
+            if !self.management_enabled && chat_id != self.chat_id {
                 warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
-                let _ = self.answer_callback(&id, Some("unauthorized chat")).await;
                 continue;
             }
-            if !self.allowed_user_ids.is_empty() && !self.allowed_user_ids.contains(&from_user_id) {
+            if !self.management_enabled
+                && !self.allowed_user_ids.is_empty()
+                && !self.allowed_user_ids.contains(&from_user_id)
+            {
                 warn!(from_user_id, "ignore callback from unauthorized user");
-                let _ = self.answer_callback(&id, Some("unauthorized user")).await;
                 continue;
             }
             out.push(CallbackAction {
@@ -839,6 +1033,9 @@ impl Notifier {
                 message_id,
                 chat_id,
                 from_user_id,
+                from_username,
+                is_group,
+                is_message,
             });
         }
         Ok(out)
@@ -1153,6 +1350,8 @@ mod tests {
             poll_fail_streak: 0,
             dry_run: false,
             state: None,
+            management_enabled: false,
+            admin_user_id: 123,
         }
     }
 

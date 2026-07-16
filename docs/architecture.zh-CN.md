@@ -36,6 +36,7 @@ callback 会先确认，再通过有界通道交给主循环执行业务操作�
 | `archive` | 资格、路由认领、不可变任务状态、脱离、优化、后端提交和清理 |
 | `archive_backend` | rclone 暂存、claim/完成标记、校验和有界子进程执行 |
 | `notify` / `telegram_actions` | 本地化转义 HTML、传输、授权、确认和破坏性操作实时复核 |
+| `telegram_management` / `torrent_control` | 单 Admin 群组审批、现代控制卡片、必需标签任务命令和最终实时复核 |
 | `codec` / `faststart` | 有界媒体探测和可选的无转码重封装 |
 | `dup` / `search` / `code` | 逐媒体库索引、编号规范化、重复检测和 CLI 搜索 |
 | `dead` / `skip_small` | 连续死种信号判断和下载期间的 qB 优先级过滤 |

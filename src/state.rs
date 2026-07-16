@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transactio
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub const LEGACY_LIBRARY_ID: &str = "legacy-local";
 pub const LEGACY_LIBRARY_KIND: &str = "local";
@@ -147,6 +147,18 @@ pub struct PendingAction {
     pub allowed_user_id: i64,
     pub expires_at: i64,
     pub message_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TelegramProposal {
+    pub id: String,
+    pub group_id: i64,
+    pub user_id: i64,
+    pub action: String,
+    pub payload: serde_json::Value,
+    pub state: String,
+    pub expires_at: i64,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -684,6 +696,156 @@ impl StateStore {
         Ok(changed == 1)
     }
 
+    pub fn telegram_group_role(&self, group_id: i64, user_id: i64) -> Result<Option<String>> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT role FROM telegram_group_grants
+             WHERE group_id=?1 AND user_id=?2 AND revoked_at IS NULL",
+            params![group_id, user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read Telegram group role")
+    }
+
+    pub fn set_telegram_group_role(
+        &self,
+        group_id: i64,
+        user_id: i64,
+        role: Option<&str>,
+        admin_user_id: i64,
+    ) -> Result<()> {
+        if let Some(role) = role {
+            if !matches!(role, "reader" | "proposer") {
+                bail!("Telegram group role must be reader or proposer");
+            }
+        }
+        let conn = self.connection()?;
+        let now = now_unix();
+        match role {
+            Some(role) => conn.execute(
+                "INSERT INTO telegram_group_grants
+                 (group_id,user_id,role,granted_by,created_at,updated_at,revoked_at)
+                 VALUES (?1,?2,?3,?4,?5,?5,NULL)
+                 ON CONFLICT(group_id,user_id) DO UPDATE SET
+                   role=excluded.role, granted_by=excluded.granted_by,
+                   updated_at=excluded.updated_at, revoked_at=NULL",
+                params![group_id, user_id, role, admin_user_id, now],
+            )?,
+            None => conn.execute(
+                "UPDATE telegram_group_grants SET revoked_at=?3,updated_at=?3
+                 WHERE group_id=?1 AND user_id=?2",
+                params![group_id, user_id, now],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub fn create_telegram_proposal(
+        &self,
+        group_id: i64,
+        user_id: i64,
+        action: &str,
+        payload: &serde_json::Value,
+        ttl_secs: i64,
+    ) -> Result<String> {
+        if ttl_secs != 3600 {
+            bail!("Telegram proposal TTL must be exactly one hour");
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let now = now_unix();
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO telegram_proposals
+             (id,group_id,user_id,action,payload_json,state,expires_at,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,'pending_admin',?6,?7,?7)",
+            params![
+                id,
+                group_id,
+                user_id,
+                action,
+                serde_json::to_string(payload)?,
+                now.saturating_add(ttl_secs),
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn telegram_proposal(&self, id: &str) -> Result<Option<TelegramProposal>> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT id,group_id,user_id,action,payload_json,state,expires_at,created_at
+             FROM telegram_proposals WHERE id=?1",
+            params![id],
+            |row| {
+                let raw: String = row.get(4)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    raw,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(id, group_id, user_id, action, raw, state, expires_at, created_at)| {
+                Ok(TelegramProposal {
+                    id,
+                    group_id,
+                    user_id,
+                    action,
+                    payload: serde_json::from_str(&raw)
+                        .context("parse Telegram proposal payload")?,
+                    state,
+                    expires_at,
+                    created_at,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn transition_telegram_proposal(&self, id: &str, from: &str, to: &str) -> Result<bool> {
+        let allowed = matches!(
+            (from, to),
+            ("pending_admin", "approved" | "denied" | "expired" | "stale")
+                | ("approved", "executing" | "stale" | "denied" | "expired")
+                | ("executing", "completed" | "failed" | "stale")
+        );
+        if !allowed {
+            bail!("invalid Telegram proposal transition {from} -> {to}");
+        }
+        let conn = self.connection()?;
+        Ok(conn.execute(
+            "UPDATE telegram_proposals SET state=?3,updated_at=?4 WHERE id=?1 AND state=?2",
+            params![id, from, to, now_unix()],
+        )? == 1)
+    }
+
+    pub fn arm_telegram_proposal_final(&self, id: &str) -> Result<bool> {
+        let conn = self.connection()?;
+        Ok(conn.execute(
+            "UPDATE telegram_proposals SET expires_at=?2,updated_at=?1
+             WHERE id=?3 AND state='approved'",
+            params![now_unix(), now_unix().saturating_add(60), id],
+        )? == 1)
+    }
+
+    pub fn expire_telegram_proposals(&self) -> Result<u64> {
+        let conn = self.connection()?;
+        Ok(conn.execute(
+            "UPDATE telegram_proposals SET state='expired',updated_at=?1
+             WHERE state IN ('pending_admin','approved') AND expires_at<=?1",
+            params![now_unix()],
+        )? as u64)
+    }
+
     /// Never replay a destructive callback after a process crash. Mark in-flight actions for
     /// manual review and expire stale confirmations instead.
     pub fn recover_actions(&self) -> Result<(u64, u64)> {
@@ -698,6 +860,11 @@ impl StateStore {
         let expired = tx.execute(
             "UPDATE pending_actions SET state='expired', updated_at=?1
              WHERE state='pending_confirmation' AND expires_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "UPDATE telegram_proposals SET state='expired',updated_at=?1
+             WHERE state='pending_admin' AND expires_at<=?1",
             params![now],
         )?;
         tx.commit()?;
@@ -1619,6 +1786,29 @@ fn migrate(conn: &mut Connection) -> Result<()> {
            created_at INTEGER NOT NULL,
            updated_at INTEGER NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS telegram_group_grants (
+           group_id INTEGER NOT NULL,
+           user_id INTEGER NOT NULL,
+           role TEXT NOT NULL CHECK(role IN ('reader','proposer')),
+           granted_by INTEGER NOT NULL,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL,
+           revoked_at INTEGER,
+           PRIMARY KEY(group_id,user_id)
+         );
+         CREATE TABLE IF NOT EXISTS telegram_proposals (
+           id TEXT PRIMARY KEY,
+           group_id INTEGER NOT NULL,
+           user_id INTEGER NOT NULL,
+           action TEXT NOT NULL,
+           payload_json TEXT NOT NULL,
+           state TEXT NOT NULL,
+           expires_at INTEGER NOT NULL,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS telegram_proposals_pending
+           ON telegram_proposals(state,expires_at,created_at);
          CREATE TABLE IF NOT EXISTS archive_jobs (
            id TEXT PRIMARY KEY,
            hash TEXT NOT NULL UNIQUE,
@@ -2525,5 +2715,38 @@ mod tests {
             .unwrap()
             .health_checked_at
             .is_some());
+    }
+
+    #[test]
+    fn telegram_group_roles_and_proposals_are_scoped_and_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        store
+            .set_telegram_group_role(-100, 42, Some("proposer"), 7)
+            .unwrap();
+        assert_eq!(
+            store.telegram_group_role(-100, 42).unwrap().as_deref(),
+            Some("proposer")
+        );
+        assert_eq!(store.telegram_group_role(-101, 42).unwrap(), None);
+        let id = store
+            .create_telegram_proposal(
+                -100,
+                42,
+                "stop",
+                &serde_json::json!({"selector":"abc"}),
+                3600,
+            )
+            .unwrap();
+        let proposal = store.telegram_proposal(&id).unwrap().unwrap();
+        assert_eq!(proposal.state, "pending_admin");
+        assert!(store
+            .transition_telegram_proposal(&id, "pending_admin", "approved")
+            .unwrap());
+        assert!(!store
+            .transition_telegram_proposal(&id, "pending_admin", "approved")
+            .unwrap());
+        store.set_telegram_group_role(-100, 42, None, 7).unwrap();
+        assert_eq!(store.telegram_group_role(-100, 42).unwrap(), None);
     }
 }

@@ -40,6 +40,7 @@ therefore delay the action itself even while polling and queued notification del
 | `archive` | Eligibility, route claim, immutable job state, detach, optimization, backend commit, and cleanup |
 | `archive_backend` | rclone staging, claim/completion markers, verification, and bounded subprocess execution |
 | `notify` / `telegram_actions` | Localized escaped HTML, transport, authorization, confirmation, and live destructive checks |
+| `telegram_management` / `torrent_control` | Single-Admin group approval, modern control cards, required-tag task commands, and final live revalidation |
 | `codec` / `faststart` | Bounded media probes and optional stream-copy remux |
 | `dup` / `search` / `code` | Per-library indexes, code normalization, duplicate detection, and CLI search |
 | `dead` / `skip_small` | Continuous dead-signal classification and download-time qB priority filtering |

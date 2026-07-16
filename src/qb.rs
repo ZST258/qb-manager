@@ -31,6 +31,10 @@ pub struct Torrent {
     #[serde(default)]
     pub dlspeed: i64,
     #[serde(default)]
+    pub upspeed: i64,
+    #[serde(default)]
+    pub eta: i64,
+    #[serde(default)]
     pub num_seeds: i64,
     #[serde(default)]
     pub num_complete: i64,
@@ -323,6 +327,94 @@ impl QbClient {
         }
         info!(%hash, tags = %joined, "added managed torrent tags");
         Ok(())
+    }
+
+    pub async fn remove_tags(&mut self, hash: &str, tags: &[String]) -> Result<()> {
+        validate_full_hash(hash)?;
+        if tags.is_empty() {
+            return Ok(());
+        }
+        let joined = tags.join(",");
+        self.post_form_ok(
+            "api/v2/torrents/removeTags",
+            &[("hashes", hash), ("tags", joined.as_str())],
+        )
+        .await
+    }
+
+    pub async fn start_torrent(&mut self, hash: &str) -> Result<()> {
+        self.torrent_action_compat(hash, "start", "resume").await
+    }
+
+    pub async fn stop_torrent(&mut self, hash: &str) -> Result<()> {
+        self.torrent_action_compat(hash, "stop", "pause").await
+    }
+
+    pub async fn recheck_torrent(&mut self, hash: &str) -> Result<()> {
+        validate_full_hash(hash)?;
+        self.post_form_ok("api/v2/torrents/recheck", &[("hashes", hash)])
+            .await
+    }
+
+    pub async fn reannounce_torrent(&mut self, hash: &str) -> Result<()> {
+        validate_full_hash(hash)?;
+        self.post_form_ok("api/v2/torrents/reannounce", &[("hashes", hash)])
+            .await
+    }
+
+    pub async fn add_magnet(&mut self, magnet: &str, tags: &[String], paused: bool) -> Result<()> {
+        if !magnet.starts_with("magnet:?xt=") || magnet.len() > 16 * 1024 {
+            bail!("invalid or oversized magnet URI");
+        }
+        let joined = tags.join(",");
+        let paused = if paused { "true" } else { "false" };
+        self.post_form_ok(
+            "api/v2/torrents/add",
+            &[
+                ("urls", magnet),
+                ("tags", joined.as_str()),
+                ("paused", paused),
+            ],
+        )
+        .await
+    }
+
+    async fn torrent_action_compat(
+        &mut self,
+        hash: &str,
+        primary: &str,
+        legacy: &str,
+    ) -> Result<()> {
+        validate_full_hash(hash)?;
+        let path = format!("api/v2/torrents/{primary}");
+        match self.post_form_status(&path, &[("hashes", hash)]).await? {
+            (status, _) if status.is_success() => Ok(()),
+            (status, _) if status.as_u16() == 404 => {
+                let legacy = format!("api/v2/torrents/{legacy}");
+                self.post_form_ok(&legacy, &[("hashes", hash)]).await
+            }
+            (status, body) => bail!("torrents/{primary} failed: HTTP {status}: {body}"),
+        }
+    }
+
+    async fn post_form_ok(&mut self, path: &str, form: &[(&str, &str)]) -> Result<()> {
+        let (status, body) = self.post_form_status(path, form).await?;
+        if !status.is_success() {
+            bail!("{path} failed: HTTP {status}: {body}");
+        }
+        Ok(())
+    }
+
+    async fn post_form_status(
+        &mut self,
+        path: &str,
+        form: &[(&str, &str)],
+    ) -> Result<(reqwest::StatusCode, String)> {
+        let url = self.url(path)?;
+        let resp = self.send(self.client.post(url).form(form)).await?;
+        let status = resp.status();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        Ok((status, body))
     }
 
     pub async fn set_force_start(&mut self, hash: &str, value: bool) -> Result<()> {

@@ -607,6 +607,16 @@ also be restricted.
 
 ## Telegram notifications
 
+### Telegram management and group approval
+
+`notifications.telegram.management.enabled` activates the v0.3 control deck. Configure exactly
+one positive `admin_user_id`; when omitted, a positive private `chat_id` is the compatibility
+fallback. Group updates fail closed unless Telegram confirms that Admin is currently a member.
+Admin grants Reader or Proposer per `(group, user)` in private chat. Reader is read-only; every
+Proposer mutation is a durable proposal that expires after the fixed 3600 seconds. Deleting data
+adds a second 60-second Admin confirmation. Non-Admin private chats and unauthorized/unsafe groups
+receive no response.
+
 ```yaml
 notifications:
   enabled: false

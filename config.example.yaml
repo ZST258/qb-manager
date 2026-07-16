@@ -86,6 +86,12 @@ notifications:
     allowed_user_ids: []
     # message_thread_id: 123
     notify_startup: false
+    management:
+      enabled: false
+      # Exactly one private Telegram user. If zero, a positive private chat_id is used.
+      admin_user_id: 0
+      # Proposer changes always expire after exactly one hour.
+      proposal_ttl_secs: 3600
   events:
     dead_torrent: true
     archive_error: true
