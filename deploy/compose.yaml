@@ -6,7 +6,7 @@ services:
     # Or build the checked-out source:
     # build: ..
     restart: unless-stopped
-    user: "${QB_MANAGER_UID:-1000}:${QB_MANAGER_GID:-1000}"
+    user: "${QB_MANAGER_UID:-10001}:${QB_MANAGER_GID:-10001}"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -17,11 +17,22 @@ services:
     stop_grace_period: 60s
     volumes:
       - ./config.yaml:/etc/qb-manager/config.yaml:ro
+      # Includes qb-api-key, optional telegram-token, and rclone.conf. Keep it read-only.
       - ./credentials:/run/credentials:ro
+      # state.db and the independently managed libraries.yaml catalog live here.
       - ./state:/var/lib/qb-manager
-      # Use the same underlying host mounts as qBittorrent.
+      # Use the same download bind mount as qBittorrent.
       - /srv/qbittorrent/downloads:/downloads
-      - /srv/media/library:/library
+      # Writable local media library.
+      - /srv/media/local:/media/local
+      # The host owns the rclone mount. rslave propagates mount/unmount events into
+      # this container; qb-manager does not need /dev/fuse or mount privileges.
+      - type: bind
+        source: /srv/rclone/cloud
+        target: /media/cloud
+        read_only: true
+        bind:
+          propagation: rslave
     networks:
       - qbittorrent
 

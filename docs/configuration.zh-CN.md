@@ -5,21 +5,52 @@
 请生成当前配置结构，不要直接沿用旧配置：
 
 ```bash
-qb-manager init --output /etc/qb-manager/config.yaml --language zh-cn
-chmod 600 /etc/qb-manager/config.yaml
+sudo install -d -m 0750 -o qb-manager -g qb-manager /var/lib/qb-manager
+sudo qb-manager init --output /etc/qb-manager/config.yaml \
+  --catalog-output /var/lib/qb-manager/libraries.yaml --language zh-cn
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 640 /etc/qb-manager/config.yaml
+sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
+sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
 ```
 
-当前 `config_version` 为 `1`。未知字段会报错，避免拼写错误悄悄绕过安全控制。每次修改
-后都应运行 `doctor`。
+`init` 会同时创建两个文件，并在任一文件已存在时拒绝覆盖。不指定 `--catalog-output` 时，
+本地配置会在旁边创建 `libraries.yaml`；`/etc/qb-manager/config.yaml` 默认使用上面显示的
+持久化路径。
 
-## 迁移预发布配置
+当前 `config_version` 为 `2`。主配置和媒体库目录中的未知字段都会报错，避免拼写错误
+悄悄绕过安全控制。每次修改后都应运行 `doctor`。
 
-请另行生成 v1 文件，再逐项复制值。临时别名 `daemon` → `runtime`、`notify` →
-`notifications` 只用于让旧配置能以安全 observe 模式启动，并不等于完成启用迁移。
+## 从 config_version 1 迁移
+
+v1 只使用一个 `paths.dest_dir`。旧服务仍运行时可以先预览，实际迁移前必须停止它：
+
+```bash
+sudo qb --config /etc/qb-manager/config.yaml lib migrate --dry-run
+sudo systemctl stop qb-manager
+sudo qb --config /etc/qb-manager/config.yaml lib migrate
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 640 /etc/qb-manager/config.yaml
+sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
+sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
+```
+
+迁移会根据 `paths.dest_dir` 创建 `local-main` 目录项，把媒体库目录写到
+`libraries.catalog_file`，将原主配置备份为 `config.yaml.v1.bak`，移除 `dest_dir`，再原子
+替换为 v2 主配置。它不会移动媒体、修改 qB 路径或启用归档。已有持久化归档任务仍使用
+其固定的旧目标。其它 `qb lib` 修改命令都要求 v2。显式所有权命令让主配置继续由 root
+管理并允许组读取，同时让独立 catalog 可由服务 CLI 写入。
+
+`migrate --dry-run` 只打印版本/路径摘要和生成的 catalog，并刻意省略主配置正文，避免旧
+配置中的内联 API key、密码或 Telegram token 泄露到终端回滚区或采集日志。它不会写入
+主配置、catalog 或备份。
+
+比 v1 更早的配置应另行生成当前文件，再逐项复制值。临时别名 `daemon` → `runtime`、
+`notify` → `notifications` 只用于安全地以 observe 模式启动，并不等于完整启用迁移。
 
 - 把所有内联 qB/Telegram 秘密移入凭据文件；曾提交过的值必须轮换。
 - 明确添加 `config_version`、`instance`、`safety`、`archive`、`hooks`、`organizer`。
-- 旧的 `daemon.dry_run: false` **不会**启用 v1；`safety.mode` 仍默认 `observe`。
+- 旧的 `daemon.dry_run: false` **不会**启用 v2；`safety.mode` 仍默认 `observe`。
 - 归档不再沿用隐式旧行为；只在 dry-run 审核后设置 `archive.enabled`。
 - 激活前先给目标任务添加必需标签。
 - 用原子 inbox 的 `on-finished.sh` 替换旧队列脚本。
@@ -55,20 +86,148 @@ notifications:
 
 ## 路径与 Docker 映射
 
-`paths.download_dir` 和 `paths.dest_dir` 是管理器看到的路径。qB 可能返回容器内不同
-路径，可用最长前缀 `path_map` 转换：
+`paths.download_dir` 是管理器看到的下载根目录；媒体目标位于独立媒体库目录。qB 可能
+返回容器内不同路径，可用最长前缀 `path_map` 转换：
 
 ```yaml
 paths:
   download_dir: /srv/qbittorrent/downloads
-  dest_dir: /srv/media/library
   path_map:
     - from: /downloads
       to: /srv/qbittorrent/downloads
+
+libraries:
+  catalog_file: /var/lib/qb-manager/libraries.yaml
 ```
 
 如果管理器本身也在容器内，`to` 应写管理器容器内的路径。破坏性路径规范化后必须是
 `download_dir` 的严格子路径；根目录本身、相似前缀目录和符号链接逃逸都会被拒绝。
+
+## 媒体库目录与路由
+
+媒体库目录与 `config.yaml` 分离，因此 CLI 可以原子更新路由，而主配置继续保持只读。
+完整双后端参考见 [libraries.example.yaml](../libraries.example.yaml)：
+
+```yaml
+catalog_version: 1
+revision: 1
+assignment_epoch: 0
+active_library: local-main
+
+libraries:
+  - id: local-main
+    name: 本地媒体库
+    kind: local
+    root: /srv/media/local
+    enabled: true
+    archive_enabled: true
+    index_interval_secs: 1800
+
+  - id: cloud-main
+    name: 云媒体库
+    kind: rclone_mount
+    mount_path: /srv/rclone/cloud
+    remote_root: "cloud:Media"
+    rclone_config: /etc/rclone/rclone.conf
+    rclone_binary: /usr/bin/rclone
+    enabled: false
+    archive_enabled: false
+    index_interval_secs: 3600
+    transfers: 1
+    checkers: 2
+    multi_thread_streams: 1
+```
+
+媒体库 ID 是稳定的小写 slug。根路径必须是非根的绝对路径，不能与 `download_dir` 或
+其它媒体库重叠。`enabled` 控制是否参与管理，`archive_enabled` 控制能否接受新归档；
+活动库必须同时启用两项。CLI 更新时会递增 revision；守护进程或另一个 CLI 正在写入时，
+不要手工降低 revision 或编辑文件。
+
+参考云库默认禁用，因此新的纯本地安装不会依赖占位挂载。检查成功后再明确启用两项：
+
+```bash
+qb lib check cloud-main
+qb lib edit cloud-main --archive-enabled true
+qb lib enable cloud-main
+```
+
+也支持手工管理 catalog：先停止守护进程并确认没有 `qb lib` 写入者，编辑文件并递增
+`revision`，重启前运行 `qb lib check`。日常修改建议使用 CLI，因为它会获取 catalog
+锁并执行原子替换。
+
+完整 CLI 如下：
+
+```bash
+qb lib list [--json]
+qb lib show <id> [--json]
+qb lib add local <id> --path <绝对路径> [--name <名称>] [--use]
+qb lib add rclone <id> --mount <绝对路径> --remote <remote:path> \
+  --rclone-config <rclone.conf> [--binary /usr/bin/rclone] [--name <名称>] [--use]
+qb lib edit <id> [--name <名称>] [--path <路径>] [--remote <remote:path>] \
+  [--rclone-config <文件>] [--binary <路径>] [--transfers <数量>] \
+  [--checkers <数量>] [--multi-thread-streams <数量>] [--index-interval-secs <秒>] \
+  [--archive-enabled true|false]
+qb lib enable <id>
+qb lib disable <id>
+qb lib delete <id>                 # `remove` 是别名
+qb lib use <id> [--all]
+qb lib assign <id> <哈希或唯一前缀>...
+qb lib unassign <哈希或唯一前缀>...
+qb lib assignments [--json]
+qb lib check [<id>] [--write-test] [--json]
+qb lib refresh [<id>]
+qb lib migrate [--dry-run]
+```
+
+`qb library` 是 `qb lib` 的别名。`use <id>` 修改当前和未来所有未单独指定任务的最终归档
+目标，并保留单任务指定。`use <id> --all` 修改全局目标，同时原子失效全部已有指定。
+`assign` 可用完整哈希或无歧义哈希前缀一次处理一个或多个实时任务。`unassign` 使用同样
+的选择器，也可以在任务离开 qB 后解析其持久化指定。
+
+这些命令不会移动任务当前的下载/做种数据。归档计划建立时才解析路由；任务从 qB 脱离
+后，其媒体库、catalog revision、后端参数和目标路径都会固定，以便崩溃恢复。选定媒体库
+离线、只读或禁用时，任务会保留源文件并等待；qb-manager 绝不会悄悄回退到其它媒体库。
+
+`disable` 和 `delete` 会拒绝活动库，以及被单任务指定或未完成归档引用的库。`delete`
+只移除目录项和缓存元数据，绝不删除媒体。仍有未完成任务时也不能修改库路径或 remote。
+
+### rclone 挂载媒体库
+
+`rclone_mount` 有意区分两个位置：
+
+- `mount_path` 是已挂载的文件系统，供媒体消费者和存活检查使用；
+- `remote_root` 是归档写入时交给 rclone CLI 的 `remote:path`。
+
+搜索与重复索引也会在确认挂载存活后，对 `remote_root` 使用 `rclone lsjson`。这样既避免
+遍历缓慢的 FUSE 目录树，也不会把已断开的挂载误判为健康媒体库。
+
+`remote_root` 必须引用已配置的命名 remote（例如 `cloud:Media`）。程序会拒绝 inline
+rclone backend，因为其 URL 类值可能包含凭据，不能进入 catalog、SQLite、日志或
+Telegram。
+
+qb-manager 不负责挂载或卸载 FUSE。请用 systemd、Docker 或其它监督服务维护挂载；容器
+部署还要用 bind propagation 传入挂载/卸载事件。服务需要读取 rclone 配置，但应让该
+文件保持只读且权限私有。
+
+`mount_path` 必须展示 `remote_root`（或其配置的父路径）；进程可以验证 FUSE 类型与
+remote 连通性，但无法证明两个独立配置的路径确实指向同一账号。
+
+云归档使用保守的 rclone worker：先上传到任务唯一的隐藏暂存路径并校验路径/长度，在
+空的最终路径写入绑定任务的隐藏认领标记，再以 remote-to-remote 复制载荷并排除两个保留
+标记。最终载荷校验成功后，最后才写入完成标记。部分最终目标只有在认领标记与同一个固定
+任务匹配时才会续传；没有认领或认领不同会被视为冲突并保留本地源。提交已经验证后，清理
+暂存会先重新验证绑定任务的暂存标记，其余属于 best-effort：瞬时 purge 失败可能留下安全
+的隐藏副本，并输出路径供操作员清理，但不会让有效最终归档失效。
+
+HDD 默认有意使用 `rclone check --size-only`：标记中的载荷清单 SHA-256 哈希规范化相对
+路径/长度，而不是媒体字节；另一个清理 SHA-256 会绑定捕获的源根和路径身份，但同样不是
+媒体内容哈希。独立最终证明由该布局、文件数和总字节组成；这样避免第二次完整读取媒体，
+但无法发现已有对象中“长度相同、内容不同”的损坏。云归档也不会保留空目录和文件系统
+元数据。针对低 IO 双核主机，`transfers`、`checkers`、`multi_thread_streams` 默认分别为
+`1`、`2`、`1`。
+
+远端 CLI 是提交结果的权威来源。归档成功后，内容可能要等 rclone 目录缓存周期结束才会在
+`mount_path` 出现；该宿主机挂载的缓存调优或刷新需要独立处理。
 
 ## 范围与启用
 
@@ -106,8 +265,8 @@ runtime:
 
 - `sync_interval_secs`：qB 增量刷新和钩子兜底周期。
 - `poll_interval_secs`：完整维护周期。
-- `storage_profile`：HDD 每 30 分钟对账媒体库索引、每批 32 个探测；SSD 为五分钟、
-  每批 128 个。
+- `storage_profile`：控制兼容/默认对账周期和探测批次；v2 每个媒体库可单独设置
+  `index_interval_secs`（本地默认 30 分钟，rclone 默认 60 分钟）。
 - `disk_io_concurrency`：索引、探测、归档共享的全局磁盘重任务许可数。
 - `probe_concurrency`：在磁盘限制内并发运行的 ffprobe 数。
 - `remux_concurrency`：一次 faststart 目录内的文件并发数。机械盘保持 `1`。
@@ -204,8 +363,11 @@ skip_small_files:
   enabled: false
 ```
 
-后台路径都只处理有管理标签的任务。重复检测只索引媒体库顶层。小文件功能只通过 qB
-把文件优先级设为 0，不直接删除本地路径。
+后台路径都只处理有管理标签的任务。每个启用媒体库分别维护包含顶层条目的重复/搜索
+索引。媒体库离线时保留最后一次完整快照并标记为 `stale`，不完整刷新绝不会被解释成
+“没有重复”。可用 `qb lib refresh [<id>]`、`qb find ... --source library` 以及
+`qb status [--json]` 的媒体库部分查看新鲜度；`qb lib check` 执行实时健康检查。小文件
+功能只通过 qB 把优先级设为 0，不直接删除路径。
 
 ## 死种
 
@@ -241,9 +403,11 @@ notifications:
     archive_success: false
     codec_incompatible: true
     duplicate: true
+    library_health: true
   batch_dead_per_poll: true
   poll_error_threshold: 3
 ```
 
 active 模式下，只要可能显示破坏性按钮，空 `allowed_user_ids` 就会被拒绝。这里必须填写
-Telegram 数字用户 ID，而不是用户名。所有消息都使用经过转义的 HTML。
+Telegram 数字用户 ID，而不是用户名。所有消息都明确使用 Telegram HTML parse mode，
+并转义每个动态值。媒体库等待/恢复、远端校验失败和归档完成沿用同一套本地化 HTML 卡片。

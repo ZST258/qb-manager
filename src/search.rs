@@ -5,7 +5,9 @@ use tracing::warn;
 
 use crate::code::{extract_normalized_code_with_strip, normalize_code};
 use crate::config::Config;
+use crate::library::{LibraryCatalog, LibraryKind};
 use crate::qb::Torrent;
+use crate::state::StateStore;
 
 #[derive(Debug, Clone)]
 pub struct SearchHit {
@@ -14,6 +16,9 @@ pub struct SearchHit {
     pub name: String,
     pub path: Option<String>,
     pub hash: Option<String>,
+    pub library_id: Option<String>,
+    pub library_kind: Option<String>,
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +165,9 @@ pub fn search_library(cfg: &Config, query: &str) -> Result<Vec<SearchHit>> {
                 name: name.clone(),
                 path: Some(ent.path().display().to_string()),
                 hash: None,
+                library_id: None,
+                library_kind: None,
+                stale: false,
             });
         }
     }
@@ -169,6 +177,66 @@ pub fn search_library(cfg: &Config, query: &str) -> Result<Vec<SearchHit>> {
             .as_deref()
             .unwrap_or(&a.name)
             .cmp(b.code.as_deref().unwrap_or(&b.name))
+    });
+    Ok(hits)
+}
+
+/// Search durable per-library snapshots without touching local disks or cloud mounts.
+pub fn search_cached_libraries(
+    cfg: &Config,
+    catalog: &LibraryCatalog,
+    state: &StateStore,
+    query: &str,
+) -> Result<Vec<SearchHit>> {
+    let strip = &cfg.rules.code_strip_patterns;
+    let plan = plan_query(query, strip);
+    let statuses = state
+        .list_library_snapshot_statuses()?
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut hits = Vec::new();
+    for library in catalog.libraries.iter().filter(|library| library.enabled) {
+        let stale = statuses
+            .get(&library.id)
+            .is_none_or(|status| status.index_state != "fresh" || status.health_state == "offline");
+        for entry in state.list_library_index(&library.id)? {
+            let code = (!entry.normalized_code.is_empty())
+                .then(|| entry.normalized_code.to_ascii_uppercase());
+            if !name_matches(&plan, &entry.name, code.as_deref()) {
+                continue;
+            }
+            hits.push(SearchHit {
+                source: "library",
+                code,
+                name: entry.name,
+                path: Some(
+                    library
+                        .root()
+                        .join(&entry.relative_path)
+                        .display()
+                        .to_string(),
+                ),
+                hash: None,
+                library_id: Some(library.id.clone()),
+                library_kind: Some(
+                    match library.kind() {
+                        LibraryKind::Local => "local",
+                        LibraryKind::RcloneMount => "rclone_mount",
+                    }
+                    .to_string(),
+                ),
+                stale,
+            });
+        }
+    }
+    hits.sort_by(|left, right| {
+        left.code
+            .as_deref()
+            .unwrap_or(&left.name)
+            .cmp(right.code.as_deref().unwrap_or(&right.name))
+            .then_with(|| left.library_id.cmp(&right.library_id))
+            .then_with(|| left.name.cmp(&right.name))
     });
     Ok(hits)
 }
@@ -212,6 +280,9 @@ pub fn search_qb(cfg: &Config, torrents: &[Torrent], query: &str) -> Vec<SearchH
                     )
                 },
                 hash: Some(t.hash.clone()),
+                library_id: None,
+                library_kind: None,
+                stale: false,
             });
         }
     }
@@ -242,11 +313,24 @@ pub fn format_hit(hit: &SearchHit, quiet: bool) -> String {
         };
     }
     match hit.source {
-        "library" => format!(
-            "library  {:12}  {}",
-            code,
-            hit.path.as_deref().unwrap_or(&hit.name)
-        ),
+        "library" => {
+            let library = hit
+                .library_id
+                .as_deref()
+                .map(|id| {
+                    format!(
+                        "{}:{}{}",
+                        id,
+                        hit.library_kind.as_deref().unwrap_or("library"),
+                        if hit.stale { ":stale" } else { "" }
+                    )
+                })
+                .unwrap_or_else(|| "library".to_string());
+            format!(
+                "{library:24}  {code:12}  {}",
+                hit.path.as_deref().unwrap_or(&hit.name)
+            )
+        }
         "qb" => format!(
             "qb       {:12}  hash={}  {}",
             code,
@@ -289,6 +373,9 @@ pub fn search_paths(paths: &[PathBuf], query: &str, strip: &[String]) -> Vec<Sea
                 name,
                 path: Some(p.display().to_string()),
                 hash: None,
+                library_id: None,
+                library_kind: None,
+                stale: false,
             });
         }
     }

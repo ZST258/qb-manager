@@ -15,7 +15,7 @@ LABEL org.opencontainers.image.title="qb-manager" \
       org.opencontainers.image.version="$VERSION" \
       org.opencontainers.image.licenses="MIT"
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg rclone \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 qb-manager \
     && useradd --uid 10001 --gid qb-manager --no-create-home --home-dir /nonexistent qb-manager \
@@ -23,6 +23,7 @@ RUN apt-get update \
     && chown qb-manager:qb-manager /var/lib/qb-manager
 COPY --from=builder /src/target/release/qb-manager /usr/local/bin/qb-manager
 COPY config.example.yaml /usr/share/qb-manager/config.example.yaml
+COPY libraries.example.yaml /usr/share/qb-manager/libraries.example.yaml
 COPY scripts/on-finished.sh /usr/share/qb-manager/on-finished.sh
 COPY LICENSE /usr/share/licenses/qb-manager/LICENSE
 USER 10001:10001

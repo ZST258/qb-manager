@@ -5,23 +5,57 @@
 Generate the current schema instead of copying an old configuration:
 
 ```bash
-qb-manager init --output /etc/qb-manager/config.yaml
-chmod 600 /etc/qb-manager/config.yaml
+sudo install -d -m 0750 -o qb-manager -g qb-manager /var/lib/qb-manager
+sudo qb-manager init --output /etc/qb-manager/config.yaml \
+  --catalog-output /var/lib/qb-manager/libraries.yaml
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 640 /etc/qb-manager/config.yaml
+sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
+sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
 ```
 
-The top-level `config_version` is currently `1`. Unknown fields are rejected so a typo cannot
-silently disable a safety control. Run `doctor` after every change.
+`init` creates both files and refuses to overwrite either one. Without `--catalog-output`, a local
+config gets a `libraries.yaml` beside it; `/etc/qb-manager/config.yaml` defaults to the persistent
+path shown above.
 
-## Migrating a pre-release configuration
+The top-level `config_version` is currently `2`. Unknown fields in both the main configuration and
+the library catalog are rejected so a typo cannot silently disable a safety control. Run `doctor`
+after every change.
 
-Generate a separate v1 file and copy values deliberately. The temporary aliases `daemon` →
-`runtime` and `notify` → `notifications` exist only to make a safe observe-mode startup possible;
-they are not a complete activation migration.
+## Migrating config_version 1
+
+Version 1 uses one `paths.dest_dir`. Preview the migration while the old service is still running,
+then stop it before applying the change:
+
+```bash
+sudo qb --config /etc/qb-manager/config.yaml lib migrate --dry-run
+sudo systemctl stop qb-manager
+sudo qb --config /etc/qb-manager/config.yaml lib migrate
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 640 /etc/qb-manager/config.yaml
+sudo chown qb-manager:qb-manager /var/lib/qb-manager/libraries.yaml{,.lock}
+sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
+```
+
+The migration creates a `local-main` catalog entry from `paths.dest_dir`, writes the catalog named
+by `libraries.catalog_file`, saves the original main configuration as `config.yaml.v1.bak`, removes
+`dest_dir`, and atomically replaces the main file with v2. It does not move media, change qB paths,
+or activate archive. Existing durable archive jobs retain their fixed legacy destinations. All
+other `qb lib` mutations require v2. The explicit ownership commands keep the main config
+root-managed/group-readable while leaving the independent catalog writable by the service CLI.
+
+`migrate --dry-run` prints only the version/path summary and generated catalog. It deliberately
+omits the main configuration body so legacy inline API keys, passwords, or Telegram tokens cannot
+leak into terminal scrollback or captured logs. It does not write the config, catalog, or backup.
+
+For configurations older than version 1, generate a separate current file and copy values
+deliberately. The temporary aliases `daemon` → `runtime` and `notify` → `notifications` only make a
+safe observe-mode startup possible; they are not a complete activation migration.
 
 - Move every inline qB/Telegram secret to a credential file and rotate any previously committed
   value.
 - Add `config_version`, `instance`, `safety`, `archive`, `hooks`, and `organizer` explicitly.
-- An old `daemon.dry_run: false` does **not** activate v1; `safety.mode` still defaults to `observe`.
+- An old `daemon.dry_run: false` does **not** activate v2; `safety.mode` still defaults to `observe`.
 - Archive no longer follows implicit old behavior; set `archive.enabled` only after dry-run review.
 - Add the required tag to intended torrents before activation.
 - Replace legacy queue scripts with the atomic `on-finished.sh` inbox hook.
@@ -57,21 +91,161 @@ the 0.1 migration window but are not recommended. Secret values are never printe
 
 ## Paths and Docker mapping
 
-`paths.download_dir` and `paths.dest_dir` are manager-visible host/container paths. qB may return a
-different container path; translate the longest matching prefix with `path_map`:
+`paths.download_dir` is the manager-visible download root. Media destinations live in the separate
+library catalog. qB may return a different container path; translate the longest matching prefix
+with `path_map`:
 
 ```yaml
 paths:
   download_dir: /srv/qbittorrent/downloads
-  dest_dir: /srv/media/library
   path_map:
     - from: /downloads
       to: /srv/qbittorrent/downloads
+
+libraries:
+  catalog_file: /var/lib/qb-manager/libraries.yaml
 ```
 
 For a containerized manager, `to` should be the path inside the manager container. A destructive
 path must canonicalize to a strict child of `download_dir`; the root itself, a sibling prefix, and a
 symlink escape are rejected.
+
+## Media-library catalog and routing
+
+The catalog is separate from `config.yaml` so the CLI can atomically update routing while the main
+configuration stays read-only. The complete two-backend reference is
+[libraries.example.yaml](../libraries.example.yaml):
+
+```yaml
+catalog_version: 1
+revision: 1
+assignment_epoch: 0
+active_library: local-main
+
+libraries:
+  - id: local-main
+    name: Local media library
+    kind: local
+    root: /srv/media/local
+    enabled: true
+    archive_enabled: true
+    index_interval_secs: 1800
+
+  - id: cloud-main
+    name: Cloud media library
+    kind: rclone_mount
+    mount_path: /srv/rclone/cloud
+    remote_root: "cloud:Media"
+    rclone_config: /etc/rclone/rclone.conf
+    rclone_binary: /usr/bin/rclone
+    enabled: false
+    archive_enabled: false
+    index_interval_secs: 3600
+    transfers: 1
+    checkers: 2
+    multi_thread_streams: 1
+```
+
+Library IDs are stable lowercase slugs. Roots must be absolute, non-root paths that do not overlap
+`download_dir` or another library. `enabled` controls participation; `archive_enabled` permits new
+archive routing. The active library must have both enabled. The revision is increased by CLI
+updates; do not decrement or hand-edit it while the daemon or another CLI process is writing.
+
+The reference cloud entry is disabled so a fresh local-only installation does not depend on a
+placeholder mount. After its check succeeds, enable both roles explicitly:
+
+```bash
+qb lib check cloud-main
+qb lib edit cloud-main --archive-enabled true
+qb lib enable cloud-main
+```
+
+Manual catalog management is supported: stop the daemon, ensure no `qb lib` writer is running,
+edit the file, increment `revision`, and run `qb lib check` before restarting. The CLI is preferred
+for routine changes because it takes the catalog lock and performs an atomic replacement.
+
+The complete CLI surface is:
+
+```bash
+qb lib list [--json]
+qb lib show <id> [--json]
+qb lib add local <id> --path <absolute-path> [--name <name>] [--use]
+qb lib add rclone <id> --mount <absolute-path> --remote <remote:path> \
+  --rclone-config <rclone.conf> [--binary /usr/bin/rclone] [--name <name>] [--use]
+qb lib edit <id> [--name <name>] [--path <path>] [--remote <remote:path>] \
+  [--rclone-config <file>] [--binary <path>] [--transfers <count>] \
+  [--checkers <count>] [--multi-thread-streams <count>] [--index-interval-secs <seconds>] \
+  [--archive-enabled true|false]
+qb lib enable <id>
+qb lib disable <id>
+qb lib delete <id>                 # `remove` is an alias
+qb lib use <id> [--all]
+qb lib assign <id> <hash-or-unique-prefix>...
+qb lib unassign <hash-or-unique-prefix>...
+qb lib assignments [--json]
+qb lib check [<id>] [--write-test] [--json]
+qb lib refresh [<id>]
+qb lib migrate [--dry-run]
+```
+
+`qb library` is an alias for `qb lib`. `use <id>` changes the eventual destination of all current
+and future torrents that do not have an override. It preserves per-torrent assignments. `use
+<id> --all` changes the global target and atomically invalidates every existing override. `assign`
+accepts one or more live torrents by full hash or an unambiguous hash prefix. `unassign` uses the
+same selectors and can also resolve a persisted assignment after a torrent leaves qB.
+
+These commands never relocate a torrent's current download/seeding data. Routing is resolved when
+an archive is planned; after the torrent is detached from qB, the job's library, catalog revision,
+backend details, and destination are fixed for crash recovery. A selected library that is offline,
+read-only, or disabled causes the task to wait with its source retained. qb-manager never silently
+falls back to another library.
+
+`disable` and `delete` reject the active library and any library referenced by assignments or
+unfinished archive jobs. `delete` removes only catalog/cached metadata—it never deletes media.
+Changing a library path or remote is also rejected while unfinished jobs point to it.
+
+### rclone-mounted libraries
+
+An `rclone_mount` has two deliberately separate paths:
+
+- `mount_path` is an already-mounted filesystem used by media consumers and liveness checks;
+- `remote_root` is the `remote:path` used by the rclone CLI for archive writes.
+
+Search and duplicate indexing also use `rclone lsjson` against `remote_root`, after verifying that
+the configured mount is live. This avoids walking a slow FUSE tree while still refusing to treat a
+disconnected mount as a healthy library.
+
+`remote_root` must name a configured remote (for example `cloud:Media`). Inline rclone backends
+are rejected because their URL-like values can contain credentials that must not enter catalog,
+SQLite, logs, or Telegram.
+
+qb-manager does not mount or unmount FUSE. Manage the mount with systemd, Docker, or another
+supervisor and pass its mount/unmount events into a container with bind propagation. The rclone
+config must be readable by the service but should remain read-only and private.
+
+`mount_path` must expose `remote_root` (or its configured parent); the process can verify the
+FUSE type and remote connectivity, but it cannot prove that two independently configured paths
+refer to the same account.
+
+Cloud archive uses a conservative rclone worker. It uploads into a job-unique hidden staging path,
+verifies paths and lengths, creates a job-bound hidden claim in an empty final path, and copies the
+payload remote-to-remote while excluding both reserved markers. It then verifies the final payload
+and writes the completion marker last. A partial final is resumed only if its claim matches the
+same immutable job; a missing or different claim is treated as a conflict and the local source is
+retained. After a verified commit, staging cleanup first revalidates the job-bound staging marker
+and is otherwise best effort: a transient purge failure can leave a safe hidden duplicate and emits
+its path for operator cleanup without invalidating the final archive.
+
+The HDD default deliberately uses `rclone check --size-only`: the marker's payload-manifest
+SHA-256 hashes the canonical relative-path/length manifest, not the media bytes. A separate cleanup
+SHA-256 binds the captured source root and path identities; it is also not a media-content hash.
+The independent final proof is the layout plus file count and total bytes. This avoids a second
+full media read but cannot detect same-length content corruption in a pre-existing object. Cloud
+archive also omits empty directories and filesystem metadata. `transfers`, `checkers`, and
+`multi_thread_streams` default to `1`, `2`, and `1` for low-IO/two-core hosts.
+
+The remote CLI is the commit authority. A successful archive may appear through `mount_path` only
+after rclone's directory-cache interval; tune or refresh that host-managed mount separately.
 
 ## Scope and activation
 
@@ -109,8 +283,8 @@ runtime:
 
 - `sync_interval_secs`: incremental qB refresh and hook fallback cadence.
 - `poll_interval_secs`: full maintenance cadence.
-- `storage_profile`: HDD uses a 30-minute library-index reconciliation and 32-probe batch; SSD
-  uses five minutes and 128.
+- `storage_profile`: controls legacy/default reconciliation and probe batches; each v2 library can
+  set its own `index_interval_secs` (30 minutes local and 60 minutes rclone by default).
 - `disk_io_concurrency`: global HDD-heavy permits shared by indexing, probing, and archive.
 - `probe_concurrency`: concurrent ffprobe tasks within the disk limit.
 - `remux_concurrency`: concurrent files in one faststart tree. Keep `1` on rotational disks.
@@ -211,8 +385,12 @@ skip_small_files:
   enabled: false
 ```
 
-Both daemon paths are limited to managed tags. Duplicate checks index only the top-level library
-directory. The small-file feature sets qB file priority to zero; it does not delete local paths.
+Both daemon paths are limited to managed tags. Duplicate/search indexes contain top-level entries
+and are maintained separately for every enabled library. If a library is offline, its last complete
+snapshot remains available but is marked `stale`; an incomplete refresh is never interpreted as
+“no duplicate.” Use `qb lib refresh [<id>]`, `qb find ... --source library`, and the library sections
+of `qb status [--json]` to inspect freshness; `qb lib check` performs a live health check. The
+small-file feature sets qB file priority to zero; it does not delete paths.
 
 ## Dead torrents
 
@@ -249,9 +427,12 @@ notifications:
     archive_success: false
     codec_incompatible: true
     duplicate: true
+    library_health: true
   batch_dead_per_poll: true
   poll_error_threshold: 3
 ```
 
 In active mode, an empty `allowed_user_ids` list is rejected whenever destructive Telegram buttons
-could be shown. Use numeric Telegram user IDs, not usernames. All messages are escaped HTML.
+could be shown. Use numeric Telegram user IDs, not usernames. All messages explicitly use Telegram
+HTML parse mode, and every dynamic value is escaped. Library wait/recovery, remote verification
+failure, and archive completion use the same localized HTML-card layout.

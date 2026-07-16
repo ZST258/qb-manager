@@ -1,15 +1,79 @@
 use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+pub const LEGACY_LIBRARY_ID: &str = "legacy-local";
+pub const LEGACY_LIBRARY_KIND: &str = "local";
+pub const LEGACY_ROUTE_SOURCE: &str = "legacy";
+
+/// Durable archive transaction phases. The value stored in SQLite is part of the recovery
+/// protocol: retries must preserve it instead of collapsing execution into a generic error state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveJobState {
+    Planned,
+    Detaching,
+    Detached,
+    Optimized,
+    Committed,
+    Cleaning,
+    Completed,
+    Cancelled,
+    /// Read-only compatibility for v2 development builds that lost their execution phase.
+    /// These jobs are intentionally never selected for automatic recovery.
+    NeedsAttention,
+}
+
+impl ArchiveJobState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Detaching => "detaching",
+            Self::Detached => "detached",
+            Self::Optimized => "optimized",
+            Self::Committed => "committed",
+            Self::Cleaning => "cleaning",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::NeedsAttention => "needs_attention",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "planned" => Ok(Self::Planned),
+            "detaching" => Ok(Self::Detaching),
+            "detached" => Ok(Self::Detached),
+            "optimized" => Ok(Self::Optimized),
+            "committed" => Ok(Self::Committed),
+            "cleaning" => Ok(Self::Cleaning),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            "needs_attention" => Ok(Self::NeedsAttention),
+            other => bail!("unsupported archive job state {other:?}"),
+        }
+    }
+
+    fn may_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Planned, Self::Detaching | Self::Cancelled)
+                | (Self::Detaching, Self::Planned | Self::Detached)
+                | (Self::Detached, Self::Optimized | Self::Cancelled)
+                | (Self::Optimized, Self::Committed | Self::Cancelled)
+                | (Self::Committed, Self::Cleaning)
+                | (Self::Cleaning, Self::Completed)
+        )
+    }
+}
 
 #[derive(Debug)]
 pub struct InstanceLock {
@@ -94,6 +158,75 @@ pub struct ArchiveJobRecord {
     pub manifest_json: String,
     pub codec_ok: bool,
     pub last_error: Option<String>,
+    /// Stable media-library ID selected before qBittorrent is detached.
+    #[serde(default = "legacy_library_id")]
+    pub library_id: String,
+    /// Backend kind captured with the job so catalog edits cannot change recovery semantics.
+    #[serde(default = "legacy_library_kind")]
+    pub library_kind: String,
+    #[serde(default)]
+    pub catalog_revision: u64,
+    #[serde(default)]
+    pub catalog_digest: String,
+    /// `assignment`, `global`, or `legacy`.
+    #[serde(default = "legacy_route_source")]
+    pub route_source: String,
+    /// Backend-specific immutable settings required to recover an in-flight transaction.
+    #[serde(default = "empty_json_object")]
+    pub target_snapshot_json: String,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_attempt: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TorrentLibraryAssignment {
+    pub hash: String,
+    pub library_id: String,
+    pub assignment_epoch: u64,
+    pub name_snapshot: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Input used by the transactional batch assignment API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TorrentLibraryAssignmentUpsert {
+    pub hash: String,
+    pub library_id: String,
+    pub assignment_epoch: u64,
+    pub name_snapshot: Option<String>,
+}
+
+/// A cached top-level media-library entry. Paths are relative to the catalog root so a catalog
+/// move does not silently turn cached entries into paths for a different library.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryIndexEntry {
+    pub library_id: String,
+    pub normalized_code: String,
+    pub name: String,
+    pub relative_path: String,
+    pub entry_kind: String,
+    pub size_bytes: Option<i64>,
+    pub modified_at: Option<i64>,
+    pub indexed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibrarySnapshotStatus {
+    pub library_id: String,
+    pub health_state: String,
+    pub health_message: Option<String>,
+    /// Start of the current health episode. Repeated checks in the same state keep this stable;
+    /// `updated_at` records the most recent check.
+    pub health_checked_at: Option<i64>,
+    pub index_state: String,
+    pub index_message: Option<String>,
+    pub indexed_at: Option<i64>,
+    pub entry_count: u64,
+    pub snapshot_revision: u64,
+    pub updated_at: i64,
 }
 
 impl StateStore {
@@ -112,6 +245,22 @@ impl StateStore {
         )?;
         migrate(&mut conn)?;
         set_private_permissions(path)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Open an initialized database without migrations, WAL changes, or application writes.
+    /// Mutating methods must not be called on a read-only store.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open read-only SQLite state {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -548,12 +697,30 @@ impl StateStore {
     }
 
     pub fn create_archive_job(&self, job: &ArchiveJobRecord) -> Result<()> {
+        ArchiveJobState::parse(&job.state)?;
+        validate_library_id(&job.library_id)?;
+        if job.library_kind.is_empty() || job.route_source.is_empty() {
+            bail!("archive library kind and route source cannot be empty");
+        }
+        if !matches!(job.library_kind.as_str(), "local" | "rclone_mount") {
+            bail!("unsupported archive library kind {:?}", job.library_kind);
+        }
+        if job.next_attempt < 0 {
+            bail!("archive next_attempt cannot be negative");
+        }
+        serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
+            .context("archive target snapshot must be valid JSON")?;
+        let catalog_revision = i64::try_from(job.catalog_revision)
+            .context("archive catalog revision exceeds SQLite range")?;
         let now = now_unix();
         let conn = self.connection()?;
         conn.execute(
             "INSERT INTO archive_jobs
-             (id, hash, state, source, destination, staging, manifest_json, codec_ok, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             (id, hash, state, source, destination, staging, manifest_json, codec_ok,
+              library_id, library_kind, catalog_revision, catalog_digest, route_source,
+              target_snapshot_json, attempts, next_attempt, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?17)
              ON CONFLICT(hash) DO NOTHING",
             params![
                 job.id,
@@ -564,6 +731,14 @@ impl StateStore {
                 job.staging,
                 job.manifest_json,
                 i64::from(job.codec_ok),
+                job.library_id,
+                job.library_kind,
+                catalog_revision,
+                job.catalog_digest,
+                job.route_source,
+                job.target_snapshot_json,
+                i64::from(job.attempts),
+                job.next_attempt,
                 now
             ],
         )?;
@@ -573,37 +748,184 @@ impl StateStore {
     pub fn archive_job(&self, hash: &str) -> Result<Option<ArchiveJobRecord>> {
         let conn = self.connection()?;
         conn.query_row(
-            "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok, last_error
+            "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
+                    last_error, library_id, library_kind, catalog_revision, catalog_digest,
+                    route_source, target_snapshot_json, attempts, next_attempt
              FROM archive_jobs WHERE hash=?1",
             params![hash],
-            |row| {
-                Ok(ArchiveJobRecord {
-                    id: row.get(0)?,
-                    hash: row.get(1)?,
-                    state: row.get(2)?,
-                    source: row.get(3)?,
-                    destination: row.get(4)?,
-                    staging: row.get(5)?,
-                    manifest_json: row.get(6)?,
-                    codec_ok: row.get::<_, i64>(7)? != 0,
-                    last_error: row.get(8)?,
-                })
-            },
+            archive_job_from_row,
         )
         .optional()
         .context("read archive job")
     }
 
-    pub fn update_archive_state(&self, hash: &str, state: &str, error: Option<&str>) -> Result<()> {
+    /// Advance a durable archive phase using a legal compare-and-swap transition. Successful
+    /// phase progress clears the prior phase's retry budget and error.
+    pub fn transition_archive_state(
+        &self,
+        hash: &str,
+        expected: ArchiveJobState,
+        next: ArchiveJobState,
+    ) -> Result<bool> {
+        if !expected.may_transition_to(next) {
+            bail!(
+                "illegal archive state transition {} -> {}",
+                expected.as_str(),
+                next.as_str()
+            );
+        }
+        if expected == ArchiveJobState::Planned && next == ArchiveJobState::Detaching {
+            bail!("planned -> detaching requires an atomic archive route claim");
+        }
         let conn = self.connection()?;
-        conn.execute(
-            "UPDATE archive_jobs SET state=?2, last_error=?3, updated_at=?4 WHERE hash=?1",
+        let changed = conn.execute(
+            "UPDATE archive_jobs
+             SET state=?3, attempts=0, next_attempt=0, last_error=NULL, updated_at=?4
+             WHERE hash=?1 AND state=?2",
+            params![hash, expected.as_str(), next.as_str(), now_unix()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically acquire the sole right to invoke qBittorrent's delete-without-files API.
+    /// The catalog is separately held under a shared lock by the caller; this immediate SQLite
+    /// transaction closes the assignment/claim race.
+    pub fn claim_archive_detach(
+        &self,
+        hash: &str,
+        expected_library_id: &str,
+        expected_catalog_digest: &str,
+        expected_route_source: &str,
+        current_assignment_epoch: u64,
+    ) -> Result<bool> {
+        validate_library_id(expected_library_id)?;
+        let hash = normalize_full_torrent_hash(hash)?;
+        let current_assignment_epoch = i64::try_from(current_assignment_epoch)
+            .context("assignment epoch exceeds SQLite range")?;
+        if !matches!(expected_route_source, "assignment" | "global" | "legacy") {
+            bail!("unsupported archive route source {expected_route_source:?}");
+        }
+
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let route_matches = match expected_route_source {
+            "assignment" => tx
+                .query_row(
+                    "SELECT library_id FROM torrent_library_assignments
+                     WHERE hash=?1 AND assignment_epoch >= ?2",
+                    params![hash, current_assignment_epoch],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|library_id| library_id == expected_library_id),
+            "global" => tx
+                .query_row(
+                    "SELECT 1 FROM torrent_library_assignments
+                     WHERE hash=?1 AND assignment_epoch >= ?2",
+                    params![hash, current_assignment_epoch],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_none(),
+            "legacy" => true,
+            _ => unreachable!(),
+        };
+        let changed = if route_matches {
+            tx.execute(
+                "UPDATE archive_jobs
+                 SET state='detaching', attempts=0, next_attempt=0, last_error=NULL, updated_at=?5
+                 WHERE hash=?1 AND state='planned' AND library_id=?2
+                   AND catalog_digest=?3 AND route_source=?4",
+                params![
+                    hash,
+                    expected_library_id,
+                    expected_catalog_digest,
+                    expected_route_source,
+                    now
+                ],
+            )? == 1
+        } else {
+            false
+        };
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn update_archive_target_snapshot_if_state(
+        &self,
+        hash: &str,
+        expected: ArchiveJobState,
+        snapshot_json: &str,
+    ) -> Result<bool> {
+        if expected != ArchiveJobState::Optimized {
+            bail!("archive target snapshot can only be extended during optimized phase");
+        }
+        serde_json::from_str::<serde_json::Value>(snapshot_json)
+            .context("archive target snapshot must be valid JSON")?;
+        let conn = self.connection()?;
+        let changed = conn.execute(
+            "UPDATE archive_jobs SET target_snapshot_json=?3, updated_at=?4
+             WHERE hash=?1 AND state=?2",
+            params![hash, expected.as_str(), snapshot_json, now_unix()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Retarget a job only while qBittorrent is still attached and no filesystem phase started.
+    pub fn replan_archive_job(&self, job: &ArchiveJobRecord) -> Result<bool> {
+        validate_library_id(&job.library_id)?;
+        serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
+            .context("archive target snapshot must be valid JSON")?;
+        let revision = i64::try_from(job.catalog_revision)
+            .context("archive catalog revision exceeds SQLite range")?;
+        let conn = self.connection()?;
+        let changed = conn.execute(
+            "UPDATE archive_jobs SET destination=?2, staging=?3, library_id=?4,
+                    library_kind=?5, catalog_revision=?6, catalog_digest=?7,
+                    route_source=?8, target_snapshot_json=?9, updated_at=?10
+             WHERE hash=?1 AND state='planned'",
             params![
-                hash,
-                state,
-                error.map(|value| truncate(value, 2000)),
+                job.hash,
+                job.destination,
+                job.staging,
+                job.library_id,
+                job.library_kind,
+                revision,
+                job.catalog_digest,
+                job.route_source,
+                job.target_snapshot_json,
                 now_unix()
             ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Schedule a retry without losing the immutable backend snapshot captured by the job.
+    pub fn schedule_archive_retry(&self, hash: &str, error: &str, delay_secs: i64) -> Result<bool> {
+        let now = now_unix();
+        let conn = self.connection()?;
+        let changed = conn.execute(
+            "UPDATE archive_jobs
+             SET attempts=attempts+1, next_attempt=?2, last_error=?3, updated_at=?4
+             WHERE hash=?1 AND state IN
+               ('planned', 'detaching', 'detached', 'optimized', 'committed', 'cleaning')",
+            params![
+                hash,
+                now.saturating_add(delay_secs.max(0)),
+                truncate(error, 2000),
+                now
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn reset_archive_retry(&self, hash: &str) -> Result<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            "UPDATE archive_jobs
+             SET attempts=0, next_attempt=0, last_error=NULL, updated_at=?2 WHERE hash=?1",
+            params![hash, now_unix()],
         )?;
         Ok(())
     }
@@ -611,35 +933,554 @@ impl StateStore {
     pub fn pending_archive_jobs(&self) -> Result<Vec<ArchiveJobRecord>> {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok, last_error
+            "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
+                    last_error, library_id, library_kind, catalog_revision, catalog_digest,
+                    route_source, target_snapshot_json, attempts, next_attempt
              FROM archive_jobs WHERE state NOT IN ('completed', 'cancelled') ORDER BY created_at",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ArchiveJobRecord {
-                id: row.get(0)?,
-                hash: row.get(1)?,
-                state: row.get(2)?,
-                source: row.get(3)?,
-                destination: row.get(4)?,
-                staging: row.get(5)?,
-                manifest_json: row.get(6)?,
-                codec_ok: row.get::<_, i64>(7)? != 0,
-                last_error: row.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map([], archive_job_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("read archive jobs")
+    }
+
+    /// Jobs eligible for retry now. `pending_archive_jobs` intentionally continues to include
+    /// delayed jobs for operator status and backward-compatible reconciliation.
+    pub fn ready_archive_jobs(&self) -> Result<Vec<ArchiveJobRecord>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
+                    last_error, library_id, library_kind, catalog_revision, catalog_digest,
+                    route_source, target_snapshot_json, attempts, next_attempt
+             FROM archive_jobs
+             WHERE state IN
+               ('planned', 'detaching', 'detached', 'optimized', 'committed', 'cleaning')
+               AND next_attempt <= ?1
+             ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![now_unix()], archive_job_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read ready archive jobs")
     }
 
     /// Stop automatic reconciliation without touching qBittorrent or any filesystem path.
     pub fn cancel_archive_job(&self, hash: &str) -> Result<bool> {
         let conn = self.connection()?;
         let changed = conn.execute(
-            "UPDATE archive_jobs SET state='cancelled', updated_at=?2
-             WHERE hash=?1 AND state NOT IN ('completed', 'cancelled')",
+            "UPDATE archive_jobs
+             SET state='cancelled', attempts=0, next_attempt=0, last_error=NULL, updated_at=?2
+             WHERE hash=?1 AND state IN ('planned', 'detached', 'optimized')",
             params![hash, now_unix()],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn set_torrent_library_assignment(
+        &self,
+        hash: &str,
+        library_id: &str,
+        assignment_epoch: u64,
+        name_snapshot: Option<&str>,
+    ) -> Result<()> {
+        let assignment = TorrentLibraryAssignmentUpsert {
+            hash: hash.to_string(),
+            library_id: library_id.to_string(),
+            assignment_epoch,
+            name_snapshot: name_snapshot.map(str::to_string),
+        };
+        self.set_torrent_library_assignments(std::slice::from_ref(&assignment))?;
+        Ok(())
+    }
+
+    /// Set a group of torrent routes in one transaction. Every hash is validated before the
+    /// transaction starts, so a malformed prefix cannot leave a partially updated assignment.
+    pub fn set_torrent_library_assignments(
+        &self,
+        assignments: &[TorrentLibraryAssignmentUpsert],
+    ) -> Result<usize> {
+        let normalized = assignments
+            .iter()
+            .map(|assignment| {
+                validate_library_id(&assignment.library_id)?;
+                let epoch = i64::try_from(assignment.assignment_epoch)
+                    .context("assignment epoch exceeds SQLite range")?;
+                Ok((
+                    normalize_full_torrent_hash(&assignment.hash)?,
+                    epoch,
+                    assignment,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (hash, epoch, assignment) in &normalized {
+            ensure_archive_target_mutable(&tx, hash)?;
+            tx.execute(
+                "INSERT INTO torrent_library_assignments
+                 (hash, library_id, assignment_epoch, name_snapshot, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(hash) DO UPDATE SET
+                   library_id=excluded.library_id,
+                   assignment_epoch=excluded.assignment_epoch,
+                   name_snapshot=excluded.name_snapshot,
+                   updated_at=excluded.updated_at",
+                params![
+                    hash,
+                    assignment.library_id,
+                    epoch,
+                    assignment.name_snapshot,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(normalized.len())
+    }
+
+    pub fn torrent_library_assignment(
+        &self,
+        hash: &str,
+    ) -> Result<Option<TorrentLibraryAssignment>> {
+        self.torrent_library_assignment_at_epoch(hash, 0)
+    }
+
+    /// Return an assignment only when it belongs to the current (or a future) global epoch.
+    /// Incrementing the catalog epoch therefore invalidates all old exceptions atomically.
+    pub fn torrent_library_assignment_at_epoch(
+        &self,
+        hash: &str,
+        current_epoch: u64,
+    ) -> Result<Option<TorrentLibraryAssignment>> {
+        let hash = normalize_full_torrent_hash(hash)?;
+        let current_epoch =
+            i64::try_from(current_epoch).context("assignment epoch exceeds SQLite range")?;
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT hash, library_id, assignment_epoch, name_snapshot, created_at, updated_at
+             FROM torrent_library_assignments
+             WHERE hash=?1 AND assignment_epoch >= ?2",
+            params![hash, current_epoch],
+            torrent_library_assignment_from_row,
+        )
+        .optional()
+        .context("read torrent library assignment")
+    }
+
+    pub fn remove_torrent_library_assignment(&self, hash: &str) -> Result<bool> {
+        let hashes = [hash.to_string()];
+        Ok(self.remove_torrent_library_assignments(&hashes)? == 1)
+    }
+
+    /// Remove a group of routes atomically, but only while every corresponding archive target is
+    /// still mutable. The immediate transaction serializes this check with detach claims.
+    pub fn remove_torrent_library_assignments(&self, hashes: &[String]) -> Result<usize> {
+        let normalized = hashes
+            .iter()
+            .map(|hash| normalize_full_torrent_hash(hash))
+            .collect::<Result<Vec<_>>>()?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for hash in &normalized {
+            ensure_archive_target_mutable(&tx, hash)?;
+            if tx
+                .query_row(
+                    "SELECT 1 FROM torrent_library_assignments WHERE hash=?1",
+                    params![hash],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_none()
+            {
+                bail!("torrent has no assignment: {hash}");
+            }
+        }
+        let mut removed = 0;
+        for hash in &normalized {
+            removed += tx.execute(
+                "DELETE FROM torrent_library_assignments WHERE hash=?1",
+                params![hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn list_torrent_library_assignments(&self) -> Result<Vec<TorrentLibraryAssignment>> {
+        self.list_torrent_library_assignments_at_epoch(0)
+    }
+
+    pub fn list_torrent_library_assignments_at_epoch(
+        &self,
+        current_epoch: u64,
+    ) -> Result<Vec<TorrentLibraryAssignment>> {
+        let current_epoch =
+            i64::try_from(current_epoch).context("assignment epoch exceeds SQLite range")?;
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT hash, library_id, assignment_epoch, name_snapshot, created_at, updated_at
+             FROM torrent_library_assignments WHERE assignment_epoch >= ?1
+             ORDER BY updated_at DESC, hash",
+        )?;
+        let rows = stmt.query_map(params![current_epoch], torrent_library_assignment_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list torrent library assignments")
+    }
+
+    pub fn prune_torrent_library_assignments_before(&self, current_epoch: u64) -> Result<u64> {
+        let current_epoch =
+            i64::try_from(current_epoch).context("assignment epoch exceeds SQLite range")?;
+        let conn = self.connection()?;
+        let removed = conn.execute(
+            "DELETE FROM torrent_library_assignments WHERE assignment_epoch < ?1",
+            params![current_epoch],
+        )?;
+        Ok(removed as u64)
+    }
+
+    /// Replace one library's index without ever exposing a partially scanned snapshot.
+    pub fn replace_library_index(
+        &self,
+        library_id: &str,
+        entries: &[LibraryIndexEntry],
+    ) -> Result<LibrarySnapshotStatus> {
+        validate_library_id(library_id)?;
+        for entry in entries {
+            validate_library_index_entry(library_id, entry)?;
+        }
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM library_index_entries WHERE library_id=?1",
+            params![library_id],
+        )?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO library_index_entries
+                 (library_id, normalized_code, name, search_name, relative_path, entry_kind,
+                  size_bytes, modified_at, indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for entry in entries {
+                insert.execute(params![
+                    library_id,
+                    normalize_search_text(&entry.normalized_code),
+                    entry.name,
+                    normalize_search_text(&entry.name),
+                    entry.relative_path,
+                    entry.entry_kind,
+                    entry.size_bytes,
+                    entry.modified_at,
+                    now
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO library_snapshot_status
+             (library_id, health_state, index_state, indexed_at, entry_count,
+              snapshot_revision, updated_at)
+             VALUES (?1, 'unknown', 'fresh', ?2, ?3, 1, ?2)
+             ON CONFLICT(library_id) DO UPDATE SET
+               index_state='fresh', index_message=NULL, indexed_at=excluded.indexed_at,
+               entry_count=excluded.entry_count,
+               snapshot_revision=library_snapshot_status.snapshot_revision+1,
+               updated_at=excluded.updated_at",
+            params![library_id, now, entries.len() as i64],
+        )?;
+        let status = query_library_snapshot_status(&tx, library_id)?
+            .context("library status missing after index replacement")?;
+        tx.commit()?;
+        Ok(status)
+    }
+
+    /// Incrementally add or update an entry known to exist (for example after a successful
+    /// archive). This does not mark a previously stale full snapshot as fresh.
+    pub fn upsert_library_index_entry(&self, entry: &LibraryIndexEntry) -> Result<()> {
+        validate_library_id(&entry.library_id)?;
+        validate_library_index_entry(&entry.library_id, entry)?;
+        let now = now_unix();
+        let indexed_at = if entry.indexed_at > 0 {
+            entry.indexed_at
+        } else {
+            now
+        };
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO library_index_entries
+             (library_id, normalized_code, name, search_name, relative_path, entry_kind,
+              size_bytes, modified_at, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(library_id, relative_path) DO UPDATE SET
+               normalized_code=excluded.normalized_code, name=excluded.name,
+               search_name=excluded.search_name, entry_kind=excluded.entry_kind,
+               size_bytes=excluded.size_bytes, modified_at=excluded.modified_at,
+               indexed_at=excluded.indexed_at",
+            params![
+                entry.library_id,
+                normalize_search_text(&entry.normalized_code),
+                entry.name,
+                normalize_search_text(&entry.name),
+                entry.relative_path,
+                entry.entry_kind,
+                entry.size_bytes,
+                entry.modified_at,
+                indexed_at
+            ],
+        )?;
+        let entry_count = tx.query_row(
+            "SELECT COUNT(*) FROM library_index_entries WHERE library_id=?1",
+            params![entry.library_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        tx.execute(
+            "INSERT INTO library_snapshot_status
+             (library_id, health_state, index_state, indexed_at, entry_count,
+              snapshot_revision, updated_at)
+             VALUES (?1, 'unknown', 'partial', ?2, ?3, 1, ?4)
+             ON CONFLICT(library_id) DO UPDATE SET
+               entry_count=excluded.entry_count,
+               snapshot_revision=library_snapshot_status.snapshot_revision+1,
+               updated_at=excluded.updated_at",
+            params![entry.library_id, indexed_at, entry_count, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_library_index(&self, library_id: &str) -> Result<Vec<LibraryIndexEntry>> {
+        validate_library_id(library_id)?;
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT library_id, normalized_code, name, relative_path, entry_kind,
+                    size_bytes, modified_at, indexed_at
+             FROM library_index_entries WHERE library_id=?1
+             ORDER BY normalized_code, name, relative_path",
+        )?;
+        let rows = stmt.query_map(params![library_id], library_index_entry_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list library index")
+    }
+
+    /// Search all libraries, or one selected library, using cached data only.
+    pub fn query_library_index(
+        &self,
+        library_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<LibraryIndexEntry>> {
+        if let Some(library_id) = library_id {
+            validate_library_id(library_id)?;
+        }
+        let query = normalize_search_text(query);
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection()?;
+        let sql_with_library =
+            "SELECT library_id, normalized_code, name, relative_path, entry_kind,
+                    size_bytes, modified_at, indexed_at
+             FROM library_index_entries
+             WHERE library_id=?1
+               AND (instr(normalized_code, ?2) > 0 OR instr(search_name, ?2) > 0)
+             ORDER BY CASE WHEN normalized_code=?2 THEN 0
+                           WHEN instr(normalized_code, ?2)=1 THEN 1 ELSE 2 END,
+                      normalized_code, name, relative_path LIMIT ?3";
+        let sql_all = "SELECT library_id, normalized_code, name, relative_path, entry_kind,
+                    size_bytes, modified_at, indexed_at
+             FROM library_index_entries
+             WHERE instr(normalized_code, ?1) > 0 OR instr(search_name, ?1) > 0
+             ORDER BY CASE WHEN normalized_code=?1 THEN 0
+                           WHEN instr(normalized_code, ?1)=1 THEN 1 ELSE 2 END,
+                      normalized_code, library_id, name, relative_path LIMIT ?2";
+        let rows = if let Some(library_id) = library_id {
+            let mut stmt = conn.prepare(sql_with_library)?;
+            let mapped = stmt.query_map(
+                params![library_id, query, limit as i64],
+                library_index_entry_from_row,
+            )?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("query selected library index")?
+        } else {
+            let mut stmt = conn.prepare(sql_all)?;
+            let mapped =
+                stmt.query_map(params![query, limit as i64], library_index_entry_from_row)?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("query library indexes")?
+        };
+        Ok(rows)
+    }
+
+    pub fn library_index_entries_by_code(
+        &self,
+        normalized_code: &str,
+    ) -> Result<Vec<LibraryIndexEntry>> {
+        let normalized_code = normalize_search_text(normalized_code);
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT library_id, normalized_code, name, relative_path, entry_kind,
+                    size_bytes, modified_at, indexed_at
+             FROM library_index_entries WHERE normalized_code=?1
+             ORDER BY library_id, name, relative_path",
+        )?;
+        let rows = stmt.query_map(params![normalized_code], library_index_entry_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("query library index by code")
+    }
+
+    pub fn set_library_snapshot_status(&self, status: &LibrarySnapshotStatus) -> Result<()> {
+        validate_library_id(&status.library_id)?;
+        if status.health_state.is_empty() || status.index_state.is_empty() {
+            bail!("library health and index state cannot be empty");
+        }
+        let updated_at = if status.updated_at > 0 {
+            status.updated_at
+        } else {
+            now_unix()
+        };
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO library_snapshot_status
+             (library_id, health_state, health_message, health_checked_at, index_state,
+              index_message, indexed_at, entry_count, snapshot_revision, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(library_id) DO UPDATE SET
+               health_state=excluded.health_state,
+               health_message=excluded.health_message,
+               health_checked_at=excluded.health_checked_at,
+               index_state=excluded.index_state,
+               index_message=excluded.index_message,
+               indexed_at=excluded.indexed_at,
+               entry_count=excluded.entry_count,
+               snapshot_revision=excluded.snapshot_revision,
+               updated_at=excluded.updated_at",
+            params![
+                status.library_id,
+                status.health_state,
+                status.health_message,
+                status.health_checked_at,
+                status.index_state,
+                status.index_message,
+                status.indexed_at,
+                i64::try_from(status.entry_count)
+                    .context("library entry count exceeds SQLite range")?,
+                i64::try_from(status.snapshot_revision)
+                    .context("library snapshot revision exceeds SQLite range")?,
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_library_health_status(
+        &self,
+        library_id: &str,
+        health_state: &str,
+        message: Option<&str>,
+    ) -> Result<()> {
+        validate_library_id(library_id)?;
+        if health_state.is_empty() {
+            bail!("library health state cannot be empty");
+        }
+        let now = now_unix();
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO library_snapshot_status
+             (library_id, health_state, health_message, health_checked_at, index_state,
+              entry_count, snapshot_revision, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'never', 0, 0, ?4)
+             ON CONFLICT(library_id) DO UPDATE SET
+               health_state=excluded.health_state,
+               health_message=excluded.health_message,
+               health_checked_at=CASE
+                 WHEN library_snapshot_status.health_state=excluded.health_state
+                   THEN COALESCE(
+                     library_snapshot_status.health_checked_at,
+                     excluded.health_checked_at
+                   )
+                 ELSE excluded.health_checked_at
+               END,
+               updated_at=excluded.updated_at",
+            params![
+                library_id,
+                health_state,
+                message.map(|v| truncate(v, 2000)),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_library_index_status(
+        &self,
+        library_id: &str,
+        index_state: &str,
+        message: Option<&str>,
+    ) -> Result<()> {
+        validate_library_id(library_id)?;
+        if index_state.is_empty() {
+            bail!("library index state cannot be empty");
+        }
+        let now = now_unix();
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO library_snapshot_status
+             (library_id, health_state, index_state, index_message, entry_count,
+              snapshot_revision, updated_at)
+             VALUES (?1, 'unknown', ?2, ?3, 0, 0, ?4)
+             ON CONFLICT(library_id) DO UPDATE SET
+               index_state=excluded.index_state,
+               index_message=excluded.index_message,
+               updated_at=excluded.updated_at",
+            params![
+                library_id,
+                index_state,
+                message.map(|v| truncate(v, 2000)),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn library_snapshot_status(
+        &self,
+        library_id: &str,
+    ) -> Result<Option<LibrarySnapshotStatus>> {
+        validate_library_id(library_id)?;
+        let conn = self.connection()?;
+        query_library_snapshot_status(&conn, library_id)
+    }
+
+    pub fn list_library_snapshot_statuses(&self) -> Result<Vec<LibrarySnapshotStatus>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT library_id, health_state, health_message, health_checked_at,
+                    index_state, index_message, indexed_at, entry_count,
+                    snapshot_revision, updated_at
+             FROM library_snapshot_status ORDER BY library_id",
+        )?;
+        let rows = stmt.query_map([], library_snapshot_status_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("list library snapshot statuses")
+    }
+
+    /// Remove cached metadata only; this never touches a media path or remote object.
+    pub fn remove_library_cached_state(&self, library_id: &str) -> Result<()> {
+        validate_library_id(library_id)?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM library_index_entries WHERE library_id=?1",
+            params![library_id],
+        )?;
+        tx.execute(
+            "DELETE FROM library_snapshot_status WHERE library_id=?1",
+            params![library_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn counts(&self) -> Result<(u64, u64, u64)> {
@@ -704,8 +1545,23 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS metadata (
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS hook_events (
+         );",
+    )?;
+    let current = tx
+        .query_row(
+            "SELECT value FROM metadata WHERE key='schema_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    if current > SCHEMA_VERSION {
+        bail!("state schema version {current} is newer than supported {SCHEMA_VERSION}");
+    }
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hook_events (
            id TEXT PRIMARY KEY,
            event_type TEXT NOT NULL,
            hash TEXT NOT NULL,
@@ -765,6 +1621,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
            manifest_json TEXT NOT NULL,
            codec_ok INTEGER NOT NULL,
            last_error TEXT,
+           library_id TEXT NOT NULL DEFAULT 'legacy-local',
+           library_kind TEXT NOT NULL DEFAULT 'local',
+           catalog_revision INTEGER NOT NULL DEFAULT 0,
+           catalog_digest TEXT NOT NULL DEFAULT '',
+           route_source TEXT NOT NULL DEFAULT 'legacy',
+           target_snapshot_json TEXT NOT NULL DEFAULT '{}',
+           attempts INTEGER NOT NULL DEFAULT 0,
+           next_attempt INTEGER NOT NULL DEFAULT 0,
            created_at INTEGER NOT NULL,
            updated_at INTEGER NOT NULL
          );
@@ -776,18 +1640,100 @@ fn migrate(conn: &mut Connection) -> Result<()> {
            created_at INTEGER NOT NULL
          );",
     )?;
-    let current = tx
-        .query_row(
-            "SELECT value FROM metadata WHERE key='schema_version'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(0);
-    if current > SCHEMA_VERSION {
-        bail!("state schema version {current} is newer than supported {SCHEMA_VERSION}");
-    }
+
+    // CREATE TABLE IF NOT EXISTS does not add columns. Inspect every column so upgrades are also
+    // safe after an interrupted/manual partial migration, independent of the version marker.
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "library_id",
+        "library_id TEXT NOT NULL DEFAULT 'legacy-local'",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "library_kind",
+        "library_kind TEXT NOT NULL DEFAULT 'local'",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "catalog_revision",
+        "catalog_revision INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "catalog_digest",
+        "catalog_digest TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "route_source",
+        "route_source TEXT NOT NULL DEFAULT 'legacy'",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "target_snapshot_json",
+        "target_snapshot_json TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "attempts",
+        "attempts INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "next_attempt",
+        "next_attempt INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS archive_jobs_ready
+           ON archive_jobs(state, next_attempt, created_at);
+         CREATE TABLE IF NOT EXISTS torrent_library_assignments (
+           hash TEXT PRIMARY KEY,
+           library_id TEXT NOT NULL,
+           assignment_epoch INTEGER NOT NULL,
+           name_snapshot TEXT,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS torrent_library_assignments_library
+           ON torrent_library_assignments(library_id, assignment_epoch, updated_at);
+         CREATE TABLE IF NOT EXISTS library_index_entries (
+           library_id TEXT NOT NULL,
+           normalized_code TEXT NOT NULL,
+           name TEXT NOT NULL,
+           search_name TEXT NOT NULL,
+           relative_path TEXT NOT NULL,
+           entry_kind TEXT NOT NULL,
+           size_bytes INTEGER,
+           modified_at INTEGER,
+           indexed_at INTEGER NOT NULL,
+           PRIMARY KEY(library_id, relative_path)
+         );
+         CREATE INDEX IF NOT EXISTS library_index_code
+           ON library_index_entries(normalized_code, library_id);
+         CREATE INDEX IF NOT EXISTS library_index_name
+           ON library_index_entries(library_id, search_name);
+         CREATE TABLE IF NOT EXISTS library_snapshot_status (
+           library_id TEXT PRIMARY KEY,
+           health_state TEXT NOT NULL DEFAULT 'unknown',
+           health_message TEXT,
+           health_checked_at INTEGER,
+           index_state TEXT NOT NULL DEFAULT 'never',
+           index_message TEXT,
+           indexed_at INTEGER,
+           entry_count INTEGER NOT NULL DEFAULT 0,
+           snapshot_revision INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL
+         );",
+    )?;
     tx.execute(
         "INSERT INTO metadata(key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -795,6 +1741,200 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut exists = false;
+        for name in names {
+            if name? == column {
+                exists = true;
+                break;
+            }
+        }
+        exists
+    };
+    if exists {
+        return Ok(());
+    }
+    // All callers use compile-time identifiers and definitions above; no user input reaches SQL.
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {definition};"))
+        .with_context(|| format!("add state column {table}.{column}"))?;
+    Ok(())
+}
+
+fn archive_job_from_row(row: &Row<'_>) -> rusqlite::Result<ArchiveJobRecord> {
+    let catalog_revision = row.get::<_, i64>(11)?;
+    let attempts = row.get::<_, i64>(15)?;
+    Ok(ArchiveJobRecord {
+        id: row.get(0)?,
+        hash: row.get(1)?,
+        state: row.get(2)?,
+        source: row.get(3)?,
+        destination: row.get(4)?,
+        staging: row.get(5)?,
+        manifest_json: row.get(6)?,
+        codec_ok: row.get::<_, i64>(7)? != 0,
+        last_error: row.get(8)?,
+        library_id: row.get(9)?,
+        library_kind: row.get(10)?,
+        catalog_revision: u64::try_from(catalog_revision).unwrap_or(0),
+        catalog_digest: row.get(12)?,
+        route_source: row.get(13)?,
+        target_snapshot_json: row.get(14)?,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        next_attempt: row.get(16)?,
+    })
+}
+
+fn ensure_archive_target_mutable(conn: &Connection, hash: &str) -> Result<()> {
+    let state = conn
+        .query_row(
+            "SELECT state FROM archive_jobs WHERE hash=?1",
+            params![hash],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(state) = state {
+        if state != ArchiveJobState::Planned.as_str() {
+            bail!("torrent {hash} already entered archive state {state}; its target is immutable");
+        }
+    }
+    Ok(())
+}
+
+fn torrent_library_assignment_from_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<TorrentLibraryAssignment> {
+    let assignment_epoch = row.get::<_, i64>(2)?;
+    Ok(TorrentLibraryAssignment {
+        hash: row.get(0)?,
+        library_id: row.get(1)?,
+        assignment_epoch: u64::try_from(assignment_epoch).unwrap_or(0),
+        name_snapshot: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+fn library_index_entry_from_row(row: &Row<'_>) -> rusqlite::Result<LibraryIndexEntry> {
+    Ok(LibraryIndexEntry {
+        library_id: row.get(0)?,
+        normalized_code: row.get(1)?,
+        name: row.get(2)?,
+        relative_path: row.get(3)?,
+        entry_kind: row.get(4)?,
+        size_bytes: row.get(5)?,
+        modified_at: row.get(6)?,
+        indexed_at: row.get(7)?,
+    })
+}
+
+fn library_snapshot_status_from_row(row: &Row<'_>) -> rusqlite::Result<LibrarySnapshotStatus> {
+    let entry_count = row.get::<_, i64>(7)?;
+    let snapshot_revision = row.get::<_, i64>(8)?;
+    Ok(LibrarySnapshotStatus {
+        library_id: row.get(0)?,
+        health_state: row.get(1)?,
+        health_message: row.get(2)?,
+        health_checked_at: row.get(3)?,
+        index_state: row.get(4)?,
+        index_message: row.get(5)?,
+        indexed_at: row.get(6)?,
+        entry_count: u64::try_from(entry_count).unwrap_or(0),
+        snapshot_revision: u64::try_from(snapshot_revision).unwrap_or(0),
+        updated_at: row.get(9)?,
+    })
+}
+
+fn query_library_snapshot_status(
+    conn: &Connection,
+    library_id: &str,
+) -> Result<Option<LibrarySnapshotStatus>> {
+    conn.query_row(
+        "SELECT library_id, health_state, health_message, health_checked_at,
+                index_state, index_message, indexed_at, entry_count,
+                snapshot_revision, updated_at
+         FROM library_snapshot_status WHERE library_id=?1",
+        params![library_id],
+        library_snapshot_status_from_row,
+    )
+    .optional()
+    .context("read library snapshot status")
+}
+
+fn normalize_full_torrent_hash(hash: &str) -> Result<String> {
+    let hash = hash.trim();
+    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("torrent assignment requires a full 40- or 64-character hexadecimal hash");
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+fn validate_library_id(library_id: &str) -> Result<()> {
+    if library_id.is_empty()
+        || library_id.len() > 64
+        || !library_id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+    {
+        bail!("invalid library ID {library_id:?}");
+    }
+    Ok(())
+}
+
+fn validate_library_index_entry(library_id: &str, entry: &LibraryIndexEntry) -> Result<()> {
+    if entry.library_id != library_id {
+        bail!(
+            "index entry library {:?} does not match replacement library {:?}",
+            entry.library_id,
+            library_id
+        );
+    }
+    let path = Path::new(&entry.relative_path);
+    if entry.relative_path.is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        bail!("library index path must be a safe relative path");
+    }
+    if entry.name.is_empty() || entry.entry_kind.is_empty() {
+        bail!("library index entry name and kind cannot be empty");
+    }
+    if entry.size_bytes.is_some_and(|size| size < 0) {
+        bail!("library index entry size cannot be negative");
+    }
+    Ok(())
+}
+
+fn normalize_search_text(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
+fn legacy_library_id() -> String {
+    LEGACY_LIBRARY_ID.to_string()
+}
+
+fn legacy_library_kind() -> String {
+    LEGACY_LIBRARY_KIND.to_string()
+}
+
+fn legacy_route_source() -> String {
+    LEGACY_ROUTE_SOURCE.to_string()
+}
+
+fn empty_json_object() -> String {
+    "{}".to_string()
 }
 
 fn now_unix() -> i64 {
@@ -823,6 +1963,28 @@ fn set_private_permissions(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archive_job(hash: &str, state: ArchiveJobState) -> ArchiveJobRecord {
+        ArchiveJobRecord {
+            id: format!("job-{}", &hash[..8]),
+            hash: hash.to_string(),
+            state: state.as_str().to_string(),
+            source: format!("/downloads/{hash}"),
+            destination: format!("/library/{hash}"),
+            staging: format!("/library/.qb-manager.part.{hash}"),
+            manifest_json: "{}".to_string(),
+            codec_ok: false,
+            last_error: None,
+            library_id: "local-main".to_string(),
+            library_kind: "local".to_string(),
+            catalog_revision: 1,
+            catalog_digest: "digest".to_string(),
+            route_source: "global".to_string(),
+            target_snapshot_json: "{}".to_string(),
+            attempts: 0,
+            next_attempt: 0,
+        }
+    }
 
     #[test]
     fn opens_schema_and_retries_events() {
@@ -890,5 +2052,400 @@ mod tests {
         assert!(store
             .transition_action(&id, "executing", "completed")
             .unwrap());
+    }
+
+    #[test]
+    fn archive_detach_claim_is_single_owner_and_freezes_assignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "a".repeat(40);
+        store
+            .create_archive_job(&archive_job(&hash, ArchiveJobState::Planned))
+            .unwrap();
+
+        assert!(!store
+            .claim_archive_detach(&hash, "local-main", "digest", "assignment", 0)
+            .unwrap());
+        assert!(store
+            .claim_archive_detach(&hash, "local-main", "digest", "global", 0)
+            .unwrap());
+        assert!(!store
+            .claim_archive_detach(&hash, "local-main", "digest", "global", 0)
+            .unwrap());
+
+        let assignment = TorrentLibraryAssignmentUpsert {
+            hash: hash.clone(),
+            library_id: "local-other".to_string(),
+            assignment_epoch: 0,
+            name_snapshot: None,
+        };
+        let error = store
+            .set_torrent_library_assignments(&[assignment])
+            .unwrap_err();
+        assert!(error.to_string().contains("state detaching"));
+        assert!(error.to_string().contains("target is immutable"));
+    }
+
+    #[test]
+    fn archive_retry_keeps_execution_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "b".repeat(40);
+        store
+            .create_archive_job(&archive_job(&hash, ArchiveJobState::Detached))
+            .unwrap();
+
+        assert!(store
+            .schedule_archive_retry(&hash, "faststart failed", 60)
+            .unwrap());
+        let job = store.archive_job(&hash).unwrap().unwrap();
+        assert_eq!(job.state, ArchiveJobState::Detached.as_str());
+        assert_eq!(job.attempts, 1);
+        assert!(job.next_attempt > now_unix());
+        assert_eq!(job.last_error.as_deref(), Some("faststart failed"));
+        assert!(store.ready_archive_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_winner_prevents_commit_and_cannot_cross_commit_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let cancelled_hash = "c".repeat(40);
+        store
+            .create_archive_job(&archive_job(&cancelled_hash, ArchiveJobState::Optimized))
+            .unwrap();
+        assert!(store.cancel_archive_job(&cancelled_hash).unwrap());
+        assert!(!store
+            .transition_archive_state(
+                &cancelled_hash,
+                ArchiveJobState::Optimized,
+                ArchiveJobState::Committed,
+            )
+            .unwrap());
+        assert_eq!(
+            store.archive_job(&cancelled_hash).unwrap().unwrap().state,
+            ArchiveJobState::Cancelled.as_str()
+        );
+
+        let committed_hash = "d".repeat(40);
+        store
+            .create_archive_job(&archive_job(&committed_hash, ArchiveJobState::Committed))
+            .unwrap();
+        assert!(!store.cancel_archive_job(&committed_hash).unwrap());
+        assert!(store
+            .transition_archive_state(
+                &committed_hash,
+                ArchiveJobState::Committed,
+                ArchiveJobState::Cleaning,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn phase_lost_legacy_jobs_are_not_automatically_reconciled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "e".repeat(40);
+        store
+            .create_archive_job(&archive_job(&hash, ArchiveJobState::NeedsAttention))
+            .unwrap();
+        assert!(store.ready_archive_jobs().unwrap().is_empty());
+        assert_eq!(store.pending_archive_jobs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unassign_batch_rolls_back_when_any_target_is_immutable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let mutable_hash = "f".repeat(40);
+        let immutable_hash = "1".repeat(40);
+        let assignments = [
+            TorrentLibraryAssignmentUpsert {
+                hash: mutable_hash.clone(),
+                library_id: "local-main".to_string(),
+                assignment_epoch: 0,
+                name_snapshot: None,
+            },
+            TorrentLibraryAssignmentUpsert {
+                hash: immutable_hash.clone(),
+                library_id: "local-main".to_string(),
+                assignment_epoch: 0,
+                name_snapshot: None,
+            },
+        ];
+        store.set_torrent_library_assignments(&assignments).unwrap();
+        store
+            .create_archive_job(&archive_job(&immutable_hash, ArchiveJobState::Detached))
+            .unwrap();
+
+        let error = store
+            .remove_torrent_library_assignments(&[mutable_hash.clone(), immutable_hash.clone()])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("target is immutable"));
+        assert!(store
+            .torrent_library_assignment(&mutable_hash)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .torrent_library_assignment(&immutable_hash)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn migrates_v1_archive_jobs_with_safe_legacy_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO metadata(key, value) VALUES ('schema_version', '1');
+             CREATE TABLE archive_jobs (
+               id TEXT PRIMARY KEY,
+               hash TEXT NOT NULL UNIQUE,
+               state TEXT NOT NULL,
+               source TEXT NOT NULL,
+               destination TEXT NOT NULL,
+               staging TEXT NOT NULL,
+               manifest_json TEXT NOT NULL,
+               codec_ok INTEGER NOT NULL,
+               last_error TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             INSERT INTO archive_jobs
+               (id, hash, state, source, destination, staging, manifest_json, codec_ok,
+                created_at, updated_at)
+             VALUES ('job', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'optimized',
+                     '/downloads/a', '/library/a', '/library/.part', '{}', 0, 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = StateStore::open(&path).unwrap();
+        let job = store.archive_job(&"a".repeat(40)).unwrap().unwrap();
+
+        assert_eq!(job.library_id, LEGACY_LIBRARY_ID);
+        assert_eq!(job.library_kind, LEGACY_LIBRARY_KIND);
+        assert_eq!(job.route_source, LEGACY_ROUTE_SOURCE);
+        assert_eq!(job.catalog_revision, 0);
+        assert_eq!(job.target_snapshot_json, "{}");
+        assert_eq!(job.attempts, 0);
+        assert_eq!(job.next_attempt, 0);
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM metadata WHERE key='schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            SCHEMA_VERSION.to_string()
+        );
+    }
+
+    #[test]
+    fn torrent_assignments_are_atomic_and_epoch_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let first_hash = "A".repeat(40);
+        let second_hash = "b".repeat(40);
+        let assignments = vec![
+            TorrentLibraryAssignmentUpsert {
+                hash: first_hash.clone(),
+                library_id: "local-main".to_string(),
+                assignment_epoch: 3,
+                name_snapshot: Some("one".to_string()),
+            },
+            TorrentLibraryAssignmentUpsert {
+                hash: second_hash.clone(),
+                library_id: "cloud-one".to_string(),
+                assignment_epoch: 3,
+                name_snapshot: Some("two".to_string()),
+            },
+        ];
+        assert_eq!(
+            store.set_torrent_library_assignments(&assignments).unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .torrent_library_assignment_at_epoch(&first_hash, 3)
+                .unwrap()
+                .unwrap()
+                .hash,
+            "a".repeat(40)
+        );
+        assert!(store
+            .torrent_library_assignment_at_epoch(&first_hash, 4)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .list_torrent_library_assignments_at_epoch(3)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store.prune_torrent_library_assignments_before(4).unwrap(),
+            2
+        );
+
+        let invalid_batch = vec![
+            TorrentLibraryAssignmentUpsert {
+                hash: "c".repeat(40),
+                library_id: "local-main".to_string(),
+                assignment_epoch: 4,
+                name_snapshot: None,
+            },
+            TorrentLibraryAssignmentUpsert {
+                hash: "prefix".to_string(),
+                library_id: "local-main".to_string(),
+                assignment_epoch: 4,
+                name_snapshot: None,
+            },
+        ];
+        assert!(store
+            .set_torrent_library_assignments(&invalid_batch)
+            .is_err());
+        assert!(store.list_torrent_library_assignments().unwrap().is_empty());
+    }
+
+    #[test]
+    fn library_index_replacement_is_atomic_and_tracks_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let entry = |name: &str, code: &str| LibraryIndexEntry {
+            library_id: "local-main".to_string(),
+            normalized_code: code.to_string(),
+            name: name.to_string(),
+            relative_path: name.to_string(),
+            entry_kind: "directory".to_string(),
+            size_bytes: None,
+            modified_at: None,
+            indexed_at: 0,
+        };
+        let entries = vec![entry("ABC-001", "abc-001"), entry("XYZ-002", "xyz-002")];
+        let first = store.replace_library_index("local-main", &entries).unwrap();
+        assert_eq!(first.entry_count, 2);
+        assert_eq!(first.index_state, "fresh");
+        assert_eq!(first.snapshot_revision, 1);
+        assert_eq!(store.query_library_index(None, "ABC", 10).unwrap().len(), 1);
+
+        // A duplicate primary key fails inside the transaction and preserves the prior snapshot.
+        let duplicates = vec![entry("DUP", "one"), entry("DUP", "two")];
+        assert!(store
+            .replace_library_index("local-main", &duplicates)
+            .is_err());
+        assert_eq!(store.list_library_index("local-main").unwrap().len(), 2);
+        assert_eq!(
+            store
+                .library_snapshot_status("local-main")
+                .unwrap()
+                .unwrap()
+                .snapshot_revision,
+            1
+        );
+
+        let replacement = vec![entry("NEW-003", "new-003")];
+        let second = store
+            .replace_library_index("local-main", &replacement)
+            .unwrap();
+        assert_eq!(second.entry_count, 1);
+        assert_eq!(second.snapshot_revision, 2);
+        store
+            .set_library_health_status("local-main", "offline", Some("mount unavailable"))
+            .unwrap();
+        let status = store
+            .library_snapshot_status("local-main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.health_state, "offline");
+        assert_eq!(status.index_state, "fresh");
+    }
+
+    #[test]
+    fn library_health_episode_is_stable_until_the_state_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        store
+            .set_library_snapshot_status(&LibrarySnapshotStatus {
+                library_id: "local-main".to_string(),
+                health_state: "offline".to_string(),
+                health_message: Some("first failure".to_string()),
+                health_checked_at: Some(123),
+                index_state: "never".to_string(),
+                index_message: None,
+                indexed_at: None,
+                entry_count: 0,
+                snapshot_revision: 0,
+                updated_at: 123,
+            })
+            .unwrap();
+
+        store
+            .set_library_health_status("local-main", "offline", Some("still unavailable"))
+            .unwrap();
+        let repeated = store
+            .library_snapshot_status("local-main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeated.health_checked_at, Some(123));
+        assert_eq!(
+            repeated.health_message.as_deref(),
+            Some("still unavailable")
+        );
+        assert!(repeated.updated_at > 123);
+
+        store
+            .set_library_health_status("local-main", "healthy", None)
+            .unwrap();
+        let recovered = store
+            .library_snapshot_status("local-main")
+            .unwrap()
+            .unwrap();
+        let recovered_episode = recovered.health_checked_at.unwrap();
+        assert!(recovered_episode > 123);
+
+        store
+            .set_library_health_status("local-main", "healthy", Some("second probe"))
+            .unwrap();
+        assert_eq!(
+            store
+                .library_snapshot_status("local-main")
+                .unwrap()
+                .unwrap()
+                .health_checked_at,
+            Some(recovered_episode)
+        );
+
+        // A status row created by an older index-only path can have no episode timestamp.
+        store
+            .set_library_snapshot_status(&LibrarySnapshotStatus {
+                library_id: "cloud-main".to_string(),
+                health_state: "offline".to_string(),
+                health_message: None,
+                health_checked_at: None,
+                index_state: "stale".to_string(),
+                index_message: None,
+                indexed_at: None,
+                entry_count: 0,
+                snapshot_revision: 0,
+                updated_at: 123,
+            })
+            .unwrap();
+        store
+            .set_library_health_status("cloud-main", "offline", Some("still unavailable"))
+            .unwrap();
+        assert!(store
+            .library_snapshot_status("cloud-main")
+            .unwrap()
+            .unwrap()
+            .health_checked_at
+            .is_some());
     }
 }

@@ -10,13 +10,47 @@ use tracing::{debug, info, warn};
 
 use crate::code::{extract_code_with_strip, extract_normalized_code_with_strip, normalize_code};
 use crate::config::Config;
+use crate::library::LibraryCatalog;
 use crate::qb::Torrent;
+use crate::state::StateStore;
+
+#[derive(Debug, Clone)]
+pub struct LibraryIndexMatch {
+    pub library_id: Option<String>,
+    pub path: PathBuf,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryIndex {
+    entries: HashMap<String, Vec<LibraryIndexMatch>>,
+    incomplete_libraries: Vec<String>,
+}
+
+impl LibraryIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, code: &str) -> Option<&Vec<LibraryIndexMatch>> {
+        self.entries.get(code)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.incomplete_libraries.is_empty()
+    }
+
+    pub fn incomplete_libraries(&self) -> &[String] {
+        &self.incomplete_libraries
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DupStatus {
     Ok,
     Duplicate,
     NoCode,
+    Incomplete,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +61,8 @@ pub struct DupMatch {
     pub peer_hash: Option<String>,
     pub peer_name: Option<String>,
     pub path: Option<String>,
+    pub library_id: Option<String>,
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +72,7 @@ pub struct DupReport {
     pub code: Option<String>,
     pub status: DupStatus,
     pub matches: Vec<DupMatch>,
+    pub incomplete_libraries: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -57,13 +94,13 @@ pub struct DupStateEntry {
 
 #[derive(Debug, Default)]
 pub struct LibraryIndexCache {
-    index: HashMap<String, PathBuf>,
+    index: LibraryIndex,
     refreshed_at: Option<Instant>,
     dirty: bool,
 }
 
 impl LibraryIndexCache {
-    pub fn snapshot(&mut self, cfg: &Config, force: bool) -> HashMap<String, PathBuf> {
+    pub fn snapshot(&mut self, cfg: &Config, force: bool) -> LibraryIndex {
         let refresh_secs = if cfg.runtime.storage_profile == "ssd" {
             5 * 60
         } else {
@@ -136,8 +173,8 @@ fn now_unix() -> u64 {
 }
 
 /// Index dest_dir top-level entries by normalized code.
-pub fn build_library_index(cfg: &Config) -> HashMap<String, PathBuf> {
-    let mut index = HashMap::new();
+pub fn build_library_index(cfg: &Config) -> LibraryIndex {
+    let mut index = LibraryIndex::new();
     let dest = &cfg.paths.dest_dir;
     if !dest.is_dir() {
         warn!(path = %dest.display(), "dup: dest_dir not a directory");
@@ -157,12 +194,54 @@ pub fn build_library_index(cfg: &Config) -> HashMap<String, PathBuf> {
             continue;
         }
         if let Some(code) = extract_normalized_code_with_strip(&name, strip) {
-            // first wins; keep path for reporting
-            index.entry(code).or_insert_with(|| ent.path());
+            index
+                .entries
+                .entry(code)
+                .or_default()
+                .push(LibraryIndexMatch {
+                    library_id: None,
+                    path: ent.path(),
+                    stale: false,
+                });
         }
     }
-    debug!(n = index.len(), "dup: library index built");
+    debug!(n = index.entries.len(), "dup: library index built");
     index
+}
+
+pub fn build_cached_library_index(
+    catalog: &LibraryCatalog,
+    state: &StateStore,
+) -> Result<LibraryIndex> {
+    let statuses = state
+        .list_library_snapshot_statuses()?
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<HashMap<_, _>>();
+    let mut index = LibraryIndex::new();
+    for library in catalog.libraries.iter().filter(|library| library.enabled) {
+        let stale = statuses
+            .get(&library.id)
+            .is_none_or(|status| status.health_state == "offline" || status.index_state != "fresh");
+        for entry in state.list_library_index(&library.id)? {
+            if entry.normalized_code.is_empty() {
+                continue;
+            }
+            index
+                .entries
+                .entry(entry.normalized_code.to_ascii_uppercase())
+                .or_default()
+                .push(LibraryIndexMatch {
+                    library_id: Some(library.id.clone()),
+                    path: library.root().join(entry.relative_path),
+                    stale,
+                });
+        }
+        if stale {
+            index.incomplete_libraries.push(library.id.clone());
+        }
+    }
+    Ok(index)
 }
 
 /// Index other torrents by normalized code (exclude self_hash).
@@ -200,7 +279,7 @@ pub fn check_duplicate(
     name: &str,
     content_path: &str,
     torrents: &[Torrent],
-    library: &HashMap<String, PathBuf>,
+    library: &LibraryIndex,
 ) -> DupReport {
     let qb_index = build_qb_index(torrents, hash, &cfg.rules.code_strip_patterns);
     check_duplicate_indexed(cfg, hash, name, content_path, library, &qb_index)
@@ -211,7 +290,7 @@ pub fn check_duplicate_indexed(
     hash: &str,
     name: &str,
     content_path: &str,
-    library: &HashMap<String, PathBuf>,
+    library: &LibraryIndex,
     qb_index: &HashMap<String, Vec<(String, String)>>,
 ) -> DupReport {
     let strip = &cfg.rules.code_strip_patterns;
@@ -231,21 +310,28 @@ pub fn check_duplicate_indexed(
             code: None,
             status: DupStatus::NoCode,
             matches: Vec::new(),
+            incomplete_libraries: Vec::new(),
         };
     };
     let norm = normalize_code(&raw_code);
     let mut matches = Vec::new();
 
     if cfg.dup_check.check_library {
-        if let Some(path) = library.get(&norm) {
-            matches.push(DupMatch {
-                source: "library",
-                code: norm.clone(),
-                detail: path.display().to_string(),
-                peer_hash: None,
-                peer_name: None,
-                path: Some(path.display().to_string()),
-            });
+        if let Some(library_matches) = library.get(&norm) {
+            for item in library_matches {
+                let path = item.path.display().to_string();
+                let label = item.library_id.as_deref().unwrap_or("library");
+                matches.push(DupMatch {
+                    source: "library",
+                    code: norm.clone(),
+                    detail: format!("[{label}{}] {path}", if item.stale { ":stale" } else { "" }),
+                    peer_hash: None,
+                    peer_name: None,
+                    path: Some(path),
+                    library_id: item.library_id.clone(),
+                    stale: item.stale,
+                });
+            }
         }
     }
 
@@ -262,15 +348,19 @@ pub fn check_duplicate_indexed(
                     peer_hash: Some(ph.clone()),
                     peer_name: Some(pn.clone()),
                     path: None,
+                    library_id: None,
+                    stale: false,
                 });
             }
         }
     }
 
-    let status = if matches.is_empty() {
-        DupStatus::Ok
-    } else {
+    let status = if !matches.is_empty() {
         DupStatus::Duplicate
+    } else if cfg.dup_check.check_library && !library.is_complete() {
+        DupStatus::Incomplete
+    } else {
+        DupStatus::Ok
     };
 
     DupReport {
@@ -279,6 +369,7 @@ pub fn check_duplicate_indexed(
         code: Some(norm),
         status,
         matches,
+        incomplete_libraries: library.incomplete_libraries().to_vec(),
     }
 }
 
@@ -297,6 +388,7 @@ pub fn format_report(report: &DupReport) -> String {
         DupStatus::Ok => "ok",
         DupStatus::Duplicate => "duplicate",
         DupStatus::NoCode => "no_code",
+        DupStatus::Incomplete => "incomplete",
     };
     let mut out = format!(
         "status={status}\nhash={}\nname={}\ncode={code}",
@@ -305,29 +397,75 @@ pub fn format_report(report: &DupReport) -> String {
     for (i, m) in report.matches.iter().enumerate() {
         out.push_str(&format!("\nmatch[{}]={} {}", i + 1, m.source, m.detail));
     }
+    if !report.incomplete_libraries.is_empty() {
+        out.push_str(&format!(
+            "\nincomplete_libraries={}",
+            report.incomplete_libraries.join(",")
+        ));
+    }
     out
 }
 
 pub fn format_telegram_alert(report: &DupReport) -> String {
+    format_telegram_alert_localized(report, true)
+}
+
+pub fn format_telegram_alert_localized(report: &DupReport, chinese: bool) -> String {
     let code = report.code.as_deref().unwrap_or("-");
-    let mut msg = format!(
-        "[qb-manager] 重复任务\ncode={code}\nname={}\nhash={}",
-        report.name,
-        short_hash(&report.hash)
-    );
+    let mut msg = if chinese {
+        format!(
+            "编号：{code}\n任务：{}\n哈希：{}",
+            report.name,
+            short_hash(&report.hash)
+        )
+    } else {
+        format!(
+            "Code: {code}\nTorrent: {}\nHash: {}",
+            report.name,
+            short_hash(&report.hash)
+        )
+    };
     for m in &report.matches {
         match m.source {
-            "library" => msg.push_str(&format!("\nmatch=library {}", m.detail)),
+            "library" => {
+                let id = m.library_id.as_deref().unwrap_or("library");
+                let stale = if m.stale {
+                    if chinese {
+                        "，索引过期"
+                    } else {
+                        ", stale index"
+                    }
+                } else {
+                    ""
+                };
+                msg.push_str(&format!(
+                    "\n{} [{id}{stale}]：{}",
+                    if chinese { "媒体库" } else { "Library" },
+                    m.path.as_deref().unwrap_or(&m.detail)
+                ));
+            }
             "qb" => msg.push_str(&format!(
-                "\nmatch=qb {} hash={}",
+                "\n{}：{} ({})",
+                if chinese { "qB 任务" } else { "qB torrent" },
                 m.peer_name.as_deref().unwrap_or("?"),
                 m.peer_hash
                     .as_ref()
                     .map(|h| short_hash(h))
                     .unwrap_or_else(|| "?".into())
             )),
-            _ => msg.push_str(&format!("\nmatch={} {}", m.source, m.detail)),
+            _ => msg.push_str(&format!("\n{}：{}", m.source, m.detail)),
         }
+    }
+    if !report.incomplete_libraries.is_empty() {
+        msg.push_str(&format!(
+            "\n{}：{}",
+            if chinese {
+                "未完成索引"
+            } else {
+                "Incomplete indexes"
+            },
+            report.incomplete_libraries.join(", ")
+        ));
     }
     msg
 }
@@ -363,6 +501,12 @@ pub fn log_report(report: &DupReport) {
             "dup: ok (no match)"
         ),
         DupStatus::NoCode => info!(hash = %report.hash, name = %report.name, "dup: no code"),
+        DupStatus::Incomplete => warn!(
+            hash = %report.hash,
+            code = ?report.code,
+            libraries = %report.incomplete_libraries.join(","),
+            "dup: cached library index is incomplete; no-match result is not authoritative"
+        ),
         DupStatus::Duplicate => info!(
             hash = %report.hash,
             code = ?report.code,
@@ -383,5 +527,13 @@ mod tests {
             extract_normalized_code_with_strip("ABP-984-UC", &[]).as_deref(),
             Some("ABP-984")
         );
+    }
+
+    #[test]
+    fn incomplete_library_snapshots_are_explicit() {
+        let mut index = LibraryIndex::new();
+        index.incomplete_libraries.push("cloud-main".to_string());
+        assert!(!index.is_complete());
+        assert_eq!(index.incomplete_libraries(), ["cloud-main"]);
     }
 }

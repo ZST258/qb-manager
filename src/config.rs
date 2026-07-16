@@ -13,6 +13,8 @@ pub struct Config {
     pub qbittorrent: QbittorrentConfig,
     pub paths: PathsConfig,
     #[serde(default)]
+    pub libraries: LibrariesConfig,
+    #[serde(default)]
     pub safety: SafetyConfig,
     #[serde(default)]
     pub archive: ArchiveConfig,
@@ -70,11 +72,29 @@ pub struct QbAuthConfig {
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
     pub download_dir: PathBuf,
+    /// Legacy v1 single-library destination. Version 2 configurations use
+    /// `libraries.catalog_file`; this field remains readable for migration.
+    #[serde(default)]
     pub dest_dir: PathBuf,
     /// Map container path prefix -> host path prefix.
     /// Example: /downloads -> /opt/qbittorrent/downloads
     #[serde(default)]
     pub path_map: Vec<PathMapEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibrariesConfig {
+    #[serde(default = "default_library_catalog")]
+    pub catalog_file: PathBuf,
+}
+
+impl Default for LibrariesConfig {
+    fn default() -> Self {
+        Self {
+            catalog_file: default_library_catalog(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -348,6 +368,8 @@ pub struct NotifyEvents {
     pub codec_incompatible: bool,
     #[serde(default = "default_true")]
     pub duplicate: bool,
+    #[serde(default = "default_true")]
+    pub library_health: bool,
 }
 
 impl Default for NotifyEvents {
@@ -359,6 +381,7 @@ impl Default for NotifyEvents {
             archive_success: false,
             codec_incompatible: true,
             duplicate: true,
+            library_health: true,
         }
     }
 }
@@ -530,6 +553,10 @@ fn default_config_version() -> u32 {
     1
 }
 
+fn default_library_catalog() -> PathBuf {
+    PathBuf::from("/var/lib/qb-manager/libraries.yaml")
+}
+
 fn default_instance_name() -> String {
     "qb-manager".to_string()
 }
@@ -696,6 +723,12 @@ impl Config {
             .with_context(|| format!("read config {}", path.display()))?;
         let mut cfg: Self = serde_yaml::from_str(&raw).context("parse config.yaml")?;
         cfg.normalize()?;
+        if cfg.libraries.catalog_file.is_relative() {
+            cfg.libraries.catalog_file = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&cfg.libraries.catalog_file);
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -706,6 +739,7 @@ impl Config {
         self.instance.name = self.instance.name.trim().to_string();
         self.paths.download_dir = normalize_path(&self.paths.download_dir);
         self.paths.dest_dir = normalize_path(&self.paths.dest_dir);
+        self.libraries.catalog_file = normalize_path(&self.libraries.catalog_file);
         self.runtime.job_dir = normalize_path(&self.runtime.job_dir);
         self.runtime.state_db = normalize_path(&self.runtime.state_db);
         self.runtime.storage_profile = self.runtime.storage_profile.trim().to_ascii_lowercase();
@@ -818,21 +852,24 @@ impl Config {
             if !value.trim().is_empty() {
                 self.qbittorrent.api_key = value.trim().to_string();
             }
-        } else if !self.qbittorrent.auth.api_key_file.as_os_str().is_empty() {
+        } else if self.qbittorrent.auth.api_key_file.is_file() {
             self.qbittorrent.api_key = read_secret(&self.qbittorrent.auth.api_key_file)?;
         }
         if let Ok(value) = std::env::var("QB_MANAGER_QB_PASSWORD") {
             if !value.trim().is_empty() {
                 self.qbittorrent.password = value.trim().to_string();
             }
-        } else if !self.qbittorrent.auth.password_file.as_os_str().is_empty() {
+        } else if self.qbittorrent.auth.password_file.is_file() {
             self.qbittorrent.password = read_secret(&self.qbittorrent.auth.password_file)?;
+        }
+        if !self.notify.enabled {
+            return Ok(());
         }
         if let Ok(value) = std::env::var("QB_MANAGER_TELEGRAM_BOT_TOKEN") {
             if !value.trim().is_empty() {
                 self.notify.telegram.bot_token = value.trim().to_string();
             }
-        } else if !self.notify.telegram.bot_token_file.as_os_str().is_empty() {
+        } else if self.notify.telegram.bot_token_file.is_file() {
             self.notify.telegram.bot_token = read_secret(&self.notify.telegram.bot_token_file)?;
         }
         Ok(())
@@ -877,11 +914,17 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.config_version != 1 {
+        if !matches!(self.config_version, 1 | 2) {
             bail!(
-                "unsupported config_version {}; expected 1",
+                "unsupported config_version {}; expected 1 or 2",
                 self.config_version
             );
+        }
+        if self.config_version == 1 && self.paths.dest_dir.as_os_str().is_empty() {
+            bail!("paths.dest_dir is required by config_version 1");
+        }
+        if self.config_version == 2 && self.libraries.catalog_file.as_os_str().is_empty() {
+            bail!("libraries.catalog_file is required by config_version 2");
         }
         if self.instance.name.is_empty() {
             bail!("instance.name is required");
@@ -1027,6 +1070,10 @@ impl Config {
         self.rules.min_file_size_mb.saturating_mul(1024 * 1024)
     }
 
+    pub fn uses_library_catalog(&self) -> bool {
+        self.config_version >= 2
+    }
+
     pub fn probe_batch_limit(&self) -> usize {
         if self.runtime.storage_profile == "ssd" {
             128
@@ -1090,6 +1137,37 @@ rules: {}
         assert!(!config.faststart.enabled);
         assert!(config.is_observe());
         assert_eq!(config.runtime.disk_io_concurrency, 1);
+    }
+
+    #[test]
+    fn version_two_resolves_relative_catalog_beside_config() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            MINIMAL
+                .replace("qbittorrent:", "config_version: 2\nqbittorrent:")
+                .replace("  dest_dir: /srv/library\n", "")
+                .replace(
+                    "rules: {}",
+                    "libraries:\n  catalog_file: libraries.yaml\nrules: {}",
+                ),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.libraries.catalog_file,
+            root.path().join("libraries.yaml")
+        );
+    }
+
+    #[test]
+    fn disabled_telegram_does_not_read_optional_missing_token() {
+        let raw = MINIMAL.replace(
+            "rules: {}",
+            "rules: {}\nnotifications:\n  enabled: false\n  telegram:\n    bot_token_file: /definitely/missing/token",
+        );
+        assert!(parse(&raw).is_ok());
     }
 
     #[test]

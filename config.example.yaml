@@ -1,4 +1,4 @@
-config_version: 1
+config_version: 2
 
 instance:
   name: "qb-manager"
@@ -14,11 +14,15 @@ qbittorrent:
 
 paths:
   download_dir: "/srv/qbittorrent/downloads"
-  dest_dir: "/srv/media/library"
   # Translate paths returned by a qBittorrent container to host paths.
   path_map:
     - from: "/downloads"
       to: "/srv/qbittorrent/downloads"
+
+# The catalog is maintained independently so `qb lib` can update routing without
+# rewriting this main configuration. Start from libraries.example.yaml.
+libraries:
+  catalog_file: "/var/lib/qb-manager/libraries.yaml"
 
 # New installations are read-only until this is explicitly changed to active.
 # Active mode also requires every torrent to carry all required_tags.
@@ -85,6 +89,7 @@ notifications:
     archive_success: false
     codec_incompatible: true
     duplicate: true
+    library_health: true
   batch_dead_per_poll: true
   poll_error_threshold: 3
 

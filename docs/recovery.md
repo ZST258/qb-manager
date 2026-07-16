@@ -11,6 +11,9 @@ files on persistent local storage and back them up together while the service is
 qb status
 qb jobs list
 qb jobs list --json
+qb lib list
+qb lib assignments
+qb lib check
 ```
 
 The three status counts are unresolved completion hooks, unfinished archive transactions, and
@@ -33,24 +36,63 @@ they are never interpreted as torrent hashes after validation fails.
 
 ## Archive jobs
 
-Archive states normally progress through `planned`, `detached`, `optimized`, `committed`, and
-`completed`. `needs_attention` means reconciliation found an ambiguous or failed state.
+Archive states normally progress through `planned`, `detaching`, `detached`, `optimized`,
+`committed`, `cleaning`, and `completed`. Retries keep the current phase and record their error and
+backoff separately. A library-wait notification/health status means the selected target is
+unavailable before a job detaches. `needs_attention` is a quarantined compatibility state from
+pre-release builds that lost the execution phase; it is never resumed automatically.
+The recorded job also contains its library ID/type, route source, and catalog revision; use
+`qb jobs list --json` to see those fields.
 
-Before manual work, stop the service and record all three paths shown by `qb jobs list`:
+`qb lib use` or `qb lib assign` can redirect a downloading/seeding torrent before its archive
+transaction detaches. They do not move current qB data. Once detached, the job's backend snapshot
+and destination are immutable; repair that selected library instead of changing the catalog in an
+attempt to redirect it. There is no automatic library fallback.
+
+Before manual work, stop the service and record all three paths from `qb jobs list --json`:
 
 - `source`: original managed download path;
 - `staging`: destination-side private temporary path;
 - `destination`: final immutable choice for this transaction.
 
-Typical safe cases:
+Typical safe cases for local-library jobs:
 
-- destination exists, source and staging do not: restart; reconciliation marks complete;
-- staging exists and destination does not: restart; reconciliation commits staging;
+- destination exists, source and staging do not: restart only if its hidden marker belongs to this
+  job and its complete path/length layout verifies;
+- staging exists and destination does not: restart only with the matching job claim/marker; an
+  incomplete job-owned staging tree is rebuilt while source exists;
 - source exists and both destination and staging do not: restart; transfer resumes;
-- source and destination both exist with the identical relative-file layout and per-file lengths:
-  reconciliation syncs the destination and removes source;
-- source and destination differ, or all three paths are missing: preserve the database and paths,
-  then investigate manually.
+- source and destination both exist: cleanup starts only when the destination marker matches and
+  both complete layouts agree;
+- staging and destination both exist, a marker/claim is absent or different, staging is incomplete
+  while source is missing, or all three paths are missing: preserve the database and paths, then
+  investigate manually.
+
+The immutable local snapshot includes the canonical library-root identity. qb-manager does not
+recreate a missing root and refuses recovery if a mount/root was replaced. After optimization it
+also persists the source kind and, on Unix, the device/inode of the source root and every file and
+directory. During `cleaning`, only remaining entries whose path, length, and identity still match
+are eligible for deletion; a replaced, new, or changed source entry is retained and stops recovery.
+
+For an rclone job, the SQLite `staging` and `destination` strings are bookkeeping paths in the
+configured mount namespace; they are not the authoritative rclone remote staging names. The JSON
+`target_snapshot_json` captures the immutable `remote_root`, and the backend deterministically
+derives its private remote staging key. Do not delete a partial remote staging tree, claim marker,
+or completion marker while the service is running. After mount/remote recovery, restart normally:
+the job repairs and rechecks its staging tree, then resumes a partial final only when the hidden
+claim belongs to that exact job. A final path without a matching claim is deliberately ambiguous
+and requires operator review; qb-manager never adopts or purges it.
+
+Source cleanup is allowed only after the final claim and completion marker both match, the remote
+path/length check succeeds, and file count/total bytes match independently. While the source exists,
+rclone also checks it against the final paths and sizes. The recorded payload SHA-256 identifies
+the canonical path/length layout, while a separate cleanup SHA-256 binds captured source
+identities; neither hashes media contents. The low-I/O default does not detect same-length content
+corruption. Empty directories and filesystem metadata are outside the cloud payload manifest. If
+the remote is delayed, offline, or differs from the manifest, retaining the local source is the
+expected safe result. After logical commit, a failed best-effort staging purge leaves only a hidden
+duplicate and logs its deterministic path. Stop the service and verify the final markers before
+removing that staging path manually; the valid final archive does not depend on this cleanup.
 
 To stop automatic recovery without changing qB or any path:
 
@@ -59,6 +101,15 @@ qb jobs cancel <full-torrent-hash>
 ```
 
 The command prints every recorded path. It does not delete staging or source data.
+
+## Library catalog failure
+
+The catalog defaults to `/var/lib/qb-manager/libraries.yaml`; its lock file is adjacent. Keep both
+the catalog and SQLite state on persistent local storage and include `libraries.yaml` in backups.
+An invalid manual edit is rejected rather than partially loaded. Stop the daemon before restoring a
+catalog backup, run `qb lib check`, then compare unfinished jobs against their recorded library
+snapshots. Deleting or disabling a referenced library is intentionally refused and never deletes
+media.
 
 ## Telegram jobs
 
@@ -70,4 +121,5 @@ replayed automatically. Re-open the live qB state and request a new review if ne
 
 Do not delete a damaged database while archive paths are in flight. Stop the service, copy the
 database plus `-wal` and `-shm`, and use SQLite recovery tooling on the copy. A fresh database loses
-the fixed transaction paths and therefore cannot safely infer old archive intent.
+the fixed transaction paths, library assignments, remote staging keys, and verification records;
+it therefore cannot safely infer old archive intent.

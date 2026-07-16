@@ -26,7 +26,7 @@ jobs:
           locked: true
           tar: unix
           leading-dir: true
-          include: LICENSE,README.md,README.zh-CN.md,config.example.yaml,deploy/qb-manager.service,scripts/on-finished.sh,scripts/install.sh
+          include: LICENSE,README.md,README.zh-CN.md,config.example.yaml,libraries.example.yaml,docs,deploy/qb-manager.service,deploy/compose.yaml,scripts/on-finished.sh,scripts/install.sh
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
 

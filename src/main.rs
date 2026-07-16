@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -18,16 +19,22 @@ use qb_manager::dead::{
     append_audit, build_record, classify_dead_signal, now_unix, path_ok_for_dead,
 };
 use qb_manager::dup::{
-    build_library_index, build_qb_index, check_duplicate_indexed,
-    format_report as format_dup_report, format_telegram_alert as format_dup_telegram,
-    log_report as log_dup_report, match_summary, DupState, DupStatus, LibraryIndexCache,
+    build_cached_library_index, build_library_index, build_qb_index, check_duplicate_indexed,
+    format_report as format_dup_report, format_telegram_alert_localized as format_dup_telegram,
+    log_report as log_dup_report, match_summary, DupState, DupStatus, LibraryIndex,
+    LibraryIndexCache,
 };
 use qb_manager::faststart::{
     faststart_tree, format_summary as format_faststart_summary, FaststartAction,
 };
+use qb_manager::library::{
+    CatalogStore, Library, LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
+    DEFAULT_LOCAL_INDEX_INTERVAL_SECS, DEFAULT_RCLONE_CHECKERS, DEFAULT_RCLONE_INDEX_INTERVAL_SECS,
+    DEFAULT_RCLONE_MULTI_THREAD_STREAMS, DEFAULT_RCLONE_TRANSFERS,
+};
 use qb_manager::notify::{CallbackAction, Notifier};
 use qb_manager::qb::{is_eligible, QbClient};
-use qb_manager::search::{format_hit, search_library, search_qb};
+use qb_manager::search::{format_hit, search_cached_libraries, search_library, search_qb};
 use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
 
 #[derive(Debug, Parser)]
@@ -52,6 +59,9 @@ enum Commands {
         /// Destination path; defaults to the global --config path.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Companion media-library catalog path.
+        #[arg(long)]
+        catalog_output: Option<PathBuf>,
         /// Telegram message language written into the starter configuration.
         #[arg(long, value_enum, default_value_t = UiLanguage::En)]
         language: UiLanguage,
@@ -103,6 +113,12 @@ enum Commands {
     Jobs {
         #[command(subcommand)]
         command: JobsCommand,
+    },
+    /// Manage local and rclone-mounted media libraries.
+    #[command(alias = "library")]
+    Lib {
+        #[command(subcommand)]
+        command: LibCommand,
     },
     /// Run archive / dead / codec / dup daemon (default)
     #[command(hide = true)]
@@ -211,6 +227,171 @@ enum JobsCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LibCommand {
+    /// List configured libraries and their current role.
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one library.
+    Show {
+        /// Library ID from `qb lib list`.
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a local or rclone-mounted library.
+    Add {
+        #[command(subcommand)]
+        command: LibAddCommand,
+    },
+    /// Edit mutable fields of a library; IDs and kinds never change.
+    Edit {
+        /// Library ID from `qb lib list`.
+        id: String,
+        /// Human-readable display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Local archive root or host-managed rclone mount path.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Rclone archive destination in `remote:path` form.
+        #[arg(long)]
+        remote: Option<String>,
+        /// Rclone configuration file readable by qb-manager.
+        #[arg(long = "rclone-config")]
+        rclone_config: Option<PathBuf>,
+        /// Rclone executable path.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Number of parallel rclone file transfers.
+        #[arg(long)]
+        transfers: Option<u32>,
+        /// Number of parallel rclone metadata checkers.
+        #[arg(long)]
+        checkers: Option<u32>,
+        /// Number of streams per large rclone file transfer.
+        #[arg(long = "multi-thread-streams")]
+        multi_thread_streams: Option<u32>,
+        /// Seconds between automatic cached-index refreshes.
+        #[arg(long)]
+        index_interval_secs: Option<u64>,
+        /// Allow or prevent new archives targeting this library.
+        #[arg(long)]
+        archive_enabled: Option<bool>,
+    },
+    /// Allow a library to participate in routing and indexing.
+    Enable {
+        /// Library ID from `qb lib list`.
+        id: String,
+    },
+    /// Disable an unused library.
+    Disable {
+        /// Library ID from `qb lib list`.
+        id: String,
+    },
+    /// Remove only the catalog entry; media files are never deleted.
+    #[command(alias = "remove")]
+    Delete {
+        /// Library ID from `qb lib list`.
+        id: String,
+    },
+    /// Select the default destination for non-overridden live and future torrents.
+    Use {
+        /// Enabled, archive-enabled library ID.
+        id: String,
+        /// Also invalidate every existing per-torrent assignment.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Assign one or more live torrents to a specific future archive library.
+    Assign {
+        /// Enabled, archive-enabled library ID.
+        id: String,
+        /// Full torrent hashes or unique hash prefixes.
+        #[arg(required = true, num_args = 1..)]
+        torrents: Vec<String>,
+    },
+    /// Remove per-torrent assignments so the global destination applies.
+    Unassign {
+        /// Full torrent hashes or unique hash prefixes.
+        #[arg(required = true, num_args = 1..)]
+        torrents: Vec<String>,
+    },
+    /// List active per-torrent assignments.
+    Assignments {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate catalog entries and runtime connectivity.
+    Check {
+        /// Check only this library ID; omit to check all libraries.
+        id: Option<String>,
+        /// Create and delete a probe at the archive destination.
+        #[arg(long)]
+        write_test: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refresh one or all cached top-level indexes.
+    Refresh {
+        /// Refresh only this library ID; omit to refresh all enabled libraries.
+        id: Option<String>,
+    },
+    /// Convert a v1 paths.dest_dir configuration to a v2 catalog.
+    Migrate {
+        /// Print a summary and catalog without writing files or config contents.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LibAddCommand {
+    /// Add a local filesystem media library.
+    Local {
+        /// Stable slug used by routing commands.
+        id: String,
+        /// Absolute local archive root.
+        #[arg(long)]
+        path: PathBuf,
+        /// Human-readable display name; defaults to the ID.
+        #[arg(long)]
+        name: Option<String>,
+        /// Make this the default for non-overridden live and future torrents.
+        #[arg(long = "use")]
+        use_now: bool,
+    },
+    /// Add an rclone-mounted media library with direct rclone archive writes.
+    Rclone {
+        /// Stable slug used by routing commands.
+        id: String,
+        /// Absolute path of the existing host-managed rclone mount.
+        #[arg(long)]
+        mount: PathBuf,
+        /// Rclone archive destination in `remote:path` form.
+        #[arg(long)]
+        remote: String,
+        /// Rclone configuration file readable by qb-manager.
+        #[arg(long = "rclone-config")]
+        rclone_config: PathBuf,
+        /// Rclone executable path.
+        #[arg(long, default_value = "/usr/bin/rclone")]
+        binary: PathBuf,
+        /// Human-readable display name; defaults to the ID.
+        #[arg(long)]
+        name: Option<String>,
+        /// Make this the default for non-overridden live and future torrents.
+        #[arg(long = "use")]
+        use_now: bool,
+    },
+}
+
 fn default_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("QB_MANAGER_CONFIG") {
         let p = p.trim();
@@ -223,6 +404,170 @@ fn default_config_path() -> PathBuf {
         return etc;
     }
     PathBuf::from("config.yaml")
+}
+
+fn load_library_catalog(cfg: &Config) -> Result<LibraryCatalog> {
+    let catalog = if cfg.uses_library_catalog() {
+        CatalogStore::new(&cfg.libraries.catalog_file).load(&cfg.paths.download_dir)?
+    } else {
+        if cfg.paths.dest_dir.as_os_str().is_empty() {
+            bail!("legacy configuration has no paths.dest_dir; run `qb lib migrate`");
+        }
+        LibraryCatalog {
+            catalog_version: CATALOG_VERSION,
+            revision: 0,
+            assignment_epoch: 0,
+            active_library: "legacy-local".to_string(),
+            libraries: vec![Library {
+                id: "legacy-local".to_string(),
+                name: "Legacy local library".to_string(),
+                enabled: true,
+                archive_enabled: true,
+                index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                backend: LibraryBackend::Local {
+                    root: cfg.paths.dest_dir.clone(),
+                },
+            }],
+        }
+    };
+    catalog.validate(&cfg.paths.download_dir)?;
+    let cache = CATALOG_CACHE.get_or_init(|| RwLock::new(std::collections::HashMap::new()));
+    if let Ok(mut cache) = cache.write() {
+        cache.insert(cfg.libraries.catalog_file.clone(), catalog.clone());
+    }
+    Ok(catalog)
+}
+
+/// Load routing for commands that promise zero filesystem writes. Catalog writers use atomic
+/// rename, so reading the complete file without touching the advisory lock is coherent.
+fn load_library_catalog_read_only(cfg: &Config) -> Result<LibraryCatalog> {
+    let catalog = if cfg.uses_library_catalog() {
+        CatalogStore::new(&cfg.libraries.catalog_file).load_read_only(&cfg.paths.download_dir)?
+    } else {
+        if cfg.paths.dest_dir.as_os_str().is_empty() {
+            bail!("legacy configuration has no paths.dest_dir; run `qb lib migrate`");
+        }
+        LibraryCatalog {
+            catalog_version: CATALOG_VERSION,
+            revision: 0,
+            assignment_epoch: 0,
+            active_library: "legacy-local".to_string(),
+            libraries: vec![Library {
+                id: "legacy-local".to_string(),
+                name: "Legacy local library".to_string(),
+                enabled: true,
+                archive_enabled: true,
+                index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                backend: LibraryBackend::Local {
+                    root: cfg.paths.dest_dir.clone(),
+                },
+            }],
+        }
+    };
+    catalog.validate(&cfg.paths.download_dir)?;
+    Ok(catalog)
+}
+
+static CATALOG_CACHE: OnceLock<RwLock<std::collections::HashMap<PathBuf, LibraryCatalog>>> =
+    OnceLock::new();
+
+fn load_runtime_library_catalog(cfg: &Config) -> Result<LibraryCatalog> {
+    match load_library_catalog(cfg) {
+        Ok(catalog) => Ok(catalog),
+        Err(error) => {
+            let cached = CATALOG_CACHE
+                .get()
+                .and_then(|cache| cache.read().ok())
+                .and_then(|cache| cache.get(&cfg.libraries.catalog_file).cloned());
+            if let Some(catalog) = cached {
+                warn!(
+                    path = %cfg.libraries.catalog_file.display(),
+                    error = %format!("{error:#}"),
+                    revision = catalog.revision,
+                    "invalid library catalog update; keeping last-known-good snapshot"
+                );
+                Ok(catalog)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn catalog_digest(catalog: &LibraryCatalog) -> Result<String> {
+    let bytes = serde_yaml::to_string(catalog).context("serialize library catalog digest")?;
+    Ok(format!("{:x}", Sha256::digest(bytes.as_bytes())))
+}
+
+fn library_kind_name(kind: LibraryKind) -> &'static str {
+    match kind {
+        LibraryKind::Local => "local",
+        LibraryKind::RcloneMount => "rclone_mount",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryHealthNotification {
+    None,
+    Waiting,
+    Recovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryMutationGuard {
+    None,
+    NoUnfinishedJobs,
+    Unreferenced,
+}
+
+fn library_health_notification(previous: Option<&str>, current: &str) -> LibraryHealthNotification {
+    match (previous, current) {
+        (Some("offline"), "healthy") => LibraryHealthNotification::Recovered,
+        (Some("offline"), "offline") => LibraryHealthNotification::None,
+        (_, "offline") => LibraryHealthNotification::Waiting,
+        _ => LibraryHealthNotification::None,
+    }
+}
+
+fn resolve_archive_route(
+    cfg: &Config,
+    state: &qb_manager::state::StateStore,
+    torrent_hash: &str,
+) -> Result<(LibraryCatalog, Library, String, String)> {
+    let catalog = load_runtime_library_catalog(cfg)?;
+    let digest = catalog_digest(&catalog)?;
+    if let Some(assignment) =
+        state.torrent_library_assignment_at_epoch(torrent_hash, catalog.assignment_epoch)?
+    {
+        let library = catalog.find(&assignment.library_id).with_context(|| {
+            format!(
+                "torrent is assigned to missing library {}",
+                assignment.library_id
+            )
+        })?;
+        if !library.enabled || !library.archive_enabled {
+            bail!(
+                "torrent is assigned to library {} which is not enabled for archives",
+                library.id
+            );
+        }
+        return Ok((
+            catalog.clone(),
+            library.clone(),
+            "assignment".to_string(),
+            digest,
+        ));
+    }
+    let library = catalog
+        .active()
+        .context("library catalog has no active archive library")?
+        .clone();
+    let route_source = if cfg.uses_library_catalog() {
+        "global"
+    } else {
+        "legacy"
+    };
+    Ok((catalog, library, route_source.to_string(), digest))
 }
 
 #[tokio::main]
@@ -252,8 +597,17 @@ async fn run() -> Result<()> {
         println!();
         return Ok(());
     };
-    if let Commands::Init { output, language } = command {
-        return run_init(output.as_deref().unwrap_or(&cli.config), language);
+    if let Commands::Init {
+        output,
+        catalog_output,
+        language,
+    } = command
+    {
+        return run_init(
+            output.as_deref().unwrap_or(&cli.config),
+            catalog_output.as_deref(),
+            language,
+        );
     }
     let mut cfg = Config::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
@@ -303,6 +657,7 @@ async fn run() -> Result<()> {
         }
         Commands::Doctor { json } => run_doctor(&cfg, json).await,
         Commands::Jobs { command } => run_jobs(&cfg, command),
+        Commands::Lib { command } => run_lib(&cli.config, &cfg, command).await,
         Commands::Daemon => {
             eprintln!("warning: `daemon` is deprecated; use `run`");
             run_daemon(cfg).await
@@ -437,12 +792,43 @@ fn combine_check_codes(a: i32, b: i32) -> i32 {
     }
 }
 
-fn run_init(output: &Path, language: UiLanguage) -> Result<()> {
+fn run_init(output: &Path, catalog_output: Option<&Path>, language: UiLanguage) -> Result<()> {
     use std::io::Write;
 
+    let catalog_path = catalog_output.map(Path::to_path_buf).unwrap_or_else(|| {
+        if output.starts_with("/etc/qb-manager") {
+            PathBuf::from("/var/lib/qb-manager/libraries.yaml")
+        } else {
+            output
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("libraries.yaml")
+        }
+    });
+    let catalog_path = if catalog_path.is_absolute() {
+        catalog_path
+    } else {
+        std::env::current_dir()
+            .context("resolve current directory for catalog path")?
+            .join(catalog_path)
+    };
+    if output.exists() {
+        bail!("{} already exists; refusing to overwrite", output.display());
+    }
+    if catalog_path.exists() {
+        bail!(
+            "{} already exists; refusing to overwrite",
+            catalog_path.display()
+        );
+    }
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create configuration directory {}", parent.display()))?;
+    let catalog =
+        LibraryCatalog::legacy_local("local-main", "Local media library", "/srv/media/library");
+    let store = CatalogStore::new(&catalog_path);
+    store.create(&catalog, Path::new("/srv/qbittorrent/downloads"))?;
+
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -450,10 +836,20 @@ fn run_init(output: &Path, language: UiLanguage) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(output)
-        .with_context(|| format!("create {} (refusing to overwrite)", output.display()))?;
+    let mut file = match options.open(output) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_file(&catalog_path);
+            let _ = std::fs::remove_file(store.lock_path());
+            return Err(error)
+                .with_context(|| format!("create {} (refusing to overwrite)", output.display()));
+        }
+    };
     let mut template = include_str!("../config.example.yaml").to_string();
+    template = template.replace(
+        "/var/lib/qb-manager/libraries.yaml",
+        &catalog_path.display().to_string(),
+    );
     if matches!(language, UiLanguage::ZhCn) {
         template = template.replace(
             "language: \"en\" # en | zh-CN",
@@ -463,6 +859,7 @@ fn run_init(output: &Path, language: UiLanguage) -> Result<()> {
     file.write_all(template.as_bytes())?;
     file.sync_all()?;
     println!("created {}", output.display());
+    println!("created {}", catalog_path.display());
     println!(
         "next: edit paths and credentials, then run `qb-manager --config {} doctor`",
         output.display()
@@ -477,6 +874,14 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
     let mut client = QbClient::new(cfg)?;
     let version = client.version().await?;
     let torrents = client.list_torrents().await?;
+    let catalog = load_library_catalog_read_only(cfg)?;
+    let read_only_state = if cfg.runtime.state_db.is_file() {
+        Some(qb_manager::state::StateStore::open_read_only(
+            &cfg.runtime.state_db,
+        )?)
+    } else {
+        None
+    };
     let mut managed = 0usize;
     let mut archive = 0usize;
     let mut dead = 0usize;
@@ -496,7 +901,26 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
         let host = cfg.map_to_host(Path::new(&torrent.content_path));
         if cfg.archive.enabled && is_eligible(torrent, &cfg.paths.download_dir, &host) {
             archive += 1;
-            println!("plan\tarchive\t{short_hash}\t{name}");
+            let (library_id, route) = if let Some(assignment) = read_only_state
+                .as_ref()
+                .map(|state| {
+                    state.torrent_library_assignment_at_epoch(
+                        &torrent.hash,
+                        catalog.assignment_epoch,
+                    )
+                })
+                .transpose()?
+                .flatten()
+            {
+                (assignment.library_id, "assignment")
+            } else {
+                (catalog.active_library.clone(), "global")
+            };
+            println!(
+                "plan\tarchive\t{short_hash}\tlibrary={}\troute={}\t{name}",
+                cli_field(&library_id),
+                route
+            );
             continue;
         }
         if let Some(signal) = classify_dead_signal(torrent, &cfg.dead_torrent) {
@@ -543,7 +967,7 @@ async fn run_once(cfg: &Config) -> Result<()> {
         info!(pruned, "pruned old durable history");
     }
     if cfg.actions_enabled() {
-        qb_manager::archive::reconcile_pending(cfg, &state)?;
+        qb_manager::archive::reconcile_pending_async(cfg, &cfg.runtime.state_db).await?;
     }
 
     let qb_http = reqwest::Client::builder()
@@ -602,11 +1026,56 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         .filter(|torrent| torrent.progress < 1.0)
         .count();
     let state_initialized = cfg.runtime.state_db.is_file();
-    let (hooks, archives, notifications) = if state_initialized {
-        qb_manager::state::StateStore::open(&cfg.runtime.state_db)?.counts()?
+    let state = if state_initialized {
+        Some(qb_manager::state::StateStore::open_read_only(
+            &cfg.runtime.state_db,
+        )?)
+    } else {
+        None
+    };
+    let (hooks, archives, notifications) = if let Some(state) = &state {
+        state.counts()?
     } else {
         (0, 0, 0)
     };
+    let catalog = load_library_catalog(cfg)?;
+    let statuses = state
+        .as_ref()
+        .map(|state| state.list_library_snapshot_statuses())
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<std::collections::HashMap<_, _>>();
+    let assignment_count = state
+        .as_ref()
+        .and_then(|state| {
+            state
+                .list_torrent_library_assignments_at_epoch(catalog.assignment_epoch)
+                .ok()
+        })
+        .map_or(0, |assignments| assignments.len());
+    let library_rows = catalog
+        .libraries
+        .iter()
+        .map(|library| {
+            let status = statuses.get(&library.id);
+            serde_json::json!({
+                "id": library.id,
+                "name": library.name,
+                "kind": library_kind_name(library.kind()),
+                "path": library.root(),
+                "active": library.id == catalog.active_library,
+                "enabled": library.enabled,
+                "archive_enabled": library.archive_enabled,
+                "health": status.map_or("unknown", |status| status.health_state.as_str()),
+                "health_message": status.and_then(|status| status.health_message.as_deref()),
+                "index": status.map_or("never", |status| status.index_state.as_str()),
+                "indexed_at": status.and_then(|status| status.indexed_at),
+                "entries": status.map_or(0, |status| status.entry_count),
+            })
+        })
+        .collect::<Vec<_>>();
     if json {
         println!(
             "{}",
@@ -624,6 +1093,13 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                     "hooks": hooks,
                     "archives": archives,
                     "notifications": notifications
+                },
+                "libraries": {
+                    "active": catalog.active_library,
+                    "revision": catalog.revision,
+                    "assignment_epoch": catalog.assignment_epoch,
+                    "per_torrent_assignments": assignment_count,
+                    "items": library_rows
                 },
                 "state": {
                     "initialized": state_initialized,
@@ -650,6 +1126,22 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             downloading
         );
         println!("jobs\thooks={hooks} archives={archives} notifications={notifications}");
+        println!(
+            "libraries\tactive={} revision={} assignments={}",
+            catalog.active_library, catalog.revision, assignment_count
+        );
+        for library in &library_rows {
+            println!(
+                "library\t{}\t{}\tactive={}\thealth={}\tindex={}\tentries={}\t{}",
+                library["id"].as_str().unwrap_or("?"),
+                library["kind"].as_str().unwrap_or("?"),
+                library["active"].as_bool().unwrap_or(false),
+                library["health"].as_str().unwrap_or("unknown"),
+                library["index"].as_str().unwrap_or("never"),
+                library["entries"].as_u64().unwrap_or(0),
+                library["path"].as_str().unwrap_or("")
+            );
+        }
         println!(
             "state\t{}\t{}",
             if state_initialized {
@@ -728,35 +1220,148 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
             );
         }
     }
-    for (name, path) in [
-        ("download_dir", &cfg.paths.download_dir),
-        ("dest_dir", &cfg.paths.dest_dir),
-    ] {
-        if path.is_dir() {
+    if cfg.paths.download_dir.is_dir() {
+        doctor_check(
+            &mut checks,
+            DoctorLevel::Pass,
+            "download_dir",
+            cfg.paths.download_dir.display().to_string(),
+            None::<String>,
+        );
+    } else {
+        doctor_check(
+            &mut checks,
+            DoctorLevel::Fail,
+            "download_dir",
+            format!("{} is not a directory", cfg.paths.download_dir.display()),
+            Some(format!(
+                "create {} and grant the service user access",
+                cfg.paths.download_dir.display()
+            )),
+        );
+    }
+    match load_library_catalog(cfg) {
+        Ok(catalog) => {
+            let index_statuses = if cfg.runtime.state_db.is_file() {
+                qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)
+                    .and_then(|state| state.list_library_snapshot_statuses())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|status| (status.library_id.clone(), status))
+                    .collect::<std::collections::HashMap<_, _>>()
+            } else {
+                std::collections::HashMap::new()
+            };
             doctor_check(
                 &mut checks,
                 DoctorLevel::Pass,
-                name,
-                path.display().to_string(),
+                "library_catalog",
+                format!(
+                    "{} libraries; active={} revision={}",
+                    catalog.libraries.len(),
+                    catalog.active_library,
+                    catalog.revision
+                ),
                 None::<String>,
             );
-        } else {
-            let required = name == "download_dir" || cfg.archive.enabled;
-            doctor_check(
-                &mut checks,
-                if required {
-                    DoctorLevel::Fail
+            for library in &catalog.libraries {
+                let check_name = format!("library.{}", library.id);
+                if !library.enabled {
+                    doctor_check(
+                        &mut checks,
+                        DoctorLevel::Pass,
+                        check_name,
+                        "disabled; live health and index checks skipped",
+                        None::<String>,
+                    );
+                    continue;
+                }
+                match check_one_library(library, false) {
+                    Ok(detail) => doctor_check(
+                        &mut checks,
+                        DoctorLevel::Pass,
+                        check_name.clone(),
+                        detail,
+                        None::<String>,
+                    ),
+                    Err(error) => {
+                        let required = cfg.archive.enabled
+                            && library.id == catalog.active_library
+                            && library.archive_enabled;
+                        doctor_check(
+                            &mut checks,
+                            if required {
+                                DoctorLevel::Fail
+                            } else {
+                                DoctorLevel::Warn
+                            },
+                            check_name.clone(),
+                            format!("{error:#}"),
+                            Some(if library.kind() == LibraryKind::RcloneMount {
+                                "restore the fuse.rclone mount and verify the remote/config"
+                            } else {
+                                "create the directory and grant the service user access"
+                            }),
+                        );
+                    }
+                }
+                let index_name = format!("library_index.{}", library.id);
+                if let Some(status) = index_statuses.get(&library.id) {
+                    let expired = status.indexed_at.is_none_or(|indexed_at| {
+                        now_unix().saturating_sub(indexed_at)
+                            >= i64::try_from(library.index_interval_secs).unwrap_or(i64::MAX)
+                    });
+                    let fresh = status.index_state == "fresh" && !expired;
+                    doctor_check(
+                        &mut checks,
+                        if fresh {
+                            DoctorLevel::Pass
+                        } else {
+                            DoctorLevel::Warn
+                        },
+                        index_name,
+                        format!(
+                            "state={} entries={} indexed_at={}",
+                            if expired {
+                                "stale"
+                            } else {
+                                &status.index_state
+                            },
+                            status.entry_count,
+                            status
+                                .indexed_at
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "never".to_string())
+                        ),
+                        (!fresh).then_some("run `qb lib refresh` and inspect library health"),
+                    );
                 } else {
-                    DoctorLevel::Warn
-                },
-                name,
-                format!("{} is not a directory", path.display()),
-                Some(format!(
-                    "create {} and grant the service user access",
-                    path.display()
-                )),
-            );
+                    doctor_check(
+                        &mut checks,
+                        DoctorLevel::Warn,
+                        index_name,
+                        "index has never been built",
+                        Some("run `qb lib refresh`"),
+                    );
+                }
+            }
+            if cfg.uses_library_catalog() && !cfg.libraries.catalog_file.is_file() {
+                doctor_check(
+                    &mut checks,
+                    DoctorLevel::Fail,
+                    "library_catalog_file",
+                    format!("{} is not a file", cfg.libraries.catalog_file.display()),
+                    Some("run `qb lib migrate` or install libraries.example.yaml"),
+                );
+            }
         }
+        Err(error) => doctor_check(
+            &mut checks,
+            DoctorLevel::Fail,
+            "library_catalog",
+            format!("{error:#}"),
+            Some("fix the catalog or run `qb lib migrate --dry-run`"),
+        ),
     }
     let state_parent = cfg
         .runtime
@@ -1000,7 +1605,10 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
                 bail!("archive job not found: {hash}");
             };
             if !state.cancel_archive_job(&hash)? {
-                bail!("archive job is already completed or cancelled: {hash}");
+                bail!(
+                    "archive job {hash} in state {} cannot be cancelled safely",
+                    job.state
+                );
             }
             println!("cancelled automatic recovery for {hash}");
             println!("source\t{}", job.source);
@@ -1010,6 +1618,1140 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Result<()> {
+    if matches!(&command, LibCommand::Migrate { .. }) {
+        let LibCommand::Migrate { dry_run } = command else {
+            unreachable!();
+        };
+        return migrate_library_config(config_path, cfg, dry_run);
+    }
+    if !cfg.uses_library_catalog() {
+        bail!(
+            "media-library changes require config_version 2; run `qb lib migrate --dry-run` first"
+        );
+    }
+
+    let store = CatalogStore::new(&cfg.libraries.catalog_file);
+    match command {
+        LibCommand::List { json } => {
+            let catalog = store.load(&cfg.paths.download_dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            } else {
+                println!(
+                    "active\t{}\trevision={}\tassignment_epoch={}",
+                    catalog.active_library, catalog.revision, catalog.assignment_epoch
+                );
+                for library in &catalog.libraries {
+                    println!(
+                        "{}\t{}\t{}\t{}\tenabled={}\tarchive={}\t{}",
+                        if library.id == catalog.active_library {
+                            "*"
+                        } else {
+                            "-"
+                        },
+                        library.id,
+                        library_kind_name(library.kind()),
+                        library.name,
+                        library.enabled,
+                        library.archive_enabled,
+                        library.root().display()
+                    );
+                }
+            }
+        }
+        LibCommand::Show { id, json } => {
+            let catalog = store.load(&cfg.paths.download_dir)?;
+            let library = catalog
+                .find(&id)
+                .with_context(|| format!("library not found: {id}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(library)?);
+            } else {
+                println!("id\t{}", library.id);
+                println!("name\t{}", library.name);
+                println!("kind\t{}", library_kind_name(library.kind()));
+                println!("path\t{}", library.root().display());
+                println!("enabled\t{}", library.enabled);
+                println!("archive_enabled\t{}", library.archive_enabled);
+                println!("active\t{}", library.id == catalog.active_library);
+                println!("index_interval_secs\t{}", library.index_interval_secs);
+                if let LibraryBackend::RcloneMount {
+                    remote_root,
+                    rclone_config,
+                    rclone_binary,
+                    transfers,
+                    checkers,
+                    multi_thread_streams,
+                    ..
+                } = &library.backend
+                {
+                    println!("remote\t{remote_root}");
+                    println!("rclone_config\t{}", rclone_config.display());
+                    println!("rclone_binary\t{}", rclone_binary.display());
+                    println!("transfers\t{transfers}");
+                    println!("checkers\t{checkers}");
+                    println!("multi_thread_streams\t{multi_thread_streams}");
+                }
+            }
+        }
+        LibCommand::Add { command } => {
+            let (library, use_now) = match command {
+                LibAddCommand::Local {
+                    id,
+                    path,
+                    name,
+                    use_now,
+                } => (
+                    Library {
+                        name: name.unwrap_or_else(|| id.clone()),
+                        id,
+                        enabled: true,
+                        archive_enabled: true,
+                        index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                        backend: LibraryBackend::Local { root: path },
+                    },
+                    use_now,
+                ),
+                LibAddCommand::Rclone {
+                    id,
+                    mount,
+                    remote,
+                    rclone_config,
+                    binary,
+                    name,
+                    use_now,
+                } => (
+                    Library {
+                        name: name.unwrap_or_else(|| id.clone()),
+                        id,
+                        enabled: true,
+                        archive_enabled: true,
+                        index_interval_secs: DEFAULT_RCLONE_INDEX_INTERVAL_SECS,
+                        backend: LibraryBackend::RcloneMount {
+                            mount_path: mount,
+                            remote_root: remote,
+                            rclone_config,
+                            rclone_binary: binary,
+                            transfers: DEFAULT_RCLONE_TRANSFERS,
+                            checkers: DEFAULT_RCLONE_CHECKERS,
+                            multi_thread_streams: DEFAULT_RCLONE_MULTI_THREAD_STREAMS,
+                        },
+                    },
+                    use_now,
+                ),
+            };
+            let id = library.id.clone();
+            let catalog = if store.path().exists() {
+                let update_id = id.clone();
+                store.update(&cfg.paths.download_dir, move |catalog| {
+                    if catalog.find(&update_id).is_some() {
+                        bail!("library already exists: {update_id}");
+                    }
+                    catalog.libraries.push(library);
+                    if use_now {
+                        catalog.active_library = update_id.clone();
+                    }
+                    Ok(())
+                })?
+            } else {
+                let catalog = LibraryCatalog {
+                    catalog_version: CATALOG_VERSION,
+                    revision: 1,
+                    assignment_epoch: 0,
+                    active_library: id.clone(),
+                    libraries: vec![library],
+                };
+                store.create(&catalog, &cfg.paths.download_dir)?
+            };
+            println!("added library {id}");
+            println!("active\t{}", catalog.active_library);
+            println!("revision\t{}", catalog.revision);
+        }
+        LibCommand::Edit {
+            id,
+            name,
+            path,
+            remote,
+            rclone_config,
+            binary,
+            transfers,
+            checkers,
+            multi_thread_streams,
+            index_interval_secs,
+            archive_enabled,
+        } => {
+            let guard = if path.is_some() || remote.is_some() || rclone_config.is_some() {
+                LibraryMutationGuard::NoUnfinishedJobs
+            } else {
+                LibraryMutationGuard::None
+            };
+            let catalog = guarded_library_update(cfg, &store, &id, guard, |catalog| {
+                let library = catalog
+                    .libraries
+                    .iter_mut()
+                    .find(|library| library.id == id)
+                    .with_context(|| format!("library not found: {id}"))?;
+                if let Some(name) = &name {
+                    library.name = name.clone();
+                }
+                if let Some(interval) = index_interval_secs {
+                    library.index_interval_secs = interval;
+                }
+                if let Some(value) = archive_enabled {
+                    library.archive_enabled = value;
+                }
+                match &mut library.backend {
+                    LibraryBackend::Local { root } => {
+                        if remote.is_some()
+                            || rclone_config.is_some()
+                            || binary.is_some()
+                            || transfers.is_some()
+                            || checkers.is_some()
+                            || multi_thread_streams.is_some()
+                        {
+                            bail!("rclone options apply only to rclone libraries");
+                        }
+                        if let Some(path) = &path {
+                            *root = path.clone();
+                        }
+                    }
+                    LibraryBackend::RcloneMount {
+                        mount_path,
+                        remote_root,
+                        rclone_config: config,
+                        rclone_binary,
+                        transfers: current_transfers,
+                        checkers: current_checkers,
+                        multi_thread_streams: current_streams,
+                    } => {
+                        if let Some(path) = &path {
+                            *mount_path = path.clone();
+                        }
+                        if let Some(remote) = &remote {
+                            *remote_root = remote.clone();
+                        }
+                        if let Some(value) = &rclone_config {
+                            *config = value.clone();
+                        }
+                        if let Some(value) = &binary {
+                            *rclone_binary = value.clone();
+                        }
+                        if let Some(value) = transfers {
+                            *current_transfers = value;
+                        }
+                        if let Some(value) = checkers {
+                            *current_checkers = value;
+                        }
+                        if let Some(value) = multi_thread_streams {
+                            *current_streams = value;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            println!("updated library {id}\trevision={}", catalog.revision);
+        }
+        LibCommand::Enable { id } => {
+            let catalog = store.update(&cfg.paths.download_dir, |catalog| {
+                let library = catalog
+                    .libraries
+                    .iter_mut()
+                    .find(|library| library.id == id)
+                    .with_context(|| format!("library not found: {id}"))?;
+                library.enabled = true;
+                Ok(())
+            })?;
+            println!("enabled library {id}\trevision={}", catalog.revision);
+        }
+        LibCommand::Disable { id } => {
+            let catalog = guarded_library_update(
+                cfg,
+                &store,
+                &id,
+                LibraryMutationGuard::Unreferenced,
+                |catalog| {
+                    if catalog.active_library == id {
+                        bail!("active library cannot be disabled; use another library first");
+                    }
+                    let library = catalog
+                        .libraries
+                        .iter_mut()
+                        .find(|library| library.id == id)
+                        .with_context(|| format!("library not found: {id}"))?;
+                    library.enabled = false;
+                    Ok(())
+                },
+            )?;
+            println!("disabled library {id}\trevision={}", catalog.revision);
+        }
+        LibCommand::Delete { id } => {
+            let catalog = guarded_library_update(
+                cfg,
+                &store,
+                &id,
+                LibraryMutationGuard::Unreferenced,
+                |catalog| {
+                    if catalog.active_library == id {
+                        bail!("active library cannot be deleted; use another library first");
+                    }
+                    let old_len = catalog.libraries.len();
+                    catalog.libraries.retain(|library| library.id != id);
+                    if catalog.libraries.len() == old_len {
+                        bail!("library not found: {id}");
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(state) = open_state_if_initialized(cfg)? {
+                state.remove_library_cached_state(&id)?;
+            }
+            println!("deleted catalog entry {id}\trevision={}", catalog.revision);
+            println!("media files were not changed");
+        }
+        LibCommand::Use { id, all } => {
+            let catalog = store.update(&cfg.paths.download_dir, |catalog| {
+                let library = catalog
+                    .find(&id)
+                    .with_context(|| format!("library not found: {id}"))?;
+                if !library.enabled || !library.archive_enabled {
+                    bail!("library {id} is not enabled for archives");
+                }
+                catalog.active_library = id.clone();
+                if all {
+                    catalog.assignment_epoch = catalog
+                        .assignment_epoch
+                        .checked_add(1)
+                        .context("assignment epoch overflow")?;
+                }
+                Ok(())
+            })?;
+            if all {
+                if let Some(state) = open_state_if_initialized(cfg)? {
+                    state.prune_torrent_library_assignments_before(catalog.assignment_epoch)?;
+                }
+            }
+            println!("active library\t{id}");
+            println!("revision\t{}", catalog.revision);
+            println!("assignment_epoch\t{}", catalog.assignment_epoch);
+            if all {
+                println!("existing per-torrent assignments were invalidated");
+            } else {
+                println!("existing per-torrent assignments were preserved");
+            }
+            println!("current download and seeding paths were not moved");
+        }
+        LibCommand::Assign { id, torrents } => {
+            assign_torrents(cfg, &store, &id, &torrents).await?;
+        }
+        LibCommand::Unassign { torrents } => {
+            unassign_torrents(cfg, &torrents).await?;
+        }
+        LibCommand::Assignments { json } => list_assignments(cfg, json)?,
+        LibCommand::Check {
+            id,
+            write_test,
+            json,
+        } => check_libraries(cfg, &store, id.as_deref(), write_test, json)?,
+        LibCommand::Refresh { id } => refresh_library_indexes(cfg, &store, id.as_deref())?,
+        LibCommand::Migrate { .. } => unreachable!("handled before catalog check"),
+    }
+    Ok(())
+}
+
+fn migrate_library_config(config_path: &Path, cfg: &Config, dry_run: bool) -> Result<()> {
+    if cfg.config_version != 1 {
+        bail!(
+            "configuration is already version {}; migration expects version 1",
+            cfg.config_version
+        );
+    }
+    let catalog = LibraryCatalog::legacy_local(
+        "local-main",
+        "Local media library",
+        cfg.paths.dest_dir.clone(),
+    );
+    catalog.validate(&cfg.paths.download_dir)?;
+    let catalog_path = &cfg.libraries.catalog_file;
+
+    let raw = std::fs::read_to_string(config_path)
+        .with_context(|| format!("read config {}", config_path.display()))?;
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&raw).context("parse raw v1 configuration for migration")?;
+    let root = value
+        .as_mapping_mut()
+        .context("configuration root must be a YAML mapping")?;
+    root.insert(
+        serde_yaml::Value::String("config_version".to_string()),
+        serde_yaml::Value::Number(2_u64.into()),
+    );
+    let paths_key = serde_yaml::Value::String("paths".to_string());
+    let paths = root
+        .get_mut(&paths_key)
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .context("paths must be a YAML mapping")?;
+    paths.remove(serde_yaml::Value::String("dest_dir".to_string()));
+    let mut libraries = serde_yaml::Mapping::new();
+    libraries.insert(
+        serde_yaml::Value::String("catalog_file".to_string()),
+        serde_yaml::Value::String(catalog_path.display().to_string()),
+    );
+    root.insert(
+        serde_yaml::Value::String("libraries".to_string()),
+        serde_yaml::Value::Mapping(libraries),
+    );
+    if dry_run {
+        println!("config\t{}\tversion 1 -> 2", config_path.display());
+        println!("catalog\t{}", catalog_path.display());
+        println!("config_body\tomitted (may contain credentials)");
+        println!("--- libraries.yaml");
+        print!("{}", serde_yaml::to_string(&catalog)?);
+        println!("side_effects\tnone");
+        return Ok(());
+    }
+
+    let migrated = serde_yaml::to_string(&value).context("serialize v2 configuration")?;
+
+    let store = CatalogStore::new(catalog_path);
+    if catalog_path.exists() {
+        let existing = store.load(&cfg.paths.download_dir)?;
+        if existing != catalog {
+            bail!(
+                "library catalog {} already exists with different content",
+                catalog_path.display()
+            );
+        }
+    } else {
+        store.create(&catalog, &cfg.paths.download_dir)?;
+    }
+
+    let mut backup_os = config_path.as_os_str().to_os_string();
+    backup_os.push(".v1.bak");
+    let backup = PathBuf::from(backup_os);
+    if !backup.exists() {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&backup)
+            .with_context(|| format!("create migration backup {}", backup.display()))?;
+        std::io::Write::write_all(&mut file, raw.as_bytes())?;
+        file.sync_all()?;
+    }
+    write_config_atomic(config_path, migrated.as_bytes())?;
+    println!("created catalog\t{}", catalog_path.display());
+    println!("backed up v1 config\t{}", backup.display());
+    println!("migrated config\t{}", config_path.display());
+    println!("active library\tlocal-main");
+    Ok(())
+}
+
+fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.yaml"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let prior = std::fs::metadata(path).ok();
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = prior
+                .as_ref()
+                .map(|metadata| metadata.permissions().mode() & 0o777)
+                .unwrap_or(0o600);
+            options.mode(mode);
+        }
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("create temporary config {}", temp.display()))?;
+        #[cfg(unix)]
+        if let Some(metadata) = &prior {
+            use std::os::unix::fs::MetadataExt;
+            match std::os::unix::fs::chown(&temp, Some(metadata.uid()), Some(metadata.gid())) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error).context("preserve config ownership"),
+            }
+        }
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("atomically replace config {}", path.display()))?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn open_state_if_initialized(cfg: &Config) -> Result<Option<qb_manager::state::StateStore>> {
+    if cfg.runtime.state_db.is_file() {
+        Ok(Some(qb_manager::state::StateStore::open(
+            &cfg.runtime.state_db,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn guarded_library_update<F>(
+    cfg: &Config,
+    store: &CatalogStore,
+    library_id: &str,
+    guard: LibraryMutationGuard,
+    update: F,
+) -> Result<LibraryCatalog>
+where
+    F: FnOnce(&mut LibraryCatalog) -> Result<()>,
+{
+    // Opening/migrating SQLite happens before the catalog lock. All operations that hold both
+    // resources then follow the same order as assignment and detach: catalog -> SQLite.
+    let state = if guard == LibraryMutationGuard::None {
+        None
+    } else {
+        open_state_if_initialized(cfg)?
+    };
+    store.update(&cfg.paths.download_dir, |catalog| {
+        match guard {
+            LibraryMutationGuard::None => {}
+            LibraryMutationGuard::NoUnfinishedJobs => {
+                if library_has_unfinished_jobs(state.as_ref(), library_id)? {
+                    bail!(
+                        "library {library_id} has unfinished archive jobs; its target cannot be changed"
+                    );
+                }
+            }
+            LibraryMutationGuard::Unreferenced => {
+                ensure_library_unreferenced(catalog, state.as_ref(), library_id)?;
+            }
+        }
+        update(catalog)
+    })
+}
+
+fn library_has_unfinished_jobs(
+    state: Option<&qb_manager::state::StateStore>,
+    library_id: &str,
+) -> Result<bool> {
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    Ok(state
+        .pending_archive_jobs()?
+        .iter()
+        .any(|job| job.library_id == library_id))
+}
+
+fn ensure_library_unreferenced(
+    catalog: &LibraryCatalog,
+    state: Option<&qb_manager::state::StateStore>,
+    library_id: &str,
+) -> Result<()> {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    if state
+        .pending_archive_jobs()?
+        .iter()
+        .any(|job| job.library_id == library_id)
+    {
+        bail!("library {library_id} has unfinished archive jobs");
+    }
+    if state
+        .list_torrent_library_assignments_at_epoch(catalog.assignment_epoch)?
+        .iter()
+        .any(|assignment| assignment.library_id == library_id)
+    {
+        bail!("library {library_id} is referenced by per-torrent assignments");
+    }
+    Ok(())
+}
+
+fn resolve_live_torrent_selectors<'a>(
+    torrents: &'a [qb_manager::qb::Torrent],
+    selectors: &[String],
+) -> Result<Vec<&'a qb_manager::qb::Torrent>> {
+    let mut resolved = Vec::with_capacity(selectors.len());
+    let mut seen = std::collections::HashSet::new();
+    for selector in selectors {
+        let selector = selector.trim().to_ascii_lowercase();
+        if selector.is_empty() {
+            bail!("torrent selector cannot be empty");
+        }
+        let mut matches = torrents.iter().filter(|torrent| {
+            let hash = torrent.hash.to_ascii_lowercase();
+            hash == selector || hash.starts_with(&selector)
+        });
+        let first = matches.next();
+        let second = matches.next();
+        let torrent = match (first, second) {
+            (Some(torrent), None) => torrent,
+            (None, _) => bail!("live torrent not found for selector {selector}"),
+            (Some(_), Some(_)) => bail!("torrent selector is ambiguous: {selector}"),
+        };
+        if seen.insert(torrent.hash.to_ascii_lowercase()) {
+            resolved.push(torrent);
+        }
+    }
+    Ok(resolved)
+}
+
+async fn assign_torrents(
+    cfg: &Config,
+    store: &CatalogStore,
+    library_id: &str,
+    selectors: &[String],
+) -> Result<()> {
+    let mut client = QbClient::new(cfg)?;
+    let torrents = client.list_torrents().await?;
+    let selected = resolve_live_torrent_selectors(&torrents, selectors)?;
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    store.with_locked_catalog(&cfg.paths.download_dir, |catalog| {
+        let library = catalog
+            .find(library_id)
+            .with_context(|| format!("library not found: {library_id}"))?;
+        if !library.enabled || !library.archive_enabled {
+            bail!("library {library_id} is not enabled for archives");
+        }
+        let assignments = selected
+            .iter()
+            .map(
+                |torrent| qb_manager::state::TorrentLibraryAssignmentUpsert {
+                    hash: torrent.hash.clone(),
+                    library_id: library_id.to_string(),
+                    assignment_epoch: catalog.assignment_epoch,
+                    name_snapshot: Some(torrent.name.clone()),
+                },
+            )
+            .collect::<Vec<_>>();
+        state.set_torrent_library_assignments(&assignments)?;
+        Ok(())
+    })?;
+    for torrent in selected {
+        println!(
+            "assigned\t{}\t{}\t{}",
+            torrent.hash,
+            library_id,
+            cli_field(&torrent.name)
+        );
+    }
+    println!("current download and seeding paths were not moved");
+    Ok(())
+}
+
+async fn unassign_torrents(cfg: &Config, selectors: &[String]) -> Result<()> {
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    let assignments = state.list_torrent_library_assignments()?;
+    let mut client = QbClient::new(cfg)?;
+    let live = client.list_torrents().await?;
+    let mut candidate_hashes = live
+        .iter()
+        .map(|torrent| torrent.hash.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    candidate_hashes.extend(
+        assignments
+            .iter()
+            .map(|assignment| assignment.hash.to_ascii_lowercase()),
+    );
+    candidate_hashes.sort();
+    candidate_hashes.dedup();
+
+    let mut resolved = Vec::new();
+    for selector in selectors {
+        let selector = selector.trim().to_ascii_lowercase();
+        let matches = candidate_hashes
+            .iter()
+            .filter(|hash| **hash == selector || hash.starts_with(&selector))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [hash] => resolved.push((*hash).clone()),
+            [] => bail!("torrent assignment not found for selector {selector}"),
+            _ => bail!("torrent selector is ambiguous: {selector}"),
+        }
+    }
+    resolved.sort();
+    resolved.dedup();
+    let removed = state.remove_torrent_library_assignments(&resolved)?;
+    if removed != resolved.len() {
+        bail!("one or more torrents have no assignment; no partial route change was committed");
+    }
+    for hash in resolved {
+        println!("unassigned\t{hash}");
+    }
+    println!("the current global library now applies");
+    Ok(())
+}
+
+fn list_assignments(cfg: &Config, json: bool) -> Result<()> {
+    let catalog = load_library_catalog(cfg)?;
+    let assignments = if let Some(state) = open_state_if_initialized(cfg)? {
+        state.list_torrent_library_assignments_at_epoch(catalog.assignment_epoch)?
+    } else {
+        Vec::new()
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&assignments)?);
+    } else if assignments.is_empty() {
+        println!("no active per-torrent assignments");
+    } else {
+        for assignment in assignments {
+            println!(
+                "{}\t{}\tepoch={}\t{}",
+                assignment.hash,
+                assignment.library_id,
+                assignment.assignment_epoch,
+                assignment.name_snapshot.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_libraries(
+    cfg: &Config,
+    store: &CatalogStore,
+    selected_id: Option<&str>,
+    write_test: bool,
+    json: bool,
+) -> Result<()> {
+    let catalog = store.load(&cfg.paths.download_dir)?;
+    if let Some(id) = selected_id {
+        catalog
+            .find(id)
+            .with_context(|| format!("library not found: {id}"))?;
+    }
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    let mut rows = Vec::new();
+    let mut failures = 0usize;
+    for library in catalog
+        .libraries
+        .iter()
+        .filter(|library| selected_id.is_none_or(|id| library.id == id))
+    {
+        let result = check_one_library(library, write_test);
+        let (health, detail) = match &result {
+            Ok(detail) => ("healthy", detail.clone()),
+            Err(error) => {
+                failures += 1;
+                ("offline", format!("{error:#}"))
+            }
+        };
+        state.set_library_health_status(&library.id, health, Some(&detail))?;
+        rows.push(serde_json::json!({
+            "id": library.id,
+            "name": library.name,
+            "kind": library_kind_name(library.kind()),
+            "health": health,
+            "detail": detail,
+            "write_test": write_test
+        }));
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": failures == 0,
+                "libraries": rows
+            }))?
+        );
+    } else {
+        for row in &rows {
+            println!(
+                "{}\t{}\t{}\t{}",
+                if row["health"] == "healthy" {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                row["id"].as_str().unwrap_or("?"),
+                row["kind"].as_str().unwrap_or("?"),
+                cli_field(row["detail"].as_str().unwrap_or(""))
+            );
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} media library check(s) failed");
+    }
+    Ok(())
+}
+
+fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
+    match &library.backend {
+        LibraryBackend::Local { root } => {
+            let metadata = std::fs::symlink_metadata(root)
+                .with_context(|| format!("inspect local library {}", root.display()))?;
+            if metadata.file_type().is_symlink() {
+                bail!(
+                    "local library root must not be a symlink: {}",
+                    root.display()
+                );
+            }
+            if !metadata.is_dir() {
+                bail!("{} is not a directory", root.display());
+            }
+            let canonical = std::fs::canonicalize(root)
+                .with_context(|| format!("canonicalize local library {}", root.display()))?;
+            if canonical != *root {
+                bail!(
+                    "local library root must already be canonical: configured {}, resolved {}",
+                    root.display(),
+                    canonical.display()
+                );
+            }
+            std::fs::read_dir(root)
+                .with_context(|| format!("read local library {}", root.display()))?;
+            if write_test && library.archive_enabled {
+                write_probe_local(root)?;
+            }
+            Ok(format!(
+                "local path {} is readable{}",
+                root.display(),
+                if write_test && library.archive_enabled {
+                    " and writable"
+                } else {
+                    ""
+                }
+            ))
+        }
+        LibraryBackend::RcloneMount {
+            mount_path,
+            remote_root,
+            rclone_config,
+            rclone_binary,
+            ..
+        } => {
+            let verified = qb_manager::archive_backend::verify_live_rclone_mount(mount_path)?;
+            if !rclone_config.is_file() {
+                bail!(
+                    "rclone config is not a regular file: {}",
+                    rclone_config.display()
+                );
+            }
+            if !rclone_binary.is_file() {
+                bail!(
+                    "rclone binary is not a regular file: {}",
+                    rclone_binary.display()
+                );
+            }
+            require_rclone_success(
+                library,
+                &["lsjson", remote_root, "--stat"],
+                "probe rclone remote root",
+            )?;
+            if write_test && library.archive_enabled {
+                let probe = remote_child(
+                    remote_root,
+                    &format!(".qb-manager-write-test-{}", uuid::Uuid::new_v4().simple()),
+                );
+                require_rclone_success(library, &["touch", &probe], "create rclone write probe")?;
+                let cleanup = require_rclone_success(
+                    library,
+                    &["deletefile", &probe],
+                    "remove rclone write probe",
+                );
+                cleanup?;
+            }
+            Ok(format!(
+                "{} is mounted at {} and remote {} is reachable{}",
+                verified.fs_type,
+                verified.mount_point.display(),
+                remote_root,
+                if write_test && library.archive_enabled {
+                    " and writable"
+                } else {
+                    ""
+                }
+            ))
+        }
+    }
+}
+
+fn write_probe_local(root: &Path) -> Result<()> {
+    let path = root.join(format!(
+        ".qb-manager-write-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        std::io::Write::write_all(&mut file, b"qb-manager write probe\n")?;
+        file.sync_all()?;
+        std::fs::remove_file(&path)?;
+        std::fs::File::open(root)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    result.with_context(|| format!("write probe in {}", root.display()))
+}
+
+fn remote_child(parent: &str, child: &str) -> String {
+    if parent.ends_with(':') || parent.ends_with('/') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+fn rclone_output(library: &Library, args: &[&str]) -> Result<std::process::Output> {
+    let LibraryBackend::RcloneMount {
+        rclone_config,
+        rclone_binary,
+        ..
+    } = &library.backend
+    else {
+        bail!("library {} is not an rclone library", library.id);
+    };
+    let mut command = std::process::Command::new(rclone_binary);
+    command.args(args);
+    command
+        .arg("--config")
+        .arg(rclone_config)
+        .arg("--log-level")
+        .arg("ERROR")
+        .arg("--stats")
+        .arg("0")
+        .env_remove("RCLONE_CONFIG");
+    qb_manager::command::output_with_timeout(&mut command, Duration::from_secs(120))
+        .with_context(|| format!("run rclone for library {}", library.id))
+}
+
+fn require_rclone_success(library: &Library, args: &[&str], operation: &str) -> Result<Vec<u8>> {
+    let output = rclone_output(library, args)?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    bail!(
+        "{operation} failed for {} (exit {:?}): {}",
+        library.id,
+        output.status.code(),
+        truncate(detail.trim(), 1000)
+    )
+}
+
+fn refresh_library_indexes(
+    cfg: &Config,
+    store: &CatalogStore,
+    selected_id: Option<&str>,
+) -> Result<()> {
+    let catalog = store.load(&cfg.paths.download_dir)?;
+    if let Some(id) = selected_id {
+        catalog
+            .find(id)
+            .with_context(|| format!("library not found: {id}"))?;
+    }
+    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    let mut failed = Vec::new();
+    for library in catalog.libraries.iter().filter(|library| {
+        library.enabled && selected_id.is_none_or(|selected| selected == library.id)
+    }) {
+        match scan_library_index(cfg, library) {
+            Ok(entries) => {
+                let status = state.replace_library_index(&library.id, &entries)?;
+                state.set_library_health_status(&library.id, "healthy", None)?;
+                println!(
+                    "refreshed\t{}\tentries={}\trevision={}",
+                    library.id, status.entry_count, status.snapshot_revision
+                );
+            }
+            Err(error) => {
+                let detail = format!("{error:#}");
+                state.set_library_index_status(&library.id, "stale", Some(&detail))?;
+                state.set_library_health_status(&library.id, "offline", Some(&detail))?;
+                eprintln!("failed\t{}\t{}", library.id, cli_field(&detail));
+                failed.push(library.id.clone());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!("library index refresh failed: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+async fn refresh_due_library_indexes(cfg: &Config) -> Result<()> {
+    if !cfg.uses_library_catalog() {
+        return Ok(());
+    }
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let catalog = load_runtime_library_catalog(&cfg)?;
+        let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+        let statuses = state
+            .list_library_snapshot_statuses()?
+            .into_iter()
+            .map(|status| (status.library_id.clone(), status))
+            .collect::<std::collections::HashMap<_, _>>();
+        let now = now_unix();
+        for library in catalog.libraries.iter().filter(|library| library.enabled) {
+            let due = statuses.get(&library.id).is_none_or(|status| {
+                status.indexed_at.is_none_or(|indexed_at| {
+                    now.saturating_sub(indexed_at)
+                        >= i64::try_from(library.index_interval_secs).unwrap_or(i64::MAX)
+                })
+            });
+            if !due {
+                continue;
+            }
+            match scan_library_index(&cfg, library) {
+                Ok(entries) => {
+                    let status = state.replace_library_index(&library.id, &entries)?;
+                    state.set_library_health_status(&library.id, "healthy", None)?;
+                    info!(
+                        library = %library.id,
+                        entries = status.entry_count,
+                        revision = status.snapshot_revision,
+                        "library index refreshed"
+                    );
+                }
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    state.set_library_index_status(&library.id, "stale", Some(&detail))?;
+                    state.set_library_health_status(&library.id, "offline", Some(&detail))?;
+                    warn!(library = %library.id, error = %detail, "library index refresh failed; keeping last snapshot");
+                }
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("library index worker panicked")??;
+    Ok(())
+}
+
+fn scan_library_index(
+    cfg: &Config,
+    library: &Library,
+) -> Result<Vec<qb_manager::state::LibraryIndexEntry>> {
+    match &library.backend {
+        LibraryBackend::Local { root } => scan_local_library_index(cfg, &library.id, root),
+        LibraryBackend::RcloneMount {
+            mount_path,
+            remote_root,
+            ..
+        } => {
+            qb_manager::archive_backend::verify_live_rclone_mount(mount_path)?;
+            let stdout = require_rclone_success(
+                library,
+                &["lsjson", remote_root, "--no-mimetype"],
+                "list rclone library",
+            )?;
+            let values: Vec<serde_json::Value> =
+                serde_json::from_slice(&stdout).context("parse rclone lsjson response")?;
+            let mut entries = Vec::new();
+            for value in values {
+                let name = value
+                    .get("Name")
+                    .or_else(|| value.get("Path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if name.is_empty() || name.starts_with('.') || name.contains('/') {
+                    continue;
+                }
+                entries.push(make_library_index_entry(
+                    cfg,
+                    &library.id,
+                    name,
+                    name,
+                    if value
+                        .get("IsDir")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "directory"
+                    } else {
+                        "file"
+                    },
+                    value.get("Size").and_then(serde_json::Value::as_i64),
+                ));
+            }
+            Ok(entries)
+        }
+    }
+}
+
+fn scan_local_library_index(
+    cfg: &Config,
+    library_id: &str,
+    root: &Path,
+) -> Result<Vec<qb_manager::state::LibraryIndexEntry>> {
+    let mut entries = Vec::new();
+    for entry in
+        std::fs::read_dir(root).with_context(|| format!("read library root {}", root.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() && !file_type.is_file() {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        entries.push(make_library_index_entry(
+            cfg,
+            library_id,
+            &name,
+            &name,
+            if file_type.is_dir() {
+                "directory"
+            } else {
+                "file"
+            },
+            file_type
+                .is_file()
+                .then(|| i64::try_from(metadata.len()).unwrap_or(i64::MAX)),
+        ));
+    }
+    Ok(entries)
+}
+
+fn make_library_index_entry(
+    cfg: &Config,
+    library_id: &str,
+    name: &str,
+    relative_path: &str,
+    entry_kind: &str,
+    size_bytes: Option<i64>,
+) -> qb_manager::state::LibraryIndexEntry {
+    qb_manager::state::LibraryIndexEntry {
+        library_id: library_id.to_string(),
+        normalized_code: qb_manager::code::extract_normalized_code_with_strip(
+            name,
+            &cfg.rules.code_strip_patterns,
+        )
+        .unwrap_or_default(),
+        name: name.to_string(),
+        relative_path: relative_path.to_string(),
+        entry_kind: entry_kind.to_string(),
+        size_bytes,
+        modified_at: None,
+        indexed_at: 0,
+    }
 }
 
 fn cli_field(value: &str) -> String {
@@ -1033,7 +2775,16 @@ async fn run_grep(
 
     let mut hits = Vec::new();
     if !qb_only {
-        hits.extend(search_library(cfg, query)?);
+        if cfg.uses_library_catalog() {
+            let catalog = load_library_catalog(cfg)?;
+            if !cfg.runtime.state_db.is_file() {
+                bail!("library index is not initialized; run `qb lib refresh` before searching");
+            }
+            let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
+            hits.extend(search_cached_libraries(cfg, &catalog, &state, query)?);
+        } else {
+            hits.extend(search_library(cfg, query)?);
+        }
     }
     if !lib_only {
         let mut client = QbClient::new(cfg)?;
@@ -1059,11 +2810,26 @@ async fn run_grep(
 }
 
 async fn run_daemon(cfg: Config) -> Result<()> {
+    let startup_catalog = load_library_catalog(&cfg)?;
     info!("qb-manager starting");
     info!(endpoint = %cfg.qbittorrent.endpoint, "qBittorrent");
     info!(api_key = %cfg.api_key_preview(), "auth");
     info!(download_dir = %cfg.paths.download_dir.display(), "download_dir");
-    info!(dest_dir = %cfg.paths.dest_dir.display(), "dest_dir");
+    info!(
+        active_library = %startup_catalog.active_library,
+        libraries = startup_catalog.libraries.len(),
+        catalog_revision = startup_catalog.revision,
+        "media libraries"
+    );
+    for library in &startup_catalog.libraries {
+        info!(
+            library = %library.id,
+            kind = library_kind_name(library.kind()),
+            path = %library.root().display(),
+            active = library.id == startup_catalog.active_library,
+            "media library"
+        );
+    }
     info!(
         min_file_size_mb = cfg.rules.min_file_size_mb,
         archive_states = "stoppedUP|pausedUP",
@@ -1139,7 +2905,8 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         "durable state ready"
     );
     if cfg.actions_enabled() {
-        let recovered = qb_manager::archive::reconcile_pending(&cfg, &state)?;
+        let recovered =
+            qb_manager::archive::reconcile_pending_async(&cfg, &cfg.runtime.state_db).await?;
         if recovered > 0 {
             info!(recovered, "reconciled durable archive jobs");
         }
@@ -1560,9 +3327,18 @@ async fn run_check_dup(
     let mut client = QbClient::new(cfg)?;
     let torrents = client.list_torrents().await?;
     let library = if cfg.dup_check.check_library {
-        build_library_index(cfg)
+        if cfg.uses_library_catalog() {
+            if !cfg.runtime.state_db.is_file() {
+                bail!("library index is not initialized; run `qb lib refresh`");
+            }
+            let catalog = load_library_catalog(cfg)?;
+            let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
+            build_cached_library_index(&catalog, &state)?
+        } else {
+            build_library_index(cfg)
+        }
     } else {
-        std::collections::HashMap::new()
+        LibraryIndex::new()
     };
     let qb_index = build_qb_index(&torrents, "", &cfg.rules.code_strip_patterns);
 
@@ -1589,6 +3365,7 @@ async fn run_check_dup(
     match report.status {
         DupStatus::Ok => Ok(0),
         DupStatus::NoCode => Ok(3),
+        DupStatus::Incomplete => Ok(3),
         DupStatus::Duplicate => {
             let prev = state.get(&report.hash).map(|e| e.status.clone());
             let should_notify = force_notify
@@ -1598,7 +3375,13 @@ async fn run_check_dup(
                 );
             if should_notify && report.hash != "name" {
                 let queued = notifier
-                    .notify_duplicate(&report.hash, &format_dup_telegram(&report))
+                    .notify_duplicate(
+                        &report.hash,
+                        &format_dup_telegram(
+                            &report,
+                            cfg.notify.telegram.language.eq_ignore_ascii_case("zh-cn"),
+                        ),
+                    )
                     .await;
                 if queued {
                     state.set(
@@ -1614,7 +3397,13 @@ async fn run_check_dup(
                 // name-only CLI: notify without state key if force
                 if force_notify {
                     notifier
-                        .notify_duplicate("name", &format_dup_telegram(&report))
+                        .notify_duplicate(
+                            "name",
+                            &format_dup_telegram(
+                                &report,
+                                cfg.notify.telegram.language.eq_ignore_ascii_case("zh-cn"),
+                            ),
+                        )
                         .await;
                 }
             } else {
@@ -1631,7 +3420,7 @@ async fn drain_dup_queue(
     notifier: &Notifier,
     dup_state: &mut DupState,
     torrents: &[qb_manager::qb::Torrent],
-    library: &std::collections::HashMap<String, PathBuf>,
+    library: &LibraryIndex,
 ) -> usize {
     if !cfg.dup_check.enabled {
         return 0;
@@ -1675,7 +3464,7 @@ async fn process_dup_hash(
     notifier: &Notifier,
     dup_state: &mut DupState,
     torrents: &[qb_manager::qb::Torrent],
-    library: &std::collections::HashMap<String, PathBuf>,
+    library: &LibraryIndex,
     qb_index: &std::collections::HashMap<String, Vec<(String, String)>>,
     hash: &str,
     force_notify: bool,
@@ -1702,14 +3491,15 @@ async fn process_dup_hash(
         qb_index,
     );
     log_dup_report(&report);
-    dup_state.mark_seen(&t.hash);
-
     match report.status {
         DupStatus::Ok | DupStatus::NoCode => {
+            dup_state.mark_seen(&t.hash);
             let _ = dup_state.save(&cfg.dup_check.state_file);
             Ok(false)
         }
+        DupStatus::Incomplete => Ok(false),
         DupStatus::Duplicate => {
+            dup_state.mark_seen(&t.hash);
             let prev = dup_state.get(&report.hash).map(|e| e.status.clone());
             let should_notify = force_notify
                 || !matches!(
@@ -1718,7 +3508,13 @@ async fn process_dup_hash(
                 );
             if should_notify {
                 let queued = notifier
-                    .notify_duplicate(&report.hash, &format_dup_telegram(&report))
+                    .notify_duplicate(
+                        &report.hash,
+                        &format_dup_telegram(
+                            &report,
+                            cfg.notify.telegram.language.eq_ignore_ascii_case("zh-cn"),
+                        ),
+                    )
                     .await;
                 if queued {
                     dup_state.set(
@@ -1747,7 +3543,7 @@ async fn scan_new_torrents_dup(
     notifier: &Notifier,
     dup_state: &mut DupState,
     torrents: &[qb_manager::qb::Torrent],
-    library: &std::collections::HashMap<String, PathBuf>,
+    library: &LibraryIndex,
 ) -> Result<usize> {
     if !cfg.dup_check.enabled || !cfg.dup_check.scan_new_in_daemon {
         return Ok(0);
@@ -1878,6 +3674,16 @@ async fn poll_once(
 ) -> Result<()> {
     snapshot.refresh(client).await?;
     let torrents = snapshot.to_vec();
+    if maintenance {
+        refresh_due_library_indexes(cfg).await?;
+        if cfg.actions_enabled() {
+            let recovered =
+                qb_manager::archive::reconcile_pending_async(cfg, &cfg.runtime.state_db).await?;
+            if recovered > 0 {
+                info!(recovered, "reconciled pending archive jobs");
+            }
+        }
+    }
 
     if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
         qb_manager::hooks::ensure_inbox(&cfg.hooks.finished.inbox_dir)?;
@@ -1889,13 +3695,18 @@ async fn poll_once(
         && cfg.dup_check.check_library
         && (maintenance || !event_jobs.is_empty())
     {
-        let _permit = disk_io
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
-        library_cache.snapshot(cfg, false)
+        if cfg.uses_library_catalog() {
+            let catalog = load_runtime_library_catalog(cfg)?;
+            build_cached_library_index(&catalog, state)?
+        } else {
+            let _permit = disk_io
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
+            library_cache.snapshot(cfg, false)
+        }
     } else {
-        std::collections::HashMap::new()
+        LibraryIndex::new()
     };
 
     // Process the durable, at-least-once completion events first. Missing torrent/path is
@@ -2028,20 +3839,103 @@ async fn poll_once(
             && cfg.tags_are_managed(&t.tags)
             && is_eligible(&t, &cfg.paths.download_dir, &host_path)
         {
-            if state
-                .archive_job(&t.hash)?
-                .is_some_and(|job| matches!(job.state.as_str(), "cancelled" | "completed"))
-            {
-                info!(hash = %t.hash, "archive job is terminal; skip automatic reprocessing");
-                continue;
+            if let Some(job) = state.archive_job(&t.hash)? {
+                if matches!(job.state.as_str(), "cancelled" | "completed") {
+                    info!(hash = %t.hash, "archive job is terminal; skip automatic reprocessing");
+                    continue;
+                }
+                if job.state != "planned" || job.next_attempt > now {
+                    info!(
+                        hash = %t.hash,
+                        state = %job.state,
+                        next_attempt = job.next_attempt,
+                        "archive job is owned by recovery or waiting for backoff"
+                    );
+                    continue;
+                }
             }
             t.content_path = host_path.to_string_lossy().into_owned();
+            let (catalog, target_library, route_source, route_digest) =
+                match resolve_archive_route(cfg, state, &t.hash) {
+                    Ok(route) => route,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        error!(hash = %t.hash, error = %message, "archive route is unavailable");
+                        notifier
+                            .notify_archive_error(&t.hash, &t.name, &message)
+                            .await;
+                        continue;
+                    }
+                };
+            let previous_health = state.library_snapshot_status(&target_library.id)?;
+            match check_one_library(&target_library, false) {
+                Ok(detail) => {
+                    let notification = library_health_notification(
+                        previous_health
+                            .as_ref()
+                            .map(|status| status.health_state.as_str()),
+                        "healthy",
+                    );
+                    state.set_library_health_status(
+                        &target_library.id,
+                        "healthy",
+                        Some(&detail),
+                    )?;
+                    if let (LibraryHealthNotification::Recovered, Some(previous)) =
+                        (notification, previous_health.as_ref())
+                    {
+                        let episode = previous.health_checked_at.unwrap_or_default().to_string();
+                        notifier
+                            .notify_library_recovered(
+                                &target_library.id,
+                                &target_library.name,
+                                library_kind_name(target_library.kind()),
+                                &episode,
+                            )
+                            .await;
+                    }
+                }
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    state.set_library_health_status(
+                        &target_library.id,
+                        "offline",
+                        Some(&detail),
+                    )?;
+                    // Always enqueue against the stable health-episode key. This covers an
+                    // index refresh noticing the outage before an archive does, while the
+                    // durable outbox still de-duplicates repeated archive passes.
+                    let episode = state
+                        .library_snapshot_status(&target_library.id)?
+                        .and_then(|status| status.health_checked_at)
+                        .unwrap_or(now)
+                        .to_string();
+                    notifier
+                        .notify_library_waiting(
+                            &target_library.id,
+                            &target_library.name,
+                            library_kind_name(target_library.kind()),
+                            &detail,
+                            &episode,
+                        )
+                        .await;
+                    warn!(
+                        hash = %t.hash,
+                        library = %target_library.id,
+                        error = %detail,
+                        "archive waits for selected library; torrent remains attached"
+                    );
+                    continue;
+                }
+            }
             info!(
                 hash = %t.hash,
                 name = %t.name,
                 ratio = t.ratio,
                 state = %t.state,
                 content_path = %t.content_path,
+                library = %target_library.id,
+                route = %route_source,
                 "archive eligible"
             );
 
@@ -2120,37 +4014,83 @@ async fn poll_once(
                 .acquire()
                 .await
                 .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
-            match qb_manager::archive::archive_torrent(
+            match qb_manager::archive::archive_torrent_to_library(
                 cfg,
                 state,
                 client,
                 &t,
                 codec_ok_for_faststart,
+                &target_library,
+                catalog.revision,
+                &route_digest,
+                &route_source,
             )
             .await
             {
                 Ok(destination) => {
                     archived += 1;
                     library_cache.mark_dirty();
+                    if let Some(relative) = destination
+                        .strip_prefix(target_library.root())
+                        .ok()
+                        .and_then(|path| path.to_str())
+                    {
+                        let name = destination
+                            .file_name()
+                            .map(|value| value.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| t.name.clone());
+                        let entry = make_library_index_entry(
+                            cfg,
+                            &target_library.id,
+                            &name,
+                            relative,
+                            "directory",
+                            None,
+                        );
+                        let _ = state.upsert_library_index_entry(&entry);
+                    }
                     notifier
-                        .notify_archive_success(
+                        .notify_archive_success_in_library(
                             &t.hash,
                             &t.name,
                             &destination.display().to_string(),
+                            &format!("{} ({})", target_library.name, target_library.id),
+                            library_kind_name(target_library.kind()),
+                            if target_library.kind() == LibraryKind::RcloneMount {
+                                "remote marker + size manifest"
+                            } else {
+                                "filesystem commit + layout"
+                            },
                         )
                         .await;
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
-                    if state
+                    if let Some(job) = state
                         .archive_job(&t.hash)?
-                        .is_some_and(|job| !matches!(job.state.as_str(), "cancelled" | "completed"))
+                        .filter(|job| !matches!(job.state.as_str(), "cancelled" | "completed"))
                     {
-                        state.update_archive_state(&t.hash, "needs_attention", Some(&message))?;
+                        let exponent = job.attempts.min(6);
+                        let delay = 30_i64.saturating_mul(1_i64 << exponent).min(30 * 60);
+                        if let Err(schedule_error) =
+                            state.schedule_archive_retry(&t.hash, &message, delay)
+                        {
+                            warn!(
+                                hash = %t.hash,
+                                error = %format!("{schedule_error:#}"),
+                                "failed to persist archive retry"
+                            );
+                        }
                     }
                     error!(hash = %t.hash, error = %message, "archive transaction failed");
                     notifier
-                        .notify_archive_error(&t.hash, &t.name, &message)
+                        .notify_archive_error_in_library(
+                            &t.hash,
+                            &t.name,
+                            &format!("{} ({})", target_library.name, target_library.id),
+                            library_kind_name(target_library.kind()),
+                            &message,
+                        )
                         .await;
                 }
             }
@@ -2389,6 +4329,163 @@ fn truncate(s: &str, max: usize) -> String {
 mod cli_tests {
     use super::*;
 
+    type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn spawn_read_only_qb_server() -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0_u8; 4096];
+                let count = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(request.lines().next().unwrap_or_default().to_string());
+                let body = if request.contains("/api/v2/app/version") {
+                    "5.2.3"
+                } else {
+                    "[]"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        (endpoint, requests, server)
+    }
+
+    fn local_library(root: PathBuf) -> Library {
+        Library {
+            id: "local-test".to_string(),
+            name: "Local test".to_string(),
+            enabled: true,
+            archive_enabled: true,
+            index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+            backend: LibraryBackend::Local { root },
+        }
+    }
+
+    #[test]
+    fn library_health_notifications_only_follow_state_transitions() {
+        assert_eq!(
+            library_health_notification(None, "offline"),
+            LibraryHealthNotification::Waiting
+        );
+        assert_eq!(
+            library_health_notification(Some("healthy"), "offline"),
+            LibraryHealthNotification::Waiting
+        );
+        assert_eq!(
+            library_health_notification(Some("unknown"), "offline"),
+            LibraryHealthNotification::Waiting
+        );
+        assert_eq!(
+            library_health_notification(Some("offline"), "offline"),
+            LibraryHealthNotification::None
+        );
+        assert_eq!(
+            library_health_notification(Some("offline"), "healthy"),
+            LibraryHealthNotification::Recovered
+        );
+        assert_eq!(
+            library_health_notification(Some("healthy"), "healthy"),
+            LibraryHealthNotification::None
+        );
+    }
+
+    #[test]
+    fn local_library_check_requires_a_canonical_real_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let library = local_library(root.path().to_path_buf());
+        assert!(check_one_library(&library, false).is_ok());
+
+        let noncanonical = root.path().join("child/..");
+        std::fs::create_dir(root.path().join("child")).unwrap();
+        let error = check_one_library(&local_library(noncanonical), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must already be canonical"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_library_check_rejects_a_symlink_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("library-link");
+        symlink(root.path(), &link).unwrap();
+        let error = check_one_library(&local_library(link), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must not be a symlink"), "{error}");
+    }
+
+    #[test]
+    fn torrent_assignment_rejects_archive_targets_after_detach() {
+        let root = tempfile::tempdir().unwrap();
+        let state = qb_manager::state::StateStore::open(&root.path().join("state.db")).unwrap();
+        let hash = "a".repeat(40);
+        let assignments = [qb_manager::state::TorrentLibraryAssignmentUpsert {
+            hash: hash.clone(),
+            library_id: "local-main".to_string(),
+            assignment_epoch: 0,
+            name_snapshot: Some("example".to_string()),
+        }];
+
+        state.set_torrent_library_assignments(&assignments).unwrap();
+        state
+            .create_archive_job(&qb_manager::state::ArchiveJobRecord {
+                id: "job-test".to_string(),
+                hash: hash.clone(),
+                state: "planned".to_string(),
+                source: "/downloads/example".to_string(),
+                destination: "/library/example".to_string(),
+                staging: "/library/.qb-manager.part.job-test".to_string(),
+                manifest_json: "{}".to_string(),
+                codec_ok: false,
+                last_error: None,
+                library_id: "local-main".to_string(),
+                library_kind: "local".to_string(),
+                catalog_revision: 1,
+                catalog_digest: "digest".to_string(),
+                route_source: "assignment".to_string(),
+                target_snapshot_json: "{}".to_string(),
+                attempts: 0,
+                next_attempt: 0,
+            })
+            .unwrap();
+
+        state.set_torrent_library_assignments(&assignments).unwrap();
+        assert!(state
+            .claim_archive_detach(&hash, "local-main", "digest", "assignment", 0)
+            .unwrap());
+        assert!(state
+            .transition_archive_state(
+                &hash,
+                qb_manager::state::ArchiveJobState::Detaching,
+                qb_manager::state::ArchiveJobState::Detached,
+            )
+            .unwrap());
+        let error = state
+            .set_torrent_library_assignments(&assignments)
+            .unwrap_err();
+        assert!(error.to_string().contains(&hash));
+        assert!(error.to_string().contains("state detached"));
+        assert!(error.to_string().contains("target is immutable"));
+    }
+
     #[test]
     fn parses_intent_based_commands() {
         let cli = Cli::try_parse_from(["qb", "find", "SSIS", "--source", "library"]).unwrap();
@@ -2427,6 +4524,28 @@ mod cli_tests {
                 command: JobsCommand::List { json: true }
             })
         ));
+        let cli = Cli::try_parse_from(["qb", "lib", "use", "cloud-main", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Lib {
+                command: LibCommand::Use { all: true, .. }
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "qb",
+            "lib",
+            "assign",
+            "cloud-main",
+            "0123456789ab",
+            "abcdef012345",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Lib {
+                command: LibCommand::Assign { torrents, .. }
+            }) if torrents.len() == 2
+        ));
     }
 
     #[test]
@@ -2439,36 +4558,7 @@ mod cli_tests {
 
     #[tokio::test]
     async fn pure_dry_run_does_not_create_local_state() {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = requests.clone();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0_u8; 4096];
-                let count = stream.read(&mut buffer).unwrap();
-                let request = String::from_utf8_lossy(&buffer[..count]);
-                captured
-                    .lock()
-                    .unwrap()
-                    .push(request.lines().next().unwrap_or_default().to_string());
-                let body = if request.contains("/api/v2/app/version") {
-                    "5.2.3"
-                } else {
-                    "[]"
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-                .unwrap();
-            }
-        });
+        let (endpoint, requests, server) = spawn_read_only_qb_server();
 
         let root = tempfile::tempdir().unwrap();
         let config_path = root.path().join("config.yaml");
@@ -2500,5 +4590,332 @@ mod cli_tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn version_two_pure_dry_run_never_touches_catalog_lock_or_runtime_paths() {
+        let (endpoint, requests, server) = spawn_read_only_qb_server();
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let library_root = root.path().join("library");
+        let catalog_dir = root.path().join("catalog");
+        let catalog_path = catalog_dir.join("libraries.yaml");
+        let config_path = root.path().join("config.yaml");
+        let state_db = root.path().join("state/state.db");
+        let job_dir = root.path().join("jobs");
+        let hook_dir = root.path().join("downloads/.qb-manager/inbox");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&library_root).unwrap();
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        let catalog = LibraryCatalog {
+            catalog_version: CATALOG_VERSION,
+            revision: 1,
+            assignment_epoch: 0,
+            active_library: "local-main".to_string(),
+            libraries: vec![Library {
+                id: "local-main".to_string(),
+                name: "Local".to_string(),
+                enabled: true,
+                archive_enabled: true,
+                index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                backend: LibraryBackend::Local { root: library_root },
+            }],
+        };
+        std::fs::write(&catalog_path, serde_yaml::to_string(&catalog).unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: {endpoint}\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                state_db.display(),
+                job_dir.display(),
+                hook_dir.display(),
+            ),
+        )
+        .unwrap();
+        let config_before = std::fs::read(&config_path).unwrap();
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
+        let store = CatalogStore::new(&catalog_path);
+        assert!(!store.lock_path().exists());
+        let config = Config::load(&config_path).unwrap();
+
+        run_once_dry(&config).await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        assert!(!store.lock_path().exists());
+        assert!(!state_db.exists());
+        assert!(!state_db.parent().unwrap().exists());
+        assert!(!job_dir.exists());
+        assert!(!hook_dir.exists());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+    }
+
+    #[test]
+    fn route_epoch_preserves_then_invalidates_per_torrent_assignment() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let catalog_path = root.path().join("libraries.yaml");
+        let state_path = root.path().join("state.db");
+        let config_path = root.path().join("config.yaml");
+        let libraries = ["local-a", "local-b", "local-c"]
+            .into_iter()
+            .map(|id| Library {
+                id: id.to_string(),
+                name: id.to_string(),
+                enabled: true,
+                archive_enabled: true,
+                index_interval_secs: 1800,
+                backend: LibraryBackend::Local {
+                    root: root.path().join(id),
+                },
+            })
+            .collect();
+        let catalog = LibraryCatalog {
+            catalog_version: CATALOG_VERSION,
+            revision: 1,
+            assignment_epoch: 0,
+            active_library: "local-a".to_string(),
+            libraries,
+        };
+        let store = CatalogStore::new(&catalog_path);
+        store.create(&catalog, &downloads).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                state_path.display(),
+                root.path().join("jobs").display(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        let state = qb_manager::state::StateStore::open(&state_path).unwrap();
+        let hash = "a".repeat(40);
+        state
+            .set_torrent_library_assignment(&hash, "local-b", 0, Some("example"))
+            .unwrap();
+
+        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
+        assert_eq!(target.id, "local-b");
+        assert_eq!(source, "assignment");
+
+        store
+            .update(&downloads, |catalog| {
+                catalog.active_library = "local-c".to_string();
+                Ok(())
+            })
+            .unwrap();
+        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
+        assert_eq!(target.id, "local-b");
+        assert_eq!(source, "assignment");
+
+        store
+            .update(&downloads, |catalog| {
+                catalog.assignment_epoch += 1;
+                Ok(())
+            })
+            .unwrap();
+        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
+        assert_eq!(target.id, "local-c");
+        assert_eq!(source, "global");
+    }
+
+    #[test]
+    fn guarded_library_mutations_serialize_assignment_and_recheck_unfinished_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let local_a = root.path().join("local-a");
+        let local_b = root.path().join("local-b");
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::create_dir(&local_a).unwrap();
+        std::fs::create_dir(&local_b).unwrap();
+        let catalog_path = root.path().join("libraries.yaml");
+        let state_path = root.path().join("state.db");
+        let config_path = root.path().join("config.yaml");
+        let catalog = LibraryCatalog {
+            catalog_version: CATALOG_VERSION,
+            revision: 1,
+            assignment_epoch: 0,
+            active_library: "local-a".to_string(),
+            libraries: vec![
+                Library {
+                    id: "local-a".to_string(),
+                    name: "Local A".to_string(),
+                    enabled: true,
+                    archive_enabled: true,
+                    index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                    backend: LibraryBackend::Local { root: local_a },
+                },
+                Library {
+                    id: "local-b".to_string(),
+                    name: "Local B".to_string(),
+                    enabled: true,
+                    archive_enabled: true,
+                    index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                    backend: LibraryBackend::Local {
+                        root: local_b.clone(),
+                    },
+                },
+            ],
+        };
+        let store = CatalogStore::new(&catalog_path);
+        store.create(&catalog, &downloads).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                state_path.display(),
+                root.path().join("jobs").display(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        qb_manager::state::StateStore::open(&state_path).unwrap();
+
+        // Hold the same shared catalog lock used by `qb lib assign`, but pause immediately before
+        // its SQLite write. A delete/disable guard must wait for this lock and then observe the
+        // newly committed assignment instead of checking SQLite before acquiring its own lock.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let assignment_store = store.clone();
+        let assignment_downloads = downloads.clone();
+        let assignment_state_path = state_path.clone();
+        let assignment_hash = "a".repeat(40);
+        let assignment_hash_for_thread = assignment_hash.clone();
+        let assignment = std::thread::spawn(move || {
+            let state =
+                qb_manager::state::StateStore::open(&assignment_state_path).expect("open state");
+            assignment_store.with_locked_catalog(&assignment_downloads, |catalog| {
+                let library = catalog.find("local-b").context("local-b must exist")?;
+                if !library.enabled || !library.archive_enabled {
+                    bail!("local-b is not assignable");
+                }
+                locked_tx.send(()).expect("announce shared lock");
+                continue_rx.recv().expect("continue assignment");
+                state.set_torrent_library_assignment(
+                    &assignment_hash_for_thread,
+                    "local-b",
+                    catalog.assignment_epoch,
+                    Some("example"),
+                )
+            })
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        let delete_store = store.clone();
+        let delete_cfg = cfg.clone();
+        let (delete_started_tx, delete_started_rx) = std::sync::mpsc::channel();
+        let delete = std::thread::spawn(move || {
+            delete_started_tx.send(()).unwrap();
+            guarded_library_update(
+                &delete_cfg,
+                &delete_store,
+                "local-b",
+                LibraryMutationGuard::Unreferenced,
+                |catalog| {
+                    catalog.libraries.retain(|library| library.id != "local-b");
+                    Ok(())
+                },
+            )
+        });
+        delete_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let delete_was_blocked = !delete.is_finished();
+        continue_tx.send(()).unwrap();
+        assignment.join().unwrap().unwrap();
+        let delete_error = delete.join().unwrap().unwrap_err().to_string();
+
+        assert!(
+            delete_was_blocked,
+            "exclusive catalog update bypassed a shared assignment lock"
+        );
+        assert!(
+            delete_error.contains("per-torrent assignments"),
+            "{delete_error}"
+        );
+        assert!(store.load(&downloads).unwrap().find("local-b").is_some());
+        let state = qb_manager::state::StateStore::open(&state_path).unwrap();
+        assert_eq!(
+            state
+                .torrent_library_assignment(&assignment_hash)
+                .unwrap()
+                .unwrap()
+                .library_id,
+            "local-b"
+        );
+
+        state
+            .create_archive_job(&qb_manager::state::ArchiveJobRecord {
+                id: "job-edit-guard".to_string(),
+                hash: "b".repeat(40),
+                state: "planned".to_string(),
+                source: downloads.join("example").display().to_string(),
+                destination: local_b.join("example").display().to_string(),
+                staging: local_b
+                    .join(".qb-manager.part.job-edit-guard")
+                    .display()
+                    .to_string(),
+                manifest_json: "{}".to_string(),
+                codec_ok: false,
+                last_error: None,
+                library_id: "local-b".to_string(),
+                library_kind: "local".to_string(),
+                catalog_revision: 1,
+                catalog_digest: "digest".to_string(),
+                route_source: "assignment".to_string(),
+                target_snapshot_json: "{}".to_string(),
+                attempts: 0,
+                next_attempt: 0,
+            })
+            .unwrap();
+        let replacement = root.path().join("replacement");
+        let edit_error = guarded_library_update(
+            &cfg,
+            &store,
+            "local-b",
+            LibraryMutationGuard::NoUnfinishedJobs,
+            |catalog| {
+                let LibraryBackend::Local { root } = &mut catalog
+                    .libraries
+                    .iter_mut()
+                    .find(|library| library.id == "local-b")
+                    .unwrap()
+                    .backend
+                else {
+                    unreachable!();
+                };
+                *root = replacement.clone();
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            edit_error.contains("unfinished archive jobs"),
+            "{edit_error}"
+        );
+        assert_eq!(
+            store
+                .load(&downloads)
+                .unwrap()
+                .find("local-b")
+                .unwrap()
+                .root(),
+            local_b
+        );
     }
 }

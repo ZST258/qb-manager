@@ -4,21 +4,28 @@
 
 Use one of the following layouts:
 
-- host `qb-manager` + Docker qBittorrent: simplest access to existing host mounts and systemd;
-- both services in Compose: use identical underlying bind mounts and one Docker network.
+- host `qb-manager` + Docker qBittorrent: simplest access to existing host/rclone mounts and
+  systemd;
+- both services in Compose: use identical download binds, host-managed rclone mounts with bind
+  propagation, and one Docker network.
 
 In either layout, keep the new installation in observe mode through all preflight checks.
+qb-manager invokes the rclone CLI for cloud archive writes but never starts, stops, mounts, or
+unmounts a remote. Keep mount lifecycle under systemd, Docker, or your existing rclone supervisor.
 
 ## Prepare credentials
 
-Create or rotate credentials before first public deployment. Do not reuse any token that has ever
-appeared in Git history or logs.
+After the installer below has created the `qb-manager` service account, create or rotate
+credentials before first public deployment. Do not reuse any token that has ever appeared in Git
+history or logs.
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
 sudo sh -c 'umask 077; printf "%s\n" "NEW_QB_API_KEY" > /etc/qb-manager/credentials/qb-api-key'
 sudo sh -c 'umask 077; printf "%s\n" "NEW_TELEGRAM_TOKEN" > /etc/qb-manager/credentials/telegram-token'
-sudo chown root:qb-manager /etc/qb-manager/credentials/*
+sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
+  /etc/qb-manager/credentials/rclone.conf
+sudo chown qb-manager:qb-manager /etc/qb-manager/credentials/*
 sudo chmod 600 /etc/qb-manager/credentials/*
 ```
 
@@ -31,11 +38,12 @@ Build or unpack a release, then run:
 ```bash
 cargo build --release
 sudo ./scripts/install.sh ./target/release/qb-manager
+sudo apt-get install rclone   # required only for rclone-mounted archive libraries
 ```
 
 The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
-copies a starter config only when absent, and installs the unit. It deliberately does not start the
-service.
+copies the starter main configuration and library catalog only when each is absent, and installs
+the unit. It deliberately does not start the service.
 
 Grant the service user traversal and read/write access to only the configured download, archive,
 state, and audit locations. Group ACLs are usually preferable to changing ownership of a qB share:
@@ -48,17 +56,60 @@ sudo usermod -aG media qb-manager
 Edit `/etc/qb-manager/config.yaml`. For a qB container returning `/downloads/...`:
 
 ```yaml
+config_version: 2
 qbittorrent:
   endpoint: http://127.0.0.1:8080
   auth:
     api_key_file: /etc/qb-manager/credentials/qb-api-key
 paths:
   download_dir: /srv/qbittorrent/downloads
-  dest_dir: /srv/media/library
   path_map:
     - from: /downloads
       to: /srv/qbittorrent/downloads
+libraries:
+  catalog_file: /var/lib/qb-manager/libraries.yaml
 ```
+
+Edit the installer-created `/var/lib/qb-manager/libraries.yaml`, which is owned by the service user.
+The local library is the initial global target; the cloud mount is host-managed and uses rclone CLI
+credentials for writes:
+
+```yaml
+catalog_version: 1
+revision: 1
+assignment_epoch: 0
+active_library: local-main
+libraries:
+  - id: local-main
+    name: Local library
+    kind: local
+    root: /srv/media/local
+    enabled: true
+    archive_enabled: true
+    index_interval_secs: 1800
+  - id: cloud-main
+    name: Cloud library
+    kind: rclone_mount
+    mount_path: /srv/rclone/cloud
+    remote_root: "cloud:Media"
+    rclone_config: /etc/qb-manager/credentials/rclone.conf
+    rclone_binary: /usr/bin/rclone
+    enabled: true
+    archive_enabled: true
+    index_interval_secs: 3600
+    transfers: 1
+    checkers: 2
+    multi_thread_streams: 1
+```
+
+Ensure `/srv/rclone/cloud` is a real, healthy rclone FUSE mount before starting qb-manager. Configure
+the rclone mount unit independently and order `qb-manager.service` after it in a local systemd
+drop-in when cloud availability is required at boot. A vanished mount is treated as unavailable;
+qb-manager must not write into the exposed underlying directory.
+
+When rclone and qb-manager use different UIDs, configure the host mount with `--allow-other` and
+enable `user_allow_other` in `/etc/fuse.conf`; otherwise the manager/container cannot read the
+mount. Keep the mountpoint and remote credentials restricted to the intended media identities.
 
 Mount the hook into the qB container, for example:
 
@@ -85,27 +136,56 @@ Copy [deploy/compose.yaml](../deploy/compose.yaml), create its directories, and 
 mkdir -p deploy/state deploy/credentials
 chmod 700 deploy/state deploy/credentials
 cp config.example.yaml deploy/config.yaml
+cp libraries.example.yaml deploy/state/libraries.yaml
+# Copy rclone.conf and other credential files into deploy/credentials, mode 0600.
 ```
+
+Set `QB_MANAGER_UID`/`QB_MANAGER_GID` in `deploy/.env` to the host owner of `deploy/state`,
+`deploy/credentials`, the download bind, and the local-media bind. Alternatively chown all of
+those paths to the Compose default `10001:10001`. A `0700` directory owned by another UID will
+prevent startup.
 
 Inside the manager container, use paths matching its mounts:
 
 ```yaml
+config_version: 2
 qbittorrent:
   endpoint: http://qbittorrent:8080
   auth:
     api_key_file: /run/credentials/qb-api-key
 paths:
   download_dir: /downloads
-  dest_dir: /library
   path_map:
     - from: /downloads
       to: /downloads
+libraries:
+  catalog_file: /var/lib/qb-manager/libraries.yaml
 runtime:
   state_db: /var/lib/qb-manager/state.db
 hooks:
   finished:
     inbox_dir: /downloads/.qb-manager/inbox
 ```
+
+Edit `deploy/state/libraries.yaml` for the container paths shown by
+[deploy/compose.yaml](../deploy/compose.yaml):
+
+```yaml
+active_library: local-main
+# Keep catalog_version, revision, assignment_epoch, and the `libraries:` key from the example.
+# local-main root: /media/local
+# cloud-main mount_path: /media/cloud
+# cloud-main remote_root: cloud:Media
+# cloud-main rclone_config: /run/credentials/rclone.conf
+# After the mount/config check passes: cloud-main enabled/archive_enabled: true
+```
+
+The Compose example mounts `/srv/media/local` read/write, imports the host's
+`/srv/rclone/cloud` mount read-only with `rslave` propagation, and mounts the credentials directory
+read-only. It intentionally does not grant `/dev/fuse`, `CAP_SYS_ADMIN`, or mount privileges. Start
+and verify the host rclone mount first; use `findmnt -o TARGET,FSTYPE,PROPAGATION
+/srv/rclone/cloud` to confirm it is `fuse.rclone` and visible after remounts. If your host uses a
+private parent mount, configure propagation on that parent before launching Compose.
 
 Create the external network if your qB stack does not already provide it:
 
@@ -114,7 +194,9 @@ docker network create qbittorrent
 ```
 
 Attach both containers to that network. Set `QB_MANAGER_UID` and `QB_MANAGER_GID` to an identity
-that can access both bind mounts. The image runs as UID/GID `10001` unless Compose overrides it.
+that can access the download/local binds and read `rclone.conf`. The image runs as UID/GID `10001`
+unless Compose overrides it. The image includes the rclone CLI; the FUSE mount remains a host
+responsibility.
 
 ## Preflight and activation
 
@@ -122,6 +204,7 @@ Do not start the long-running service first. Run these as the exact service/cont
 
 ```bash
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml doctor
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml run --once --dry-run
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml status
 ```
@@ -130,14 +213,16 @@ For Compose:
 
 ```bash
 docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml doctor
+docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib check
 docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml run --once --dry-run
 ```
 
 Confirm that:
 
-- qB version and both paths pass `doctor`;
+- qB version, the download path, catalog, and every library pass `doctor`/`lib check`;
 - credential files are private;
 - container path mapping resolves to the intended host content;
+- the rclone mount is a real propagated FUSE mount and the CLI can read its remote/config;
 - only intended torrents carry every required tag;
 - dry-run reports `side_effects none`;
 - Telegram `allowed_user_ids` contains only administrators.
@@ -149,11 +234,22 @@ sudo systemctl enable --now qb-manager
 sudo journalctl -u qb-manager -f
 ```
 
+Use `qb lib check cloud-main --write-test` only when you intentionally want a remote write/delete
+probe. For the first cloud archive, assign one small torrent as a canary instead of switching the
+global target:
+
+```bash
+qb lib assign cloud-main <full-hash-or-unique-prefix>
+```
+
 ## Upgrade and rollback
 
-1. Read the changelog and back up config plus SQLite database/WAL/SHM while stopped.
-2. Run the new binary's `doctor` and pure dry-run against the existing config.
-3. Replace the binary or image, then watch `status` and logs through one maintenance interval.
-4. To roll back, stop first. Never run two versions against the same state database.
+1. Read the changelog and back up config, `libraries.yaml`, and SQLite database/WAL/SHM while
+   stopped.
+2. For a v1 single-library install, follow the [version 1 migration](configuration.md#migrating-config_version-1)
+   while stopped, including the ownership checks.
+3. Run the new binary's `doctor`, `lib check`, and pure dry-run against the resulting configuration.
+4. Replace the binary or image, then watch `status` and logs through one maintenance interval.
+5. To roll back, stop first. Never run two versions against the same database or catalog.
 
 See [Recovery](recovery.md) before touching in-flight staging paths.

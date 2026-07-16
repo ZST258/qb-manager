@@ -26,6 +26,7 @@ pub struct Notifier {
     pub events_archive_success: bool,
     pub events_codec_incompatible: bool,
     pub events_duplicate: bool,
+    pub events_library_health: bool,
     pub batch_dead: bool,
     pub poll_error_threshold: u32,
     poll_fail_streak: u32,
@@ -102,6 +103,7 @@ impl Notifier {
             events_archive_success: n.events.archive_success,
             events_codec_incompatible: n.events.codec_incompatible,
             events_duplicate: n.events.duplicate,
+            events_library_health: n.events.library_health,
             batch_dead: n.batch_dead_per_poll,
             poll_error_threshold: n.poll_error_threshold.max(1),
             poll_fail_streak: 0,
@@ -327,6 +329,141 @@ impl Notifier {
             None,
         );
         self.send_rendered(&html, None).await;
+    }
+
+    pub async fn notify_archive_success_in_library(
+        &self,
+        hash: &str,
+        name: &str,
+        dest: &str,
+        library: &str,
+        kind: &str,
+        verification: &str,
+    ) {
+        if !self.enabled || !self.events_archive_success {
+            return;
+        }
+        let short = short_hash(hash);
+        let html = self.render_card(
+            "✅",
+            "Archive completed",
+            "归档完成",
+            Some(name),
+            &[
+                (self.label("Hash", "哈希"), short.as_str()),
+                (self.label("Library", "媒体库"), library),
+                (self.label("Type", "类型"), kind),
+                (self.label("Destination", "目标"), dest),
+                (self.label("Verification", "校验"), verification),
+            ],
+            None,
+            None,
+        );
+        self.send_rendered(&html, None).await;
+    }
+
+    pub async fn notify_archive_error_in_library(
+        &self,
+        hash: &str,
+        name: &str,
+        library: &str,
+        kind: &str,
+        err: &str,
+    ) {
+        if !self.enabled || !self.events_archive_error {
+            return;
+        }
+        let short = short_hash(hash);
+        let html = self.render_card(
+            "❌",
+            "Archive failed",
+            "归档失败",
+            Some(name),
+            &[
+                (self.label("Hash", "哈希"), short.as_str()),
+                (self.label("Library", "媒体库"), library),
+                (self.label("Type", "类型"), kind),
+            ],
+            Some(err),
+            Some(self.label(
+                "The source is retained until the destination is verified.",
+                "目标通过校验前会始终保留源文件。",
+            )),
+        );
+        self.send_rendered(&html, None).await;
+    }
+
+    pub async fn notify_library_waiting(
+        &self,
+        library_id: &str,
+        library_name: &str,
+        kind: &str,
+        detail: &str,
+        episode: &str,
+    ) {
+        if !self.enabled || !self.events_library_health {
+            return;
+        }
+        let html = self.render_card(
+            "⏸️",
+            "Archive waiting for library",
+            "归档正在等待媒体库",
+            Some(library_name),
+            &[
+                (self.label("Library ID", "媒体库 ID"), library_id),
+                (self.label("Type", "类型"), kind),
+                (self.label("State", "状态"), self.label("offline", "离线")),
+            ],
+            Some(detail),
+            Some(self.label(
+                "The torrent stays attached; no fallback library is selected.",
+                "任务会留在 qB 中，不会自动切换到其他媒体库。",
+            )),
+        );
+        let _ = self
+            .queue_or_send(
+                &format!("library_waiting:{library_id}:{episode}"),
+                "library_waiting",
+                &html,
+                None,
+            )
+            .await;
+    }
+
+    pub async fn notify_library_recovered(
+        &self,
+        library_id: &str,
+        library_name: &str,
+        kind: &str,
+        episode: &str,
+    ) {
+        if !self.enabled || !self.events_library_health {
+            return;
+        }
+        let html = self.render_card(
+            "▶️",
+            "Library recovered",
+            "媒体库已恢复",
+            Some(library_name),
+            &[
+                (self.label("Library ID", "媒体库 ID"), library_id),
+                (self.label("Type", "类型"), kind),
+                (self.label("State", "状态"), self.label("healthy", "正常")),
+            ],
+            None,
+            Some(self.label(
+                "Waiting archives may resume.",
+                "等待中的归档任务可以继续执行。",
+            )),
+        );
+        let _ = self
+            .queue_or_send(
+                &format!("library_recovered:{library_id}:{episode}"),
+                "library_recovered",
+                &html,
+                None,
+            )
+            .await;
     }
 
     pub async fn notify_codec_incompatible(&self, hash: &str, text: &str) -> bool {
@@ -976,6 +1113,7 @@ mod tests {
             events_archive_success: true,
             events_codec_incompatible: true,
             events_duplicate: true,
+            events_library_health: true,
             batch_dead: true,
             poll_error_threshold: 3,
             poll_fail_streak: 0,
@@ -1030,6 +1168,34 @@ mod tests {
         assert_eq!(body["disable_web_page_preview"], true);
         assert_eq!(body["text"], "✅ <b>服务已就绪</b>");
         assert!(body.get("reply_markup").is_some());
+    }
+
+    #[tokio::test]
+    async fn library_waiting_is_deduplicated_for_one_health_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.db")).unwrap());
+        let mut notifier = notifier("zh-cn");
+        notifier.state = Some(Arc::clone(&state));
+
+        for detail in ["mount offline", "mount still offline"] {
+            notifier
+                .notify_library_waiting(
+                    "cloud-main",
+                    "Cloud <Main>",
+                    "rclone_mount",
+                    detail,
+                    "12345",
+                )
+                .await;
+        }
+
+        let pending = state.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_key, "library_waiting:cloud-main:12345");
+        assert_eq!(pending[0].kind, "library_waiting");
+        let html = pending[0].payload["html"].as_str().unwrap();
+        assert!(html.contains("Cloud &lt;Main&gt;"));
+        assert!(!html.contains("Cloud <Main>"));
     }
 
     #[test]

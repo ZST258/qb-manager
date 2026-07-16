@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod archive_backend;
 pub mod code;
 pub mod codec;
 pub mod command;
@@ -8,6 +9,7 @@ pub mod dup;
 pub mod faststart;
 pub mod hooks;
 pub mod jobs;
+pub mod library;
 pub mod notify;
 pub mod process;
 pub mod qb;
