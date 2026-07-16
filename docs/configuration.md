@@ -290,9 +290,16 @@ runtime:
 - `remux_concurrency`: concurrent files in one faststart tree. Keep `1` on rotational disks.
 
 The process uses one state-database instance lock. `job_dir` is retained for importing pre-0.1 JSON
-queues and journals; all new durable work uses SQLite.
+queues and journals; all new durable work uses SQLite. The legacy flat queue importer accepts at
+most 1 MiB and 4,096 non-empty hash entries, and each legacy event file is limited to 16 KiB.
 
-## Completion hooks
+The current single archive worker is awaited by the daemon's main polling loop. A long rclone or
+cross-filesystem transaction can therefore delay later qB refreshes, hook imports, and maintenance;
+Telegram polling and outbox delivery run independently. Each rclone subprocess has a 24-hour
+timeout, but a transaction may use multiple commands and retries, so this is not a 24-hour limit on
+the whole archive job. Durable phases allow recovery after a crash.
+
+## Download-complete hooks
 
 ```yaml
 hooks:
@@ -303,8 +310,22 @@ hooks:
 ```
 
 `inbox_dir` must be the manager view of the same directory used by the qB container hook. Relative
-paths are resolved under `download_dir`. Invalid JSON is quarantined. Retry exhaustion produces a
-dead-letter job visible through `qb jobs list`.
+paths are resolved under `download_dir`. Each import pass examines at most 1,024 directory entries,
+processes at most 256 `.job` files, and accepts only regular UTF-8 event files no larger than
+16 KiB. These are per-pass limits, not a total backlog limit; remaining valid events are handled on
+later passes.
+
+Invalid events are moved to `quarantine`, and retry exhaustion produces a `dead_letter` job visible
+through `qb jobs list`. Neither is blindly replayed or treated as routine success: inspect and
+remove quarantined files, and explicitly retry a dead-letter job only after correcting its cause.
+
+## Internal HTTP response bounds
+
+qBittorrent login, version, mutation, and error response bodies are limited to 64 KiB; successful
+torrent-list, sync-delta, per-hash torrent, and file-list bodies are limited to 64 MiB. Ordinary
+Telegram API responses are limited to 256 KiB, while `getUpdates` is limited to 4 MiB. Exceeding a
+limit fails that request instead of buffering the rest of the body. These are specific HTTP/import
+work bounds, not a claim that every runtime or persisted collection has a fixed hard maximum.
 
 ## Archive and organizer
 
@@ -348,8 +369,10 @@ codec_check:
   scan_completed_in_daemon: true
 ```
 
-Only completed managed torrents are probed by the daemon. Results include a check key containing
-the torrent and profile, so unchanged content is not re-probed.
+Only download-complete managed torrents are probed by the daemon. The compatibility field name
+`scan_completed_in_daemon` means download-complete, including torrents that are still `seeding`;
+it does not make them `archive_ready`. Results include a check key containing the torrent and
+profile, so unchanged content is not re-probed.
 
 ```yaml
 faststart:
@@ -389,8 +412,11 @@ Both daemon paths are limited to managed tags. Duplicate/search indexes contain 
 and are maintained separately for every enabled library. If a library is offline, its last complete
 snapshot remains available but is marked `stale`; an incomplete refresh is never interpreted as
 “no duplicate.” Use `qb lib refresh [<id>]`, `qb find ... --source library`, and the library sections
-of `qb status [--json]` to inspect freshness; `qb lib check` performs a live health check. The
-small-file feature sets qB file priority to zero; it does not delete paths.
+of `qb status [--json]` to inspect freshness; `qb lib check` performs a live health check. Torrent
+counts are mutually exclusive: `downloading`, `seeding`, and `archive_ready`. A fully downloaded
+torrent remains `seeding` while qB is uploading it and becomes `archive_ready` only in
+`stoppedUP`/`pausedUP`. The small-file feature sets qB file priority to zero; it does not delete
+paths.
 
 ## Dead torrents
 
@@ -405,8 +431,14 @@ dead_torrent:
 ```
 
 The timer starts when an unhealthy signal is first observed and resets on progress, amount-left,
-or state recovery. `telegram_confirm` is recommended. `auto_delete` still requires active mode,
-managed tags, path checks, and a successful audit write.
+or state recovery. An observation gap longer than `max(2 * poll_interval_secs, 60)` also starts a
+new episode because continuity was not observed. `telegram_confirm` is recommended. `auto_delete`
+still requires active mode, managed tags, canonical path checks, a final live rule/tag/hash check,
+and a successful audit write.
+
+The JSONL audit records the magnet URI, tracker URL, torrent name, and paths. Magnet/tracker values
+may contain a private tracker passkey. Newly created audit files use mode `0600` on Unix, but they
+still need restricted backups, retention, and log rotation; see the deployment guide.
 
 ## Telegram notifications
 

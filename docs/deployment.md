@@ -42,8 +42,10 @@ sudo apt-get install rclone   # required only for rclone-mounted archive librari
 ```
 
 The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
-copies the starter main configuration and library catalog only when each is absent, and installs
-the unit. It deliberately does not start the service.
+creates the starter main configuration when absent, creates the starter catalog only with a newly
+created state directory, and installs the unit. It deliberately does not start the service. On an
+upgrade it preserves ownership and modes of an existing state directory/catalog, and refuses
+symlinked or non-regular installation targets instead of following them as root.
 
 Grant the service user traversal and read/write access to only the configured download, archive,
 state, and audit locations. Group ACLs are usually preferable to changing ownership of a qB share:
@@ -127,6 +129,48 @@ In qBittorrent, configure:
 
 The qB process must be able to create `/downloads/.qb-manager/inbox`; the `qb-manager` service user
 must be able to read, rename, and remove files in that inbox.
+
+## Operational resource bounds
+
+Each hook import pass examines at most 1,024 directory entries and processes at most 256 `.job`
+files; one hook file must be a regular UTF-8 file no larger than 16 KiB. qBittorrent small/error
+response bodies are limited to 64 KiB and successful torrent/sync/file-list bodies to 64 MiB.
+Telegram ordinary API responses are limited to 256 KiB and `getUpdates` to 4 MiB. An over-limit
+input fails that operation; valid hook backlog beyond one pass remains for later passes. These are
+specific input/work bounds, not a guarantee that every daemon data structure has a fixed hard
+maximum.
+
+Monitor both the inbox `quarantine` directory and `qb jobs list`/`dead_letter`. They require
+operator review: remove quarantined files after inspection, and retry a dead-letter item only after
+fixing its cause.
+
+The daemon currently awaits one archive worker in its main polling loop. A long cross-filesystem or
+rclone archive delays subsequent qB refresh, hook processing, and maintenance in that process,
+although Telegram polling/outbox tasks remain independent. A single rclone command times out after
+24 hours; the durable transaction can span multiple commands and retries, so there is no 24-hour
+end-to-end job cap. A crash preserves the recorded phase for recovery.
+
+## Dead-torrent audit retention
+
+`dead_torrent.audit_log` contains torrent names and paths plus magnet and tracker URLs, which may
+embed a private tracker passkey. Treat it as secret-bearing even though a newly created file is
+mode `0600` on Unix. Restrict backups and configure rotation, for example
+`/etc/logrotate.d/qb-manager`:
+
+```text
+/var/log/qb-manager/dead-torrents.jsonl {
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 qb-manager qb-manager
+}
+```
+
+The application opens the audit file for each append, so this rotation does not need
+`copytruncate` or a service restart.
 
 ## Compose manager
 

@@ -3,8 +3,8 @@
 简体中文 · [English](README.md)
 
 `qb-manager` 是一个以安全为先、面向大容量低速硬盘的 qBittorrent 归档管理器。它可以
-监控 qBittorrent 4.x/5.x、接收 Docker 容器内的完成钩子，并跨本地与 rclone 挂载媒体库
-以受限、可恢复的方式执行归档、媒体检查、重复检测和死种处理。
+监控 qBittorrent 4.x/5.x、接收 Docker 容器内的下载完成钩子，并跨本地与 rclone 挂载
+媒体库，以受限、可恢复的方式执行归档、媒体检查、重复检测和死种处理。
 
 默认配置只观察、不修改。只有服务处于 `active` 模式，并且实时任务包含
 `safety.required_tags` 中的全部标签（默认是 `qb-manager`）时，才允许修改。
@@ -67,6 +67,10 @@ qb jobs list
 qb lib list
 ```
 
+`qb status` 会区分 `downloading`（下载中）、`seeding`（做种中）和 `archive_ready`（可归档）。
+下载进度 100% 但仍在上传的任务仍属于 `seeding`；只有 qBittorrent 停止做种，进入
+`stoppedUP`（qBittorrent 4.x 为 `pausedUP`）后才属于 `archive_ready`。
+
 在 `doctor` 和纯 dry-run 的范围完全符合预期前，不要把 `safety.mode` 改成 `active`。
 只给确实需要交由本服务管理的任务添加管理标签。
 
@@ -105,7 +109,7 @@ qB 脱离，其已记录目标不可更改。目标离线或只读时，源数�
 
 所有 `qb lib` 命令和远端提交保证见[配置参考](docs/configuration.zh-CN.md#媒体库目录与路由)。
 
-## qBittorrent Docker 完成钩子
+## qBittorrent Docker 下载完成钩子
 
 把 [scripts/on-finished.sh](scripts/on-finished.sh) 挂载进 qBittorrent 容器，并让 qB 与
 `qb-manager` 共享配置的 inbox：
@@ -139,7 +143,7 @@ SQLite；如果进程在删除中崩溃，该操作会标记为需人工复核�
 
 - qB 停止做种后归档（qB 5.x 为 `stoppedUP`，4.x 为 `pausedUP`）。
 - 支持多个本地/rclone 挂载媒体库，以及 CLI 管理的全局和单任务归档路由。
-- 完成钩子的持久化导入、重试、指数退避、隔离和死信处理。
+- 下载完成钩子的持久化导入、重试、指数退避、隔离和死信处理。
 - 连续死种计时；进度或状态恢复会重置计时。
 - 使用逐库缓存索引，与 qB 任务共同进行重复检测；云库暂时离线时保留 stale 快照。
 - 可选：通过 qB API 在下载前把小文件优先级设为 0。

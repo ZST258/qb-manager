@@ -932,6 +932,19 @@ impl Config {
         if self.qbittorrent.endpoint.is_empty() {
             bail!("qbittorrent.endpoint is required");
         }
+        let endpoint = reqwest::Url::parse(&self.qbittorrent.endpoint)
+            .context("qbittorrent.endpoint must be an absolute HTTP(S) URL")?;
+        if !matches!(endpoint.scheme(), "http" | "https")
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            bail!(
+                "qbittorrent.endpoint must be an absolute HTTP(S) URL without userinfo, query, or fragment"
+            );
+        }
         if self.runtime.sync_interval_secs == 0 {
             bail!("runtime.sync_interval_secs must be >= 1");
         }
@@ -1185,6 +1198,22 @@ rules: {}
         );
         let error = parse(&raw).unwrap_err();
         assert!(error.to_string().contains("required_tags"));
+    }
+
+    #[test]
+    fn qbittorrent_endpoint_rejects_embedded_credentials_and_non_http_schemes() {
+        for endpoint in [
+            "http://user:password@127.0.0.1:8080",
+            "file:///run/qbittorrent.sock",
+            "http://127.0.0.1:8080?token=secret",
+            "http://127.0.0.1:8080/#credentials",
+        ] {
+            let raw = MINIMAL.replace("http://127.0.0.1:8080", endpoint);
+            let error = parse(&raw).unwrap_err();
+            assert!(error.to_string().contains("qbittorrent.endpoint"));
+            assert!(!error.to_string().contains("password"));
+            assert!(!error.to_string().contains("secret"));
+        }
     }
 
     #[test]

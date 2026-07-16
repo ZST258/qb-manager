@@ -16,9 +16,12 @@ qb lib assignments
 qb lib check
 ```
 
-三个任务计数分别表示未解决的完成钩子、未完成归档事务和未送达 Telegram 通知。
+三个 job 计数分别表示未解决的下载完成钩子、未结束归档事务和未送达 Telegram 通知。
+任务生命周期统计与此分开，并互斥分为 `downloading`、`seeding`、`archive_ready`；下载
+完成但仍在做种不等于可归档。
+下文出现的字面量 `completed` 是持久化 job 状态名，不是任务生命周期分类。
 
-## 钩子任务
+## 下载完成钩子任务
 
 钩子状态依次为 `pending`、`retry_wait`、`completed`、`dead_letter`。qB 元数据尚未就绪
 或 bind mount 暂时不可用时，会使用有界指数退避重试。
@@ -32,6 +35,11 @@ qb jobs retry <钩子或通知-id>
 无效 inbox 文件会移动到 inbox 下的 `quarantine` 目录。请人工检查并清除；校验失败后
 它们不会再被解释为任务哈希。
 
+钩子隔离区和 `dead_letter` 都是运维队列，不是自动垃圾回收。请监控二者：检查后删除
+隔离文件，只在修复记录原因后用 `qb jobs retry` 重试死信。当前钩子事件上限为 16 KiB；
+每轮最多查看 1,024 个目录项并处理 256 个 job。0.1 之前的平面队列导入上限为
+1 MiB/4,096 个哈希，单个旧版事件文件上限为 16 KiB。
+
 ## 归档任务
 
 正常状态为 `planned`、`detaching`、`detached`、`optimized`、`committed`、`cleaning`、
@@ -43,6 +51,11 @@ qb jobs retry <钩子或通知-id>
 归档事务脱离前，`qb lib use` 或 `qb lib assign` 可以修改下载/做种任务最终使用的目标，
 但不会移动当前 qB 数据。一旦脱离，任务的后端快照和目标不可修改；此时应修复已选媒体
 库，而不是修改 catalog 试图重定向。系统不会自动回退到其它库。
+
+v2 恢复会在优化和提交前、提交后，以及最终清理授权的前后重新查询 qB。若准确哈希已被
+重新加入（常见用途是做种），任务会保留源文件并等待人工复核；在 `cleaning` 中发现重新
+加入时，会先退回 `committed` 再重试。请先明确实时 qB 任务的数据所有权，不要通过编辑
+SQLite 或删除 marker 绕过此门禁。
 
 人工操作前先停止服务，并记录 `qb jobs list --json` 中的三个路径：
 
@@ -94,7 +107,7 @@ qb jobs cancel <完整任务哈希>
 
 catalog 默认为 `/var/lib/qb-manager/libraries.yaml`，锁文件位于旁边。catalog 与 SQLite
 状态都应位于持久化本地存储，并把 `libraries.yaml` 纳入备份。无效手工编辑会整体拒绝，
-不会载入半份内容。恢复 catalog 备份前先停止守护进程，运行 `qb lib check`，再对照未完成
+不会载入半份内容。恢复 catalog 备份前先停止守护进程，运行 `qb lib check`，再对照未结束
 任务中记录的媒体库快照。系统会主动拒绝删除/禁用被引用库，并且绝不删除媒体。
 
 ## Telegram 任务

@@ -574,8 +574,18 @@ fn validate_remote_root(remote_root: &str, id: &str) -> Result<()> {
     let Some((remote, _path)) = remote_root.split_once(':') else {
         bail!("library {id} remote_root must use rclone remote:path syntax");
     };
-    if remote.is_empty() {
-        bail!("library {id} remote_root must name an rclone remote");
+    let mut bytes = remote.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        bail!(
+            "library {id} remote_root must start with an ASCII letter or digit and use only letters, digits, '_', '-' or '.' in the remote name"
+        );
+    }
+    if remote_root.chars().any(char::is_control) {
+        bail!("library {id} remote_root must not contain control characters");
     }
     Ok(())
 }
@@ -758,6 +768,16 @@ libraries:
         };
         *remote_root = String::new();
         assert!(catalog.validate(Path::new("/downloads")).is_err());
+
+        for unsafe_root in ["-config:media", ".hidden:media", "google:me\ndia"] {
+            let mut catalog = valid_catalog();
+            let LibraryBackend::RcloneMount { remote_root, .. } = &mut catalog.libraries[1].backend
+            else {
+                panic!("expected rclone backend");
+            };
+            *remote_root = unsafe_root.to_string();
+            assert!(catalog.validate(Path::new("/downloads")).is_err());
+        }
 
         let mut catalog = valid_catalog();
         let LibraryBackend::RcloneMount { transfers, .. } = &mut catalog.libraries[1].backend

@@ -1218,9 +1218,11 @@ fn validate_target(target: &RcloneTargetSnapshot) -> Result<()> {
         .remote_root
         .split_once(':')
         .context("rclone remote root must be a named remote such as Google:media")?;
-    if remote_name.is_empty()
-        || !remote_name
-            .bytes()
+    let mut remote_name_bytes = remote_name.bytes();
+    if !remote_name_bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !remote_name_bytes
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
     {
         bail!("rclone remote root must use a safe named remote");
@@ -1999,8 +2001,14 @@ mod tests {
 
     #[test]
     fn target_rejects_inline_remote_with_possible_credentials() {
-        let mut target = target();
-        target.remote_root = ":sftp,host=example.test,pass=secret:/media".to_string();
-        assert!(validate_target(&target).is_err());
+        let mut inline_target = target();
+        inline_target.remote_root = ":sftp,host=example.test,pass=secret:/media".to_string();
+        assert!(validate_target(&inline_target).is_err());
+
+        for unsafe_root in ["-config:media", ".hidden:media", "Google:me\ndia"] {
+            let mut target = target();
+            target.remote_root = unsafe_root.to_string();
+            assert!(validate_target(&target).is_err());
+        }
     }
 }

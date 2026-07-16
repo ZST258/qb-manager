@@ -16,10 +16,12 @@ qb lib assignments
 qb lib check
 ```
 
-The three status counts are unresolved completion hooks, unfinished archive transactions, and
-undelivered Telegram notifications.
+The three job counts are unresolved download-complete hooks, unfinished archive transactions, and
+undelivered Telegram notifications. Torrent lifecycle counts are separate and mutually exclusive:
+`downloading`, `seeding`, and `archive_ready`; download-complete seeding is not archive-ready.
+Literal `completed` values below are persisted job-state names, not torrent lifecycle labels.
 
-## Hook jobs
+## Download-complete hook jobs
 
 Hook events move through `pending`, `retry_wait`, `completed`, and `dead_letter`. Missing qB
 metadata or a temporarily unavailable bind mount is retried with bounded exponential backoff.
@@ -33,6 +35,12 @@ first.
 
 Invalid inbox files are moved to an inbox `quarantine` directory. Inspect and remove them manually;
 they are never interpreted as torrent hashes after validation fails.
+
+Hook quarantine and `dead_letter` are operator queues, not automatic garbage collection. Monitor
+both: remove quarantined files after inspection, and use `qb jobs retry` for a dead-letter item only
+after fixing its recorded cause. Each current hook event is limited to 16 KiB; one import pass
+examines 1,024 directory entries and processes 256 jobs. The pre-0.1 flat queue importer is limited
+to 1 MiB/4,096 hashes and each legacy event file to 16 KiB.
 
 ## Archive jobs
 
@@ -48,6 +56,12 @@ The recorded job also contains its library ID/type, route source, and catalog re
 transaction detaches. They do not move current qB data. Once detached, the job's backend snapshot
 and destination are immutable; repair that selected library instead of changing the catalog in an
 attempt to redirect it. There is no automatic library fallback.
+
+The v2 recovery path checks qB again before optimization and commit, after commit, and on both
+sides of the final cleanup authorization. If the exact hash has been re-added—commonly for
+seeding—the job preserves the source and waits for operator review. A detected re-add while
+`cleaning` returns the job to `committed` before retry. Resolve ownership of the live qB task first;
+never bypass this gate by editing SQLite or deleting markers.
 
 Before manual work, stop the service and record all three paths from `qb jobs list --json`:
 

@@ -7,6 +7,29 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+require_real_dir_or_absent() {
+  if [ -L "$1" ]; then
+    die "refusing symlinked installation directory: $1"
+  fi
+  if [ -e "$1" ] && [ ! -d "$1" ]; then
+    die "installation directory path is not a directory: $1"
+  fi
+}
+
+require_regular_or_absent() {
+  if [ -L "$1" ]; then
+    die "refusing symlinked installation file: $1"
+  fi
+  if [ -e "$1" ] && [ ! -f "$1" ]; then
+    die "installation file path is not a regular file: $1"
+  fi
+}
+
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SOURCE_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 if [ "$#" -gt 0 ]; then
@@ -23,6 +46,29 @@ if [ ! -x "$BINARY" ]; then
   exit 1
 fi
 
+# This script runs as root. Refuse attacker-controlled symlinks before install/chown/chmod can
+# follow them into unrelated system files. Existing regular files remain supported for upgrades.
+for directory in \
+  /etc/qb-manager \
+  /etc/qb-manager/credentials \
+  /var/lib/qb-manager \
+  /var/log/qb-manager
+do
+  require_real_dir_or_absent "$directory"
+done
+for file in \
+  /usr/local/bin/qb-manager \
+  /etc/qb-manager/config.yaml \
+  /var/lib/qb-manager/libraries.yaml \
+  /var/lib/qb-manager/libraries.yaml.lock \
+  /etc/systemd/system/qb-manager.service
+do
+  require_regular_or_absent "$file"
+done
+if [ -e /usr/local/bin/qb ] && [ ! -L /usr/local/bin/qb ]; then
+  die "refusing to replace non-symlink command: /usr/local/bin/qb"
+fi
+
 if ! getent group qb-manager >/dev/null 2>&1; then
   groupadd --system qb-manager
 fi
@@ -33,7 +79,17 @@ fi
 
 install -D -m 0755 "$BINARY" /usr/local/bin/qb-manager
 ln -sfn /usr/local/bin/qb-manager /usr/local/bin/qb
-install -d -m 0750 -o qb-manager -g qb-manager /var/lib/qb-manager /var/log/qb-manager
+
+# Keep a newly created state directory root-owned until its initial catalog is in place. This
+# prevents the service identity from swapping a catalog path while this root installer writes or
+# changes metadata. Existing state directories and catalogs are upgrade data and are never
+# chowned/chmodded by the installer.
+state_dir_created=false
+if [ ! -d /var/lib/qb-manager ]; then
+  install -d -m 0750 -o root -g qb-manager /var/lib/qb-manager
+  state_dir_created=true
+fi
+install -d -m 0750 -o qb-manager -g qb-manager /var/log/qb-manager
 install -d -m 0750 -o root -g qb-manager /etc/qb-manager /etc/qb-manager/credentials
 
 created_config=false
@@ -48,25 +104,24 @@ fi
 chown root:qb-manager /etc/qb-manager/config.yaml
 chmod 0640 /etc/qb-manager/config.yaml
 
-if [ ! -e /var/lib/qb-manager/libraries.yaml ] && \
+if [ "$state_dir_created" = true ] && \
+  [ ! -e /var/lib/qb-manager/libraries.yaml ] && \
   { [ "$created_config" = true ] || grep -Eq '^config_version:[[:space:]]*2([[:space:]]|$)' /etc/qb-manager/config.yaml; }; then
   install -m 0600 -o qb-manager -g qb-manager "$SOURCE_ROOT/libraries.example.yaml" \
     /var/lib/qb-manager/libraries.yaml
   echo "created /var/lib/qb-manager/libraries.yaml"
+elif [ ! -e /var/lib/qb-manager/libraries.yaml ] && \
+  grep -Eq '^config_version:[[:space:]]*2([[:space:]]|$)' /etc/qb-manager/config.yaml; then
+  echo "kept catalog absent in existing state directory; create it with 'qb lib migrate' or a reviewed 0600 file"
 elif [ ! -e /var/lib/qb-manager/libraries.yaml ]; then
   echo "kept catalog absent for v1 migration; run 'qb lib migrate --dry-run'"
 else
   echo "kept existing /var/lib/qb-manager/libraries.yaml"
 fi
-for catalog_file in \
-  /var/lib/qb-manager/libraries.yaml \
-  /var/lib/qb-manager/libraries.yaml.lock
-do
-  if [ -e "$catalog_file" ]; then
-    chown qb-manager:qb-manager "$catalog_file"
-    chmod 0600 "$catalog_file"
-  fi
-done
+if [ "$state_dir_created" = true ]; then
+  chown qb-manager:qb-manager /var/lib/qb-manager
+  chmod 0750 /var/lib/qb-manager
+fi
 
 install -m 0644 "$SOURCE_ROOT/deploy/qb-manager.service" \
   /etc/systemd/system/qb-manager.service

@@ -188,8 +188,8 @@ qb lib migrate [--dry-run]
 后，其媒体库、catalog revision、后端参数和目标路径都会固定，以便崩溃恢复。选定媒体库
 离线、只读或禁用时，任务会保留源文件并等待；qb-manager 绝不会悄悄回退到其它媒体库。
 
-`disable` 和 `delete` 会拒绝活动库，以及被单任务指定或未完成归档引用的库。`delete`
-只移除目录项和缓存元数据，绝不删除媒体。仍有未完成任务时也不能修改库路径或 remote。
+`disable` 和 `delete` 会拒绝活动库，以及被单任务指定或未结束归档引用的库。`delete`
+只移除目录项和缓存元数据，绝不删除媒体。仍有未结束任务时也不能修改库路径或 remote。
 
 ### rclone 挂载媒体库
 
@@ -272,9 +272,15 @@ runtime:
 - `remux_concurrency`：一次 faststart 目录内的文件并发数。机械盘保持 `1`。
 
 状态数据库有单实例锁。`job_dir` 仅用于导入 0.1 之前的 JSON 队列和日志；所有新任务都
-使用 SQLite。
+使用 SQLite。旧版平面队列最多导入 1 MiB、4,096 个非空哈希；单个旧版事件文件上限为
+16 KiB。
 
-## 完成钩子
+当前单归档 worker 会被守护进程主轮询循环等待，因此较长的 rclone 或跨盘事务可能推迟
+后续 qB 刷新、钩子导入和维护；Telegram 轮询与 outbox 发送独立运行。每条 rclone
+子命令的超时为 24 小时，但一个事务可能使用多条命令并多次重试，所以这不是整个归档
+任务的 24 小时总上限。持久化阶段可在崩溃后恢复。
+
+## 下载完成钩子
 
 ```yaml
 hooks:
@@ -285,7 +291,19 @@ hooks:
 ```
 
 `inbox_dir` 必须与 qB 容器钩子指向同一个共享目录。相对路径会在 `download_dir` 下解析。
-无效 JSON 会隔离；超过重试次数后可通过 `qb jobs list` 查看死信。
+每轮导入最多查看 1,024 个目录项、处理 256 个 `.job` 文件，并且只接受不超过 16 KiB 的
+UTF-8 普通文件。这些是单轮限制，不是积压总上限；其余有效事件会在后续轮次处理。
+
+无效事件会移入 `quarantine`；超过重试次数后可通过 `qb jobs list` 查看 `dead_letter`。
+二者都不会被盲目重放或视为正常成功：请检查并删除隔离文件，只在修复原因后显式重试
+死信任务。
+
+## 内部 HTTP 响应上限
+
+qBittorrent 登录、版本、修改操作和错误响应体上限为 64 KiB；成功的任务列表、增量同步、
+单哈希任务和文件列表响应体上限为 64 MiB。Telegram 普通 API 响应体上限为 256 KiB，
+`getUpdates` 上限为 4 MiB。超限会让该请求失败，而不是继续缓冲。这些只是特定 HTTP/导入
+工作量边界，并不表示所有运行时或持久化集合都有固定硬上限。
 
 ## 归档与整理
 
@@ -327,8 +345,9 @@ codec_check:
   scan_completed_in_daemon: true
 ```
 
-守护进程只探测已完成且有管理标签的任务。检查键包含任务和媒体配置，内容未变化时不会
-重复探测。
+守护进程只探测下载完成且有管理标签的任务。兼容字段名 `scan_completed_in_daemon` 表示
+“下载完成”，其中可以包括仍属于 `seeding` 的任务；它不会让任务成为 `archive_ready`。
+检查键包含任务和媒体配置，内容未变化时不会重复探测。
 
 ```yaml
 faststart:
@@ -366,7 +385,9 @@ skip_small_files:
 后台路径都只处理有管理标签的任务。每个启用媒体库分别维护包含顶层条目的重复/搜索
 索引。媒体库离线时保留最后一次完整快照并标记为 `stale`，不完整刷新绝不会被解释成
 “没有重复”。可用 `qb lib refresh [<id>]`、`qb find ... --source library` 以及
-`qb status [--json]` 的媒体库部分查看新鲜度；`qb lib check` 执行实时健康检查。小文件
+`qb status [--json]` 的媒体库部分查看新鲜度；`qb lib check` 执行实时健康检查。任务统计
+互斥分为 `downloading`、`seeding` 和 `archive_ready`：下载 100% 后只要仍在上传就属于
+`seeding`，只有进入 `stoppedUP`/`pausedUP` 才属于 `archive_ready`。小文件
 功能只通过 qB 把优先级设为 0，不直接删除路径。
 
 ## 死种
@@ -381,8 +402,14 @@ dead_torrent:
   audit_log: /var/log/qb-manager/dead-torrents.jsonl
 ```
 
-首次观察到异常时开始计时；进度、剩余量或状态恢复会重置。建议使用
-`telegram_confirm`。`auto_delete` 仍要求 active、管理标签、路径检查和成功审计。
+首次观察到异常时开始计时；进度、剩余量或状态恢复会重置。观察间隔超过
+`max(2 * poll_interval_secs, 60)` 时也会重新开始一轮，因为此时无法证明信号连续。建议
+使用 `telegram_confirm`。`auto_delete` 仍要求 active、管理标签、规范路径检查、最后一次
+实时规则/标签/哈希复核和成功审计。
+
+JSONL 审计会记录 magnet URI、tracker URL、任务名和路径；magnet/tracker 值可能包含私有
+站点 passkey。Unix 上新建审计文件权限为 `0600`，但仍须限制备份和保留范围，并配置日志
+轮转；参见部署文档。
 
 ## Telegram 通知
 

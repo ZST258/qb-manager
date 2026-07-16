@@ -7,7 +7,9 @@ use tracing::{info, warn};
 
 use crate::codec::{find_hash_by_short, CodecState};
 use crate::config::Config;
-use crate::dead::{append_audit, build_record, classify_dead_signal, now_unix};
+use crate::dead::{
+    append_audit, build_record, classify_dead_signal, max_observation_gap_secs, now_unix,
+};
 use crate::dup::{find_hash_by_short as find_dup_hash_by_short, DupState};
 use crate::notify::{
     ActionResultKind, CallbackAction, CodecAction, DeadAction, DupAction, Notifier, TgAction,
@@ -406,35 +408,46 @@ async fn delete_torrent_and_files(
             "torrent no longer has every required managed tag".to_string(),
         ));
     }
-    if !live.content_path.is_empty() {
-        let mapped = cfg.map_to_host(std::path::Path::new(&live.content_path));
-        if mapped.exists() {
-            cfg.validate_download_path(&mapped).map_err(|error| {
-                DeleteError::Failed(format!("path safety check failed: {error:#}"))
-            })?;
-        }
-    }
-
     let mut dead_record = None;
-    let delete_files = if kind == "dead_delete" {
+    let (requested_delete_files, allow_hash_only) = match kind {
+        "dead_delete" => (cfg.dead_torrent.delete_files, true),
+        "codec_delete" | "duplicate_delete" => (true, false),
+        _ => {
+            return Err(DeleteError::Failed(
+                "unsupported destructive Telegram action kind".to_string(),
+            ))
+        }
+    };
+    let delete_files =
+        authorize_delete_path(cfg, &live, requested_delete_files, allow_hash_only)
+            .map_err(|error| DeleteError::Failed(format!("path safety check failed: {error:#}")))?;
+    if kind == "dead_delete" {
         let Some(signal) = classify_dead_signal(&live, &cfg.dead_torrent) else {
             return Err(DeleteError::Recovered);
         };
         let started_at = state
-            .observation_started_at(hash, signal.reason.as_str())
+            .observe_condition(
+                &live.hash,
+                signal.reason.as_str(),
+                true,
+                live.progress,
+                live.amount_left,
+                &live.state,
+                now_unix(),
+                signal.threshold_secs,
+                max_observation_gap_secs(cfg),
+            )
             .map_err(|error| {
                 DeleteError::Failed(format!("read continuous dead observation: {error:#}"))
             })?;
-        if started_at
-            .is_none_or(|started| now_unix().saturating_sub(started) < signal.threshold_secs)
-        {
+        if started_at.is_none() {
             return Err(DeleteError::Recovered);
         }
         let record = build_record(
             &live,
             signal.reason,
             &signal.detail,
-            cfg.dead_torrent.delete_files,
+            delete_files,
             false,
             now_unix(),
         );
@@ -442,11 +455,8 @@ async fn delete_torrent_and_files(
             DeleteError::Failed(format!("audit failed; deletion blocked: {error:#}"))
         })?;
         dead_record = Some(record);
-        cfg.dead_torrent.delete_files
-    } else {
-        true
-    };
-    if let Err(error) = client.delete_torrent(hash, delete_files, false).await {
+    }
+    if let Err(error) = client.delete_torrent(&live.hash, delete_files, false).await {
         if let Some(record) = &mut dead_record {
             record.set_phase("delete_failed", now_unix());
             let _ = append_audit(&cfg.dead_torrent.audit_log, record);
@@ -464,6 +474,24 @@ async fn delete_torrent_and_files(
     }
     info!(%hash, delete_files, "deleted managed torrent via qBittorrent");
     Ok(())
+}
+
+fn authorize_delete_path(
+    cfg: &Config,
+    live: &crate::qb::Torrent,
+    requested_delete_files: bool,
+    allow_hash_only: bool,
+) -> anyhow::Result<bool> {
+    if live.content_path.is_empty() {
+        if requested_delete_files && !allow_hash_only {
+            anyhow::bail!("content path is empty; deleteFiles cannot be authorized");
+        }
+        // A metadata-less dead torrent can still be removed from qBittorrent, but without a
+        // canonical path there is no authority to delete anything from the filesystem.
+        return Ok(false);
+    }
+    cfg.validate_download_path(std::path::Path::new(&live.content_path))?;
+    Ok(requested_delete_files)
 }
 
 async fn resolve_hash_from_live(client: &mut QbClient, short: &str) -> Option<String> {
@@ -498,4 +526,65 @@ async fn answer(notifier: &Notifier, id: &str, en: &str, zh: &str) {
     let _ = notifier
         .answer_callback(id, Some(notifier.text(en, zh)))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(root: &tempfile::TempDir) -> Config {
+        let downloads = root.path().join("downloads");
+        let library = root.path().join("library");
+        std::fs::create_dir(&downloads).unwrap();
+        std::fs::create_dir(&library).unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
+                downloads.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        Config::load(&config_path).unwrap()
+    }
+
+    fn torrent(hash: &str) -> crate::qb::Torrent {
+        serde_json::from_value(serde_json::json!({
+            "hash": hash,
+            "name": "candidate",
+            "progress": 1.0,
+            "ratio": 1.0,
+            "state": "stoppedUP",
+            "tags": "qb-manager"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn telegram_file_deletion_requires_a_canonical_existing_content_path() {
+        let root = tempfile::tempdir().unwrap();
+        let config = test_config(&root);
+        let mut live = torrent(&"a".repeat(40));
+
+        assert!(authorize_delete_path(&config, &live, true, false).is_err());
+        assert!(!authorize_delete_path(&config, &live, true, true).unwrap());
+
+        let inside = config.paths.download_dir.join("video.mkv");
+        std::fs::write(&inside, b"video").unwrap();
+        live.content_path = inside.display().to_string();
+        assert!(authorize_delete_path(&config, &live, true, false).unwrap());
+
+        let outside = root.path().join("outside.mkv");
+        std::fs::write(&outside, b"outside").unwrap();
+        live.content_path = config
+            .paths
+            .download_dir
+            .join("../outside.mkv")
+            .display()
+            .to_string();
+        assert!(authorize_delete_path(&config, &live, true, false).is_err());
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+    }
 }

@@ -10,7 +10,7 @@
 ```mermaid
 flowchart LR
     QB[qBittorrent Web API] --> SNAP[增量快照]
-    HOOK[qB Docker 完成钩子] --> INBOX[原子 inbox]
+    HOOK[qB Docker 下载完成钩子] --> INBOX[原子 inbox]
     INBOX --> HOOKS[钩子导入]
     HOOKS --> DB[(SQLite WAL)]
     SNAP --> CORE[维护流水线]
@@ -28,7 +28,7 @@ flowchart LR
     ACTIONS --> QB
 ```
 
-qB 快照默认每 15 秒增量刷新，完整维护每五分钟运行一次。完成钩子可立即唤醒轻量路径。
+qB 快照默认每 15 秒增量刷新，完整维护每五分钟运行一次。下载完成钩子可立即唤醒轻量路径。
 Telegram 长轮询使用独立任务和通道，因此慢盘操作不会阻塞 callback 的即时确认。
 
 ## 模块边界
@@ -70,14 +70,16 @@ v2 主配置指向独立维护的 `libraries.yaml`。CLI 写入会获取排它�
 
 ## 归档事务
 
-只有下载完成且 qB 已停止做种的任务才能归档。实时任务必须具有所有管理标签，规范化
-后的内容路径必须严格位于 `download_dir` 内部。
+只有下载完成且 qB 已停止做种的任务才能归档。下载完成不等于 `archive_ready`：仍在上传
+的任务属于 `seeding`。实时任务必须具有所有管理标签，规范化后的内容路径必须严格位于
+`download_dir` 内部。
 
 1. 解析并检查媒体库健康状态，再从 qB 获取准确文件清单。
 2. 选择全新目标；冲突时失败或添加后缀，绝不合并。
 3. 持久化固定路由/后端快照、源、目标、暂存、清单和 `planned` 状态。
-4. 先以 CAS 将 `planned` 改为 `detaching`，再用 `deleteFiles=false` 从 qB 脱离并写入
-   `detached`。
+4. preflight 前重新读取并校验准确实时哈希、标签、可归档状态和源路径；真正脱离前立即
+   再做一次相同的实时校验。然后以 CAS 将 `planned` 改为 `detaching`，用
+   `deleteFiles=false` 从 qB 脱离并写入 `detached`。
 5. 只有当前长度仍与 qB 清单一致时才删除配置的小文件；可选执行 faststart；写入
    `optimized`。传输前持久化优化后源的类型、canonical 根、路径/长度布局，以及 Unix
    上根、文件、目录各自的 device+inode。
@@ -95,6 +97,10 @@ v2 主配置指向独立维护的 `libraries.yaml`。CLI 写入会获取排它�
 任务时才能安全重建；源缺失时绝不提交未完整验证的暂存。`cleaning` 恢复只会继续删除持久
 化清单内路径、长度和固定身份仍匹配的条目；源条目被替换，或出现新增文件/目录时都会停止。
 中断的 rclone 上传复用持久化暂存 key。无法证明后端完成时保留源，绝不猜测合并。
+
+脱离后，v2 的优化、提交和清理边界都要求准确哈希仍不存在于 qB。若同一哈希被重新加入
+做种，恢复会保留源文件并等待；已经进入 `cleaning` 的任务会在重试前退回 `committed`。
+这样旧归档日志就不能修改已由新 qB 会话接管的数据。
 
 低 IO 云端证明核对相对路径和长度（`rclone check --size-only`），并独立核对文件数与总
 字节。标记中的载荷清单 SHA-256 是规范化“路径+长度”布局哈希，另一个清理 SHA-256 会绑定
@@ -116,7 +122,7 @@ stateDiagram-v2
 ```
 
 `interrupted` 不会自动重放。虽然 qB 删除 API 具有一定幂等性，但进程无法证明崩溃前
-哪些副作用已完成，因此必须由运维人员重新检查实时状态。
+哪些副作用已经生效，因此必须由运维人员重新检查实时状态。
 
 ## 低 IO 性能策略
 
@@ -130,6 +136,12 @@ stateDiagram-v2
 - `ffprobe` 默认硬超时 120 秒；copy-remux 针对 HDD 的默认上限为六小时。
 - 同文件系统归档使用重命名；跨文件系统使用 1 MiB 缓冲、目标侧暂存、长度检查和
   `fsync`。
+
+当前守护进程只有一个归档 worker，主轮询循环会等待它返回。因此较长的 rclone 或跨盘
+事务会推迟该守护进程后续的 qB 快照刷新、钩子处理和维护；Telegram 轮询和 outbox 发送
+仍独立运行。每条 rclone 子命令的超时为 24 小时，但一个事务可能包含多条命令和多次
+重试，所以 24 小时不是整个任务的总上限。归档阶段会持久化并可在崩溃后恢复；这是已知
+可用性限制，不代表事务状态会丢失。
 
 对于 2 vCPU、6 GiB 内存、机械盘服务器，建议先保持 `disk_io_concurrency`、
 `probe_concurrency`、`remux_concurrency` 均为 `1`，有测量数据后再调整。

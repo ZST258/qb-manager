@@ -8,6 +8,7 @@ pub mod dead;
 pub mod dup;
 pub mod faststart;
 pub mod hooks;
+pub mod http;
 pub mod jobs;
 pub mod library;
 pub mod notify;

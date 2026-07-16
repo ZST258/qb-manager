@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Until the first stable release, only the latest tagged `0.1.x` release receives security fixes.
+Until the first stable release, only the latest tagged `0.2.x` release receives security fixes.
 The `main` branch may contain unreleased schema changes.
 
 ## Reporting a vulnerability

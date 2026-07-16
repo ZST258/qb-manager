@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::http::{read_body_limited, read_text_limited};
+
+const SMALL_RESPONSE_LIMIT: usize = 64 * 1024;
+const TORRENT_RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Torrent {
@@ -87,6 +91,9 @@ impl QbClient {
 
         let client = Client::builder()
             .default_headers(headers)
+            // Never forward API keys or login form credentials through an HTTP 307/308. Reverse
+            // proxy users should configure the final qBittorrent endpoint explicitly.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .context("build http client")?;
@@ -157,7 +164,9 @@ impl QbClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(';').next())
             .map(str::to_owned);
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+            .await
+            .context("read login response")?;
         if !status.is_success() {
             bail!("login failed: HTTP {status}: {body}");
         }
@@ -205,7 +214,9 @@ impl QbClient {
         let url = self.url("api/v2/app/version")?;
         let resp = self.send(self.client.get(url)).await?;
         let status = resp.status();
-        let body = resp.text().await.context("read version body")?;
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+            .await
+            .context("read version body")?;
         if !status.is_success() {
             bail!("app/version failed: HTTP {status}: {body}");
         }
@@ -216,11 +227,22 @@ impl QbClient {
         let url = self.url("api/v2/torrents/info")?;
         let resp = self.send(self.client.get(url)).await?;
         let status = resp.status();
-        let body = resp.text().await.context("read torrents body")?;
+        let limit = if status.is_success() {
+            TORRENT_RESPONSE_LIMIT
+        } else {
+            SMALL_RESPONSE_LIMIT
+        };
+        let body = read_body_limited(resp, limit)
+            .await
+            .context("read torrents body")?;
         if !status.is_success() {
-            bail!("torrents/info failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/info failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
         }
-        let list: Vec<Torrent> = serde_json::from_str(&body).context("parse torrents/info json")?;
+        let list: Vec<Torrent> =
+            serde_json::from_slice(&body).context("parse torrents/info json")?;
         debug!(count = list.len(), "fetched torrents");
         Ok(list)
     }
@@ -231,7 +253,14 @@ impl QbClient {
             .send(self.client.get(url).query(&[("rid", rid)]))
             .await?;
         let status = resp.status();
-        let body = resp.bytes().await.context("read sync/maindata body")?;
+        let limit = if status.is_success() {
+            TORRENT_RESPONSE_LIMIT
+        } else {
+            SMALL_RESPONSE_LIMIT
+        };
+        let body = read_body_limited(resp, limit)
+            .await
+            .context("read sync/maindata body")?;
         if !status.is_success() {
             bail!(
                 "sync/maindata failed: HTTP {status}: {}",
@@ -242,17 +271,29 @@ impl QbClient {
     }
 
     pub async fn torrent_by_hash(&mut self, hash: &str) -> Result<Option<Torrent>> {
+        validate_full_hash(hash)?;
         let url = self.url("api/v2/torrents/info")?;
         let resp = self
             .send(self.client.get(url).query(&[("hashes", hash)]))
             .await?;
         let status = resp.status();
-        let body = resp.text().await.context("read torrents body")?;
+        let limit = if status.is_success() {
+            TORRENT_RESPONSE_LIMIT
+        } else {
+            SMALL_RESPONSE_LIMIT
+        };
+        let body = read_body_limited(resp, limit)
+            .await
+            .context("read torrents body")?;
         if !status.is_success() {
-            bail!("torrents/info by hash failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/info by hash failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
         }
-        let list: Vec<Torrent> = serde_json::from_str(&body).context("parse torrents/info json")?;
-        Ok(list.into_iter().next())
+        let list: Vec<Torrent> =
+            serde_json::from_slice(&body).context("parse torrents/info json")?;
+        select_exact_torrent(list, hash)
     }
 
     pub async fn delete_torrent(
@@ -261,6 +302,7 @@ impl QbClient {
         delete_files: bool,
         dry_run: bool,
     ) -> Result<()> {
+        validate_full_hash(hash)?;
         if dry_run {
             info!(
                 %hash,
@@ -279,7 +321,9 @@ impl QbClient {
             )
             .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+            .await
+            .context("read torrents/delete response")?;
         if !status.is_success() {
             bail!("torrents/delete failed: HTTP {status}: {body}");
         }
@@ -289,21 +333,38 @@ impl QbClient {
 
     /// List files in a torrent (requires metadata).
     pub async fn list_files(&mut self, hash: &str) -> Result<Vec<TorrentFile>> {
+        validate_full_hash(hash)?;
         let url = self.url("api/v2/torrents/files")?;
         let resp = self
             .send(self.client.get(url).query(&[("hash", hash)]))
             .await?;
         let status = resp.status();
-        let body = resp.text().await.context("read torrents/files body")?;
+        let limit = if status.is_success() {
+            TORRENT_RESPONSE_LIMIT
+        } else {
+            SMALL_RESPONSE_LIMIT
+        };
+        let body = read_body_limited(resp, limit)
+            .await
+            .context("read torrents/files body")?;
         if !status.is_success() {
-            bail!("torrents/files failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/files failed: HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
         }
         // empty body when no metadata yet
-        if body.trim().is_empty() || body.trim() == "[]" {
+        if body.iter().all(u8::is_ascii_whitespace)
+            || body
+                .iter()
+                .copied()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .eq(*b"[]")
+        {
             return Ok(Vec::new());
         }
         let list: Vec<TorrentFile> =
-            serde_json::from_str(&body).context("parse torrents/files json")?;
+            serde_json::from_slice(&body).context("parse torrents/files json")?;
         Ok(list)
     }
 
@@ -316,6 +377,7 @@ impl QbClient {
         priority: u8,
         dry_run: bool,
     ) -> Result<()> {
+        validate_full_hash(hash)?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -343,13 +405,33 @@ impl QbClient {
             ]))
             .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+            .await
+            .context("read torrents/filePrio response")?;
         if !status.is_success() {
             bail!("torrents/filePrio failed: HTTP {status}: {body}");
         }
         debug!(%hash, ids = %id_list, priority, "set file priority");
         Ok(())
     }
+}
+
+fn validate_full_hash(hash: &str) -> Result<()> {
+    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("qBittorrent operation requires a full 40- or 64-character hexadecimal hash");
+    }
+    Ok(())
+}
+
+fn select_exact_torrent(list: Vec<Torrent>, requested_hash: &str) -> Result<Option<Torrent>> {
+    let mut exact = list
+        .into_iter()
+        .filter(|torrent| torrent.hash.eq_ignore_ascii_case(requested_hash));
+    let first = exact.next();
+    if exact.next().is_some() {
+        bail!("qBittorrent returned duplicate entries for one exact torrent hash");
+    }
+    Ok(first)
 }
 
 /// File entry from GET /api/v2/torrents/files
@@ -376,12 +458,18 @@ pub fn is_archive_state(state: &str) -> bool {
     matches!(state, "stoppedUP" | "pausedUP")
 }
 
+/// qB's payload-level completion signal. This deliberately says nothing about archive readiness:
+/// a completed torrent may still be uploading and must remain attached until `is_archive_state`.
+pub fn is_download_complete(torrent: &Torrent) -> bool {
+    torrent.progress >= 1.0 && torrent.amount_left <= 0
+}
+
 pub fn is_eligible(
     t: &Torrent,
     download_dir: &std::path::Path,
     host_content_path: &std::path::Path,
 ) -> bool {
-    if t.progress < 1.0 {
+    if !is_download_complete(t) {
         return false;
     }
     if !is_archive_state(&t.state) {
@@ -447,6 +535,46 @@ mod tests {
     }
 
     #[test]
+    fn completed_seeding_states_are_not_archive_eligible() {
+        let mut torrent: Torrent = serde_json::from_value(serde_json::json!({
+            "hash": "a".repeat(40),
+            "name": "release",
+            "progress": 1.0,
+            "amount_left": 0,
+            "ratio": 2.0,
+            "state": "uploading",
+            "content_path": "/srv/downloads/release"
+        }))
+        .unwrap();
+        let root = std::path::Path::new("/srv/downloads");
+        let content = std::path::Path::new("/srv/downloads/release");
+
+        assert!(is_download_complete(&torrent));
+        for state in [
+            "uploading",
+            "stalledUP",
+            "forcedUP",
+            "queuedUP",
+            "checkingUP",
+        ] {
+            torrent.state = state.to_string();
+            assert!(
+                !is_eligible(&torrent, root, content),
+                "{state} must remain attached"
+            );
+        }
+        for state in ["stoppedUP", "pausedUP"] {
+            torrent.state = state.to_string();
+            assert!(is_eligible(&torrent, root, content));
+        }
+
+        torrent.state = "stoppedUP".to_string();
+        torrent.amount_left = 1;
+        assert!(!is_download_complete(&torrent));
+        assert!(!is_eligible(&torrent, root, content));
+    }
+
+    #[test]
     fn deserializes_sparse_qb_four_torrent_payload() {
         let torrent: Torrent = serde_json::from_value(serde_json::json!({
             "hash": "abc",
@@ -471,5 +599,28 @@ mod tests {
             std::path::Path::new("/srv/downloads-escape/movie"),
             std::path::Path::new("/srv/downloads")
         ));
+    }
+
+    #[test]
+    fn exact_hash_lookup_rejects_unrelated_or_duplicate_api_rows() {
+        let requested = "a".repeat(40);
+        let mut unrelated: Torrent = serde_json::from_value(serde_json::json!({
+            "hash": "b".repeat(40),
+            "name": "unrelated",
+            "progress": 1.0,
+            "ratio": 0.0,
+            "state": "stoppedUP"
+        }))
+        .unwrap();
+        assert!(select_exact_torrent(vec![unrelated.clone()], &requested)
+            .unwrap()
+            .is_none());
+
+        unrelated.hash = requested.clone();
+        assert!(select_exact_torrent(vec![unrelated.clone()], &requested)
+            .unwrap()
+            .is_some());
+        assert!(select_exact_torrent(vec![unrelated.clone(), unrelated], &requested).is_err());
+        assert!(validate_full_hash("short").is_err());
     }
 }

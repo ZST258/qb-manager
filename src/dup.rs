@@ -14,6 +14,9 @@ use crate::library::LibraryCatalog;
 use crate::qb::Torrent;
 use crate::state::StateStore;
 
+pub const STALE_DUP_HISTORY_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+pub const STALE_DUP_HISTORY_LIMIT: usize = 2_048;
+
 #[derive(Debug, Clone)]
 pub struct LibraryIndexMatch {
     pub library_id: Option<String>,
@@ -81,6 +84,9 @@ pub struct DupState {
     /// Hashes already seen by daemon (new-torrent detection).
     #[serde(default)]
     pub seen_hashes: HashSet<String>,
+    /// Distinguishes a genuinely first run from an initialized daemon whose qB list is empty.
+    #[serde(default)]
+    seen_initialized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,10 +130,13 @@ impl LibraryIndexCache {
 
 impl DupState {
     pub fn load(path: &Path) -> Self {
-        match fs::read_to_string(path) {
+        let mut state = match fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
-        }
+        };
+        // Backward compatibility for state written before `seen_initialized` existed.
+        state.seen_initialized |= !state.seen_hashes.is_empty();
+        state
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -157,11 +166,70 @@ impl DupState {
     }
 
     pub fn mark_seen(&mut self, hash: &str) {
+        self.seen_initialized = true;
         self.seen_hashes.insert(hash.to_string());
     }
 
     pub fn has_seen(&self, hash: &str) -> bool {
         self.seen_hashes.contains(hash)
+    }
+
+    pub fn seen_initialized(&self) -> bool {
+        self.seen_initialized
+    }
+
+    pub fn initialize_seen(&mut self) {
+        self.seen_initialized = true;
+    }
+
+    /// Forget hashes that no longer exist in qB. `seen_initialized` remains set so a later torrent
+    /// is treated as new even after qB was empty or the daemon restarted while it was empty.
+    pub fn retain_live_seen<F>(&mut self, is_live: F) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
+        self.seen_initialized |= !self.seen_hashes.is_empty();
+        let before = self.seen_hashes.len();
+        self.seen_hashes.retain(|hash| is_live(hash));
+        before.saturating_sub(self.seen_hashes.len())
+    }
+
+    /// Keep every live entry and a bounded, time-limited history of handled duplicate alerts.
+    pub fn prune_stale<F>(
+        &mut self,
+        is_live: F,
+        now: u64,
+        history_ttl_secs: u64,
+        history_limit: usize,
+    ) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
+        let cutoff = now.saturating_sub(history_ttl_secs);
+        let before = self.entries.len();
+        self.entries.retain(|hash, entry| {
+            is_live(hash)
+                || (matches!(entry.status.as_str(), "alerted" | "ignored" | "deleted")
+                    && entry.updated_at >= cutoff)
+        });
+
+        let stale_count = self.entries.keys().filter(|hash| !is_live(hash)).count();
+        if stale_count <= history_limit {
+            return before.saturating_sub(self.entries.len());
+        }
+        let mut stale = self
+            .entries
+            .iter()
+            .filter(|(hash, _)| !is_live(hash))
+            .map(|(hash, entry)| (hash.clone(), entry.updated_at))
+            .collect::<Vec<_>>();
+        stale.sort_unstable_by(|left, right| {
+            right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+        });
+        for (hash, _) in stale.into_iter().skip(history_limit) {
+            self.entries.remove(&hash);
+        }
+        before.saturating_sub(self.entries.len())
     }
 }
 
@@ -535,5 +603,64 @@ mod tests {
         index.incomplete_libraries.push("cloud-main".to_string());
         assert!(!index.is_complete());
         assert_eq!(index.incomplete_libraries(), ["cloud-main"]);
+    }
+
+    #[test]
+    fn seen_hashes_follow_live_qb_set_without_losing_initialization() {
+        let mut state = DupState::default();
+        state.mark_seen("gone");
+        state.mark_seen("live");
+
+        assert_eq!(state.retain_live_seen(|hash| hash == "live"), 1);
+        assert!(state.seen_initialized());
+        assert!(state.has_seen("live"));
+        assert!(!state.has_seen("gone"));
+
+        assert_eq!(state.retain_live_seen(|_| false), 1);
+        assert!(state.seen_hashes.is_empty());
+        assert!(state.seen_initialized());
+    }
+
+    #[test]
+    fn empty_first_scan_initialization_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("dup-state.json");
+        let mut state = DupState::default();
+        state.initialize_seen();
+        state.save(&path).unwrap();
+
+        let loaded = DupState::load(&path);
+        assert!(loaded.seen_initialized());
+        assert!(loaded.seen_hashes.is_empty());
+    }
+
+    #[test]
+    fn stale_duplicate_history_has_ttl_and_cap_but_live_entries_are_preserved() {
+        let mut state = DupState::default();
+        for (hash, status, updated_at) in [
+            ("live", "alerted", 1),
+            ("recent-alert", "alerted", 95),
+            ("recent-ignore", "ignored", 94),
+            ("old-ignore", "ignored", 10),
+        ] {
+            state.entries.insert(
+                hash.to_string(),
+                DupStateEntry {
+                    status: status.to_string(),
+                    code: String::new(),
+                    name: String::new(),
+                    match_summary: String::new(),
+                    updated_at,
+                },
+            );
+        }
+
+        let removed = state.prune_stale(|hash| hash == "live", 100, 20, 1);
+
+        assert_eq!(removed, 2);
+        assert!(state.entries.contains_key("live"));
+        assert!(state.entries.contains_key("recent-alert"));
+        assert!(!state.entries.contains_key("recent-ignore"));
+        assert!(!state.entries.contains_key("old-ignore"));
     }
 }

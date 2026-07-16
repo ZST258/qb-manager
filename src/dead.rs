@@ -3,12 +3,12 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::config::{Config, DeadTorrentConfig};
-use crate::qb::{is_under_dir, Torrent};
+use crate::qb::Torrent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeadReason {
@@ -68,6 +68,14 @@ pub fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Long gaps cannot prove that a dead condition remained continuous while the daemon was not
+/// observing qBittorrent. Allow one missed maintenance tick, then restart the episode fail-safe.
+pub fn max_observation_gap_secs(cfg: &Config) -> i64 {
+    i64::try_from(cfg.runtime.poll_interval_secs.saturating_mul(2))
+        .unwrap_or(i64::MAX)
+        .max(60)
 }
 
 fn format_unix(ts: i64) -> String {
@@ -180,17 +188,50 @@ pub fn path_ok_for_dead(t: &Torrent, cfg: &Config) -> bool {
     if t.content_path.is_empty() {
         return true;
     }
-    let host = cfg.map_to_host(Path::new(&t.content_path));
-    if is_under_dir(&host, &cfg.paths.download_dir) {
-        return true;
+    match cfg.validate_download_path(Path::new(&t.content_path)) {
+        Ok(_) => true,
+        Err(error) => {
+            warn!(
+                hash = %t.hash,
+                content_path = %t.content_path,
+                error = %format!("{error:#}"),
+                "dead candidate skipped: content path is not a canonical download descendant"
+            );
+            false
+        }
     }
-    warn!(
-        hash = %t.hash,
-        content_path = %t.content_path,
-        host = %host.display(),
-        "dead candidate skipped: path outside download_dir"
-    );
-    false
+}
+
+/// Final fail-closed authorization immediately before an automatic destructive qBittorrent call.
+/// The earlier polling snapshot is intentionally insufficient: tags, state and save paths can all
+/// change while the daemon is doing other work.
+pub fn authorize_live_dead_delete(
+    expected_hash: &str,
+    expected_reason: DeadReason,
+    live: &Torrent,
+    cfg: &Config,
+) -> Result<DeadSignal> {
+    if !matches!(expected_hash.len(), 40 | 64)
+        || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !live.hash.eq_ignore_ascii_case(expected_hash)
+    {
+        bail!("live qBittorrent response does not match the exact requested torrent hash");
+    }
+    if cfg.is_observe() {
+        bail!("safety mode no longer permits destructive actions");
+    }
+    if !cfg.tags_are_managed(&live.tags) {
+        bail!("torrent no longer has every required managed tag");
+    }
+    let signal = classify_dead_signal(live, &cfg.dead_torrent)
+        .context("torrent no longer satisfies the configured dead-torrent rule")?;
+    if signal.reason != expected_reason {
+        bail!("torrent dead-state reason changed during live authorization");
+    }
+    if !path_ok_for_dead(live, cfg) {
+        bail!("torrent content path failed the canonical download-root safety check");
+    }
+    Ok(signal)
 }
 
 pub fn build_record(
@@ -310,6 +351,24 @@ mod tests {
         }
     }
 
+    fn active_config(root: &tempfile::TempDir) -> Config {
+        let download = root.path().join("downloads");
+        let library = root.path().join("library");
+        std::fs::create_dir(&download).unwrap();
+        std::fs::create_dir(&library).unwrap();
+        let path = root.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nsafety:\n  mode: active\n  required_tags: [qb-manager]\ndead_torrent:\n  enabled: true\n  action: auto_delete\n",
+                download.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        Config::load(&path).unwrap()
+    }
+
     #[test]
     fn meta_timeout() {
         let c = cfg();
@@ -352,6 +411,51 @@ mod tests {
         assert!(classify_dead(&t, &c, now).is_none());
         let t2 = sample("stoppedUP", 1.0, now - 10 * 86400);
         assert!(classify_dead(&t2, &c, now).is_none());
+    }
+
+    #[test]
+    fn live_delete_authorization_fails_after_tag_or_path_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let config = active_config(&root);
+        let download = &config.paths.download_dir;
+        let content = download.join("partial.bin");
+        std::fs::write(&content, b"partial").unwrap();
+
+        let mut torrent = sample("stalledDL", 0.2, 1);
+        torrent.hash = "a".repeat(40);
+        torrent.tags = "qb-manager".to_string();
+        torrent.content_path = content.display().to_string();
+        authorize_live_dead_delete(
+            &torrent.hash,
+            DeadReason::StalledDownload,
+            &torrent,
+            &config,
+        )
+        .unwrap();
+
+        torrent.tags.clear();
+        let error = authorize_live_dead_delete(
+            &torrent.hash,
+            DeadReason::StalledDownload,
+            &torrent,
+            &config,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("managed tag"));
+
+        torrent.tags = "qb-manager".to_string();
+        let outside = root.path().join("outside.bin");
+        std::fs::write(&outside, b"outside").unwrap();
+        torrent.content_path = download.join("../outside.bin").display().to_string();
+        let error = authorize_live_dead_delete(
+            &torrent.hash,
+            DeadReason::StalledDownload,
+            &torrent,
+            &config,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("canonical download-root"));
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside");
     }
 
     #[cfg(unix)]

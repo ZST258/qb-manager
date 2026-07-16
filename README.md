@@ -3,9 +3,9 @@
 [简体中文](README.zh-CN.md) · English
 
 `qb-manager` is a safety-first qBittorrent archive manager for large, slow disks. It watches a
-qBittorrent 4.x/5.x instance, receives completion hooks from Docker deployments, and performs
-bounded archive, media, duplicate, and dead-torrent workflows across local and rclone-mounted
-media libraries.
+qBittorrent 4.x/5.x instance, receives download-complete hooks from Docker deployments, and
+performs bounded archive, media, duplicate, and dead-torrent workflows across local and
+rclone-mounted media libraries.
 
 The default configuration is observe-only. A mutation is allowed only when the service is in
 `active` mode and the torrent has every tag in `safety.required_tags` (default: `qb-manager`).
@@ -16,9 +16,9 @@ The default configuration is observe-only. A mutation is allowed only when the s
   operation by default, cached library indexes, and bounded media probes.
 - Make archive operations recoverable: SQLite WAL state, an exact qBittorrent file manifest,
   atomic same-filesystem rename, staged cross-filesystem copy, and startup reconciliation.
-- Route completed torrents across multiple local or rclone-mounted libraries, with a global target
-  and durable per-torrent overrides. An unavailable target fails closed instead of silently using
-  another library.
+- Route download-complete torrents across multiple local or rclone-mounted libraries, with a
+  global target and durable per-torrent overrides. An unavailable target fails closed instead of
+  silently using another library.
 - Make destructive actions reviewable: escaped Telegram HTML cards, an allowed-user list,
   immediate callback acknowledgement, five-minute two-step confirmation, and live revalidation.
 - Keep Docker hooks reliable: qBittorrent writes one atomic event file to a shared inbox; the host
@@ -68,6 +68,10 @@ qb optimize /srv/media/incoming --dry-run
 qb jobs list
 qb lib list
 ```
+
+`qb status` separates `downloading`, `seeding`, and `archive_ready`. A 100%-downloaded torrent
+that is still uploading remains `seeding`; it becomes `archive_ready` only after qBittorrent stops
+it (`stoppedUP`, or `pausedUP` on qBittorrent 4.x).
 
 Do not change `safety.mode` to `active` until `doctor` and the pure dry-run match your intended
 scope. Tag only the torrents that this service should manage.
@@ -120,8 +124,8 @@ qBittorrent → Options → Downloads → Run external program on torrent finish
 /scripts/on-finished.sh "%I"
 ```
 
-The hook only validates the hash and atomically writes a versioned JSON event. It does not need the
-`qb-manager` binary or network access. The default container inbox is
+The download-complete hook only validates the hash and atomically writes a versioned JSON event. It
+does not need the `qb-manager` binary or network access. The default container inbox is
 `/downloads/.qb-manager/inbox`; map it to `hooks.finished.inbox_dir` on the manager side.
 
 See [Deployment](docs/deployment.md) for systemd and Compose examples.
@@ -145,7 +149,8 @@ blindly replayed.
 
 - Archive after qB stops seeding (`stoppedUP` on qB 5.x, `pausedUP` on qB 4.x).
 - Multiple local/rclone-mounted libraries with CLI-managed global and per-torrent routing.
-- Durable completion-hook ingestion with retry, exponential backoff, quarantine, and dead letter.
+- Durable download-complete hook ingestion with retry, exponential backoff, quarantine, and dead
+  letter.
 - Continuous dead-torrent observation; progress or state recovery resets the timer.
 - Duplicate checks against qB and cached per-library indexes, retaining stale snapshots when a
   cloud library is temporarily offline.

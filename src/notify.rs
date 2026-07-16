@@ -7,7 +7,12 @@ use tracing::{info, warn};
 
 use crate::codec::short_hash;
 use crate::config::Config;
+use crate::http::{read_body_limited, read_text_limited};
 use crate::state::StateStore;
+
+const TELEGRAM_RESPONSE_LIMIT: usize = 256 * 1024;
+const TELEGRAM_UPDATES_LIMIT: usize = 4 * 1024 * 1024;
+const TELEGRAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct Notifier {
@@ -87,6 +92,9 @@ impl Notifier {
         Self {
             enabled: cfg.notify_ready(),
             client: Client::builder()
+                // The bot token is embedded in the request URL. Refuse redirects so an
+                // unexpected endpoint can never forward it to another host.
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("notify http client"),
@@ -154,13 +162,16 @@ impl Notifier {
             .client
             .post(self.api_url("sendMessage"))
             .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
             .send()
             .await
             .map_err(|error| {
                 anyhow::anyhow!("telegram sendMessage request: {}", error.without_url())
             })?;
         let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT)
+            .await
+            .context("read Telegram sendMessage response")?;
         if !status.is_success() {
             bail!("telegram HTTP {status}: {body_text}");
         }
@@ -660,6 +671,9 @@ impl Notifier {
                     {
                         warn!(error = %store_error, "reschedule Telegram outbox item failed");
                     }
+                    // A transport/API failure normally affects the whole batch. Stop here so a
+                    // backlog cannot hammer a failed endpoint; the next outbox tick will retry.
+                    break;
                 }
             }
         }
@@ -724,18 +738,23 @@ impl Notifier {
         self.send_rendered(&html, None).await;
     }
 
-    /// Poll Telegram getUpdates (long poll timeout 0 for quick drain).
+    /// Poll Telegram callbacks using a bounded 30-second long poll.
     pub async fn poll_callbacks(&self, offset: &mut i64) -> Vec<CallbackAction> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        match self.poll_callbacks_inner(offset).await {
+        match self.try_poll_callbacks(offset).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "telegram getUpdates failed");
                 Vec::new()
             }
         }
+    }
+
+    /// Result-returning polling API used by the daemon so transport failures can be backed off.
+    pub async fn try_poll_callbacks(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        self.poll_callbacks_inner(offset).await
     }
 
     async fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
@@ -753,19 +772,24 @@ impl Notifier {
             .await
             .map_err(|error| anyhow::anyhow!("getUpdates request: {}", error.without_url()))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = read_body_limited(resp, TELEGRAM_UPDATES_LIMIT)
+            .await
+            .context("read getUpdates response")?;
         if !status.is_success() {
-            bail!("getUpdates HTTP {status}: {text}");
+            bail!(
+                "getUpdates HTTP {status}: {}",
+                String::from_utf8_lossy(&text)
+            );
         }
-        let v: Value = serde_json::from_str(&text).context("parse getUpdates")?;
+        let v: Value = serde_json::from_slice(&text).context("parse getUpdates")?;
         if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-            bail!("getUpdates not ok: {text}");
+            bail!("getUpdates not ok: {}", String::from_utf8_lossy(&text));
         }
         let mut out = Vec::new();
         let results = v
             .get("result")
             .and_then(|x| x.as_array())
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         for upd in results {
             if let Some(id) = upd.get("update_id").and_then(|x| x.as_i64()) {
@@ -833,11 +857,15 @@ impl Notifier {
             .client
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
             .send()
             .await
             .map_err(|error| anyhow::anyhow!("answerCallbackQuery: {}", error.without_url()))?;
-        if !resp.status().is_success() {
-            let t = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let t = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT)
+            .await
+            .context("read answerCallbackQuery response")?;
+        if !status.is_success() {
             bail!("answerCallbackQuery failed: {t}");
         }
         Ok(())
@@ -887,13 +915,16 @@ impl Notifier {
             .client
             .post(self.api_url("editMessageText"))
             .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
             .send()
             .await
             .map_err(|error| {
                 anyhow::anyhow!("edit delete confirmation: {}", error.without_url())
             })?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = read_text_limited(response, TELEGRAM_RESPONSE_LIMIT)
+            .await
+            .context("read edit delete confirmation response")?;
         if !status.is_success() {
             bail!("edit delete confirmation HTTP {status}: {text}");
         }
@@ -993,11 +1024,14 @@ impl Notifier {
             .client
             .post(self.api_url("editMessageText"))
             .json(&body)
+            .timeout(TELEGRAM_SEND_TIMEOUT)
             .send()
             .await
             .map_err(|error| anyhow::anyhow!("editMessageText: {}", error.without_url()))?;
         let status = resp.status();
-        let t = resp.text().await.unwrap_or_default();
+        let t = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT)
+            .await
+            .context("read editMessageText response")?;
         if !status.is_success() {
             bail!("editMessageText HTTP {status}: {t}");
         }

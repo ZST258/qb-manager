@@ -11,6 +11,9 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 
+pub const STALE_CODEC_HISTORY_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+pub const STALE_CODEC_HISTORY_LIMIT: usize = 2_048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoProbe {
     pub path: String,
@@ -113,6 +116,46 @@ impl CodecState {
 
     pub fn remove(&mut self, hash: &str) {
         self.entries.remove(hash);
+    }
+
+    /// Keep every live torrent entry plus the most recent bounded history for callbacks/auditing.
+    /// Returns the number of stale entries removed.
+    pub fn prune_stale<F>(
+        &mut self,
+        is_live: F,
+        now: u64,
+        history_ttl_secs: u64,
+        history_limit: usize,
+    ) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
+        let cutoff = now.saturating_sub(history_ttl_secs);
+        let before = self.entries.len();
+        self.entries.retain(|hash, entry| {
+            is_live(hash)
+                || (matches!(entry.status.as_str(), "alerted" | "ignored" | "deleted")
+                    && entry.updated_at >= cutoff)
+        });
+
+        let stale_count = self.entries.keys().filter(|hash| !is_live(hash)).count();
+        if stale_count <= history_limit {
+            return before.saturating_sub(self.entries.len());
+        }
+
+        let mut stale = self
+            .entries
+            .iter()
+            .filter(|(hash, _)| !is_live(hash))
+            .map(|(hash, entry)| (hash.clone(), entry.updated_at))
+            .collect::<Vec<_>>();
+        stale.sort_unstable_by(|left, right| {
+            right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+        });
+        for (hash, _) in stale.into_iter().skip(history_limit) {
+            self.entries.remove(&hash);
+        }
+        before.saturating_sub(self.entries.len())
     }
 }
 
@@ -628,5 +671,38 @@ mod tests {
         assert!(container_allowed("matroska,webm", &allowed));
         assert!(!container_allowed("avi", &allowed));
         assert!(!container_allowed("asf,wmv", &allowed));
+    }
+
+    #[test]
+    fn stale_codec_history_has_ttl_and_cap_but_live_entries_are_preserved() {
+        let mut state = CodecState::default();
+        for (hash, status, updated_at) in [
+            ("live-ok", "ok", 1),
+            ("stale-ok", "ok", 99),
+            ("recent-alert", "alerted", 95),
+            ("recent-ignore", "ignored", 94),
+            ("old-alert", "alerted", 10),
+        ] {
+            state.entries.insert(
+                hash.to_string(),
+                CodecStateEntry {
+                    status: status.to_string(),
+                    name: String::new(),
+                    content_path: String::new(),
+                    bad_summary: String::new(),
+                    updated_at,
+                    check_key: String::new(),
+                },
+            );
+        }
+
+        let removed = state.prune_stale(|hash| hash == "live-ok", 100, 20, 1);
+
+        assert_eq!(removed, 3);
+        assert!(state.entries.contains_key("live-ok"));
+        assert!(state.entries.contains_key("recent-alert"));
+        assert!(!state.entries.contains_key("recent-ignore"));
+        assert!(!state.entries.contains_key("old-alert"));
+        assert!(!state.entries.contains_key("stale-ok"));
     }
 }

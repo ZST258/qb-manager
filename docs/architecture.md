@@ -11,7 +11,7 @@ executor where appropriate.
 ```mermaid
 flowchart LR
     QB[qBittorrent Web API] --> SNAP[snapshot]
-    HOOK[qB Docker finish hook] --> INBOX[atomic inbox]
+    HOOK[qB Docker download-complete hook] --> INBOX[atomic inbox]
     INBOX --> HOOKS[hooks]
     HOOKS --> DB[(SQLite WAL)]
     SNAP --> CORE[maintenance pipeline]
@@ -30,8 +30,8 @@ flowchart LR
 ```
 
 The qB snapshot refreshes every 15 seconds by default. Full maintenance runs every five minutes.
-A hook can wake the light path immediately. Telegram long polling has its own task and channel, so
-a slow disk operation cannot prevent callback acknowledgement.
+A download-complete hook can wake the light path immediately. Telegram long polling has its own
+task and channel, so a slow disk operation cannot prevent callback acknowledgement.
 
 ## Module boundaries
 
@@ -74,14 +74,17 @@ to another library.
 
 ## Archive transaction
 
-An archive is eligible only after download completion and qB's stopped-seeding state. The live
-torrent must have every required tag and its canonical content path must be a strict descendant of
-`download_dir`.
+An archive is eligible only after the download is complete and qB is in a stopped-seeding state.
+Download-complete does not imply `archive_ready`: a torrent that is still uploading remains
+`seeding`. The live torrent must have every required tag and its canonical content path must be a
+strict descendant of `download_dir`.
 
 1. Resolve and health-check the library, then fetch the exact qB file manifest.
 2. Choose a new destination; fail or choose a suffix on conflict. Never merge.
 3. Persist the fixed route/backend snapshot, source, destination, staging, manifest, and `planned`.
-4. CAS `planned` to `detaching`, detach from qB with `deleteFiles=false`, then persist `detached`.
+4. Re-fetch and validate the exact live hash, tags, archive-ready state, and source path before
+   preflight, then repeat that live validation immediately before detach. CAS `planned` to
+   `detaching`, detach from qB with `deleteFiles=false`, then persist `detached`.
 5. Remove configured small files only when the current length still matches qB's manifest;
    optionally faststart; persist `optimized`. Before transfer, durably capture the optimized
    source kind, canonical root, path/length layout, and (on Unix) root/file/directory device+inode.
@@ -106,6 +109,11 @@ paths whose lengths and captured identities still match the persisted manifest, 
 new files/directories stop cleanup. Interrupted rclone uploads reuse their durable staging key. If
 backend completion cannot be proven, the source is retained; recovery never guesses a merge.
 
+After detach, every v2 optimization, commit, and cleanup boundary also requires the exact hash to
+remain absent from qB. If the hash is re-added for seeding, recovery preserves the source and
+waits; a job already in `cleaning` is returned to `committed` before retry. This prevents a stale
+archive journal from mutating data now owned by a new qB session.
+
 The low-I/O cloud proof compares relative paths and lengths (`rclone check --size-only`) plus an
 independent file-count/total-byte summary. The marker's payload-manifest SHA-256 hashes that
 canonical layout; a separate cleanup SHA-256 binds the captured source identities. Neither hashes
@@ -128,7 +136,7 @@ stateDiagram-v2
 ```
 
 `interrupted` is deliberately not replayed. qB delete is idempotent, but the process cannot prove
-which side effects completed before a crash, so an operator must review the live state.
+which side effects took effect before a crash, so an operator must review the live state.
 
 ## Low-IO performance policy
 
@@ -143,6 +151,13 @@ which side effects completed before a crash, so an operator must review the live
 - `ffprobe` has a 120-second default deadline; a copy-remux has a six-hour HDD-oriented deadline.
 - Same-filesystem archive uses rename rather than copy. Cross-filesystem copy uses 1 MiB buffers,
   destination-side staging, file-length checks, and `fsync`.
+
+The current daemon has one archive worker and awaits it in the main polling loop. A long rclone or
+cross-filesystem transaction therefore delays later qB snapshot refreshes, hook processing, and
+maintenance in that daemon. Telegram polling and outbox delivery remain independent. Each rclone
+subprocess has a 24-hour timeout, but one transaction can span several commands and retries, so
+24 hours is not an end-to-end job limit. Archive phases are durable and resume after a crash; this
+is a known availability limitation, not a loss of transaction state.
 
 For a 2-vCPU/6-GiB rotational-disk server, keep `disk_io_concurrency`, `probe_concurrency`, and
 `remux_concurrency` at `1` until measurements show otherwise.

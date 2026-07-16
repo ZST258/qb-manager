@@ -70,7 +70,9 @@ impl ArchiveJobState {
                 | (Self::Detached, Self::Optimized | Self::Cancelled)
                 | (Self::Optimized, Self::Committed | Self::Cancelled)
                 | (Self::Committed, Self::Cleaning)
-                | (Self::Cleaning, Self::Completed)
+                // Cleaning is claimed before source removal. Recovery may park it back at the
+                // verified committed boundary when qBittorrent cannot prove the hash is absent.
+                | (Self::Cleaning, Self::Committed | Self::Completed)
         )
     }
 }
@@ -403,6 +405,7 @@ impl StateStore {
         state: &str,
         now: i64,
         threshold_secs: i64,
+        max_gap_secs: i64,
     ) -> Result<Option<i64>> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -416,7 +419,7 @@ impl StateStore {
         }
         let previous = tx
             .query_row(
-                "SELECT first_qualifying_at, progress, amount_left, state
+                "SELECT first_qualifying_at, progress, amount_left, state, last_seen_at
                  FROM torrent_observations WHERE hash=?1 AND reason=?2",
                 params![hash, reason],
                 |row| {
@@ -425,13 +428,18 @@ impl StateStore {
                         row.get::<_, f64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()?;
         let first = match previous {
-            Some((first, old_progress, old_left, old_state))
-                if progress <= old_progress && amount_left >= old_left && state == old_state =>
+            Some((first, old_progress, old_left, old_state, last_seen_at))
+                if progress <= old_progress
+                    && amount_left >= old_left
+                    && state == old_state
+                    && now >= last_seen_at
+                    && now.saturating_sub(last_seen_at) <= max_gap_secs.max(0) =>
             {
                 first
             }
@@ -2003,23 +2011,93 @@ mod tests {
     }
 
     #[test]
-    fn observation_requires_a_continuous_window() {
+    fn final_live_observation_resets_after_progress_or_an_excessive_gap() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(&dir.path().join("state.db")).unwrap();
         assert!(store
-            .observe_condition("hash", "stalled", true, 0.1, 90, "stalledDL", 100, 30)
+            .observe_condition("hash", "stalled", true, 0.1, 90, "stalledDL", 100, 30, 10)
             .unwrap()
             .is_none());
         assert_eq!(
             store
-                .observe_condition("hash", "stalled", true, 0.1, 90, "stalledDL", 131, 30)
+                .observe_condition("hash", "stalled", true, 0.1, 90, "stalledDL", 131, 30, 40)
                 .unwrap(),
             Some(100)
         );
         assert!(store
-            .observe_condition("hash", "stalled", true, 0.2, 80, "stalledDL", 132, 30)
+            .observe_condition("hash", "stalled", true, 0.2, 90, "stalledDL", 132, 30, 40)
             .unwrap()
             .is_none());
+        assert_eq!(
+            store.observation_started_at("hash", "stalled").unwrap(),
+            Some(132)
+        );
+
+        assert!(store
+            .observe_condition(
+                "hash-left",
+                "stalled",
+                true,
+                0.1,
+                90,
+                "stalledDL",
+                100,
+                30,
+                40,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .observe_condition(
+                    "hash-left",
+                    "stalled",
+                    true,
+                    0.1,
+                    90,
+                    "stalledDL",
+                    131,
+                    30,
+                    40,
+                )
+                .unwrap(),
+            Some(100)
+        );
+        assert!(store
+            .observe_condition(
+                "hash-left",
+                "stalled",
+                true,
+                0.1,
+                80,
+                "stalledDL",
+                132,
+                30,
+                40,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .observation_started_at("hash-left", "stalled")
+                .unwrap(),
+            Some(132)
+        );
+
+        assert!(store
+            .observe_condition("hash", "stalled", true, 0.2, 90, "stalledDL", 200, 30, 40)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.observation_started_at("hash", "stalled").unwrap(),
+            Some(200)
+        );
+        assert_eq!(
+            store
+                .observe_condition("hash", "stalled", true, 0.2, 90, "stalledDL", 231, 30, 40)
+                .unwrap(),
+            Some(200)
+        );
     }
 
     #[test]

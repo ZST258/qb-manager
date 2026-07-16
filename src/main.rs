@@ -16,7 +16,8 @@ use qb_manager::codec::{
 };
 use qb_manager::config::{Config, DeadTorrentAction};
 use qb_manager::dead::{
-    append_audit, build_record, classify_dead_signal, now_unix, path_ok_for_dead,
+    append_audit, authorize_live_dead_delete, build_record, classify_dead_signal,
+    max_observation_gap_secs, now_unix, path_ok_for_dead,
 };
 use qb_manager::dup::{
     build_cached_library_index, build_library_index, build_qb_index, check_duplicate_indexed,
@@ -33,7 +34,7 @@ use qb_manager::library::{
     DEFAULT_RCLONE_MULTI_THREAD_STREAMS, DEFAULT_RCLONE_TRANSFERS,
 };
 use qb_manager::notify::{CallbackAction, Notifier};
-use qb_manager::qb::{is_eligible, QbClient};
+use qb_manager::qb::{is_archive_state, is_download_complete, is_eligible, QbClient};
 use qb_manager::search::{format_hit, search_cached_libraries, search_library, search_qb};
 use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
 
@@ -971,10 +972,12 @@ async fn run_once(cfg: &Config) -> Result<()> {
     }
 
     let qb_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .context("build qBittorrent http client")?;
     let telegram_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(45))
         .build()
         .context("build Telegram http client")?;
@@ -1009,6 +1012,23 @@ async fn run_once(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorrentLifecycle {
+    Downloading,
+    Seeding,
+    ArchiveReady,
+}
+
+fn torrent_lifecycle(progress: f64, amount_left: i64, state: &str) -> TorrentLifecycle {
+    if progress < 1.0 || amount_left > 0 {
+        TorrentLifecycle::Downloading
+    } else if is_archive_state(state) {
+        TorrentLifecycle::ArchiveReady
+    } else {
+        TorrentLifecycle::Seeding
+    }
+}
+
 async fn run_status(cfg: &Config, json: bool) -> Result<()> {
     let mut client = QbClient::new(cfg)?;
     let version = client.version().await?;
@@ -1017,14 +1037,18 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         .iter()
         .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
         .count();
-    let completed = torrents
-        .iter()
-        .filter(|torrent| torrent.progress >= 1.0)
-        .count();
-    let downloading = torrents
-        .iter()
-        .filter(|torrent| torrent.progress < 1.0)
-        .count();
+    let (downloading, seeding, archive_ready) = torrents.iter().fold(
+        (0_usize, 0_usize, 0_usize),
+        |(downloading, seeding, archive_ready), torrent| match torrent_lifecycle(
+            torrent.progress,
+            torrent.amount_left,
+            &torrent.state,
+        ) {
+            TorrentLifecycle::Downloading => (downloading + 1, seeding, archive_ready),
+            TorrentLifecycle::Seeding => (downloading, seeding + 1, archive_ready),
+            TorrentLifecycle::ArchiveReady => (downloading, seeding, archive_ready + 1),
+        },
+    );
     let state_initialized = cfg.runtime.state_db.is_file();
     let state = if state_initialized {
         Some(qb_manager::state::StateStore::open_read_only(
@@ -1086,8 +1110,9 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                 "torrents": {
                     "total": torrents.len(),
                     "managed": managed,
-                    "completed": completed,
-                    "downloading": downloading
+                    "downloading": downloading,
+                    "seeding": seeding,
+                    "archive_ready": archive_ready
                 },
                 "jobs": {
                     "hooks": hooks,
@@ -1119,11 +1144,12 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         );
         println!("qbittorrent\t{version}");
         println!(
-            "torrents\ttotal={} managed={} completed={} downloading={}",
+            "torrents\ttotal={} managed={} downloading={} seeding={} archive_ready={}",
             torrents.len(),
             managed,
-            completed,
-            downloading
+            downloading,
+            seeding,
+            archive_ready
         );
         println!("jobs\thooks={hooks} archives={archives} notifications={notifications}");
         println!(
@@ -2922,10 +2948,12 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     }
 
     let qb_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .context("build qBittorrent http client")?;
     let telegram_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(45))
         .build()
         .context("build Telegram http client")?;
@@ -2959,7 +2987,7 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     } else {
         qb_manager::snapshot::TorrentSnapshot::default()
     };
-    if connected {
+    if connected && cfg.actions_enabled() {
         let live_hashes = snapshot
             .values()
             .map(|torrent| torrent.hash.clone())
@@ -2993,11 +3021,25 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         let running = running.clone();
         Some(tokio::spawn(async move {
             let mut offset = state.telegram_offset().unwrap_or(0);
+            let mut retry_delay_secs = 1_u64;
             while running.load(Ordering::SeqCst) {
-                let actions = poller.poll_callbacks(&mut offset).await;
-                if let Err(error) = state.set_telegram_offset(offset) {
-                    warn!(error = %error, "persist Telegram offset failed");
-                }
+                let previous_offset = offset;
+                let actions = match poller.try_poll_callbacks(&mut offset).await {
+                    Ok(actions) => {
+                        retry_delay_secs = 1;
+                        actions
+                    }
+                    Err(error) => {
+                        warn!(
+                            error = %format!("{error:#}"),
+                            retry_delay_secs,
+                            "telegram getUpdates failed; backing off"
+                        );
+                        tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                        retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
+                        continue;
+                    }
+                };
                 for action in actions {
                     let _ = poller
                         .answer_callback(&action.id, Some(poller.received_text()))
@@ -3006,6 +3048,23 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                         return;
                     }
                 }
+                if offset != previous_offset {
+                    if let Err(error) = state.set_telegram_offset(offset) {
+                        warn!(error = %error, "persist Telegram offset failed");
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let outbox_task = if notifier.is_enabled() {
+        let outbox = notifier.clone();
+        let running = running.clone();
+        Some(tokio::spawn(async move {
+            while running.load(Ordering::SeqCst) {
+                outbox.flush_outbox().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }))
     } else {
@@ -3020,7 +3079,7 @@ async fn run_daemon(cfg: Config) -> Result<()> {
     let mut maintenance_tick =
         tokio::time::interval_at(start, Duration::from_secs(cfg.runtime.poll_interval_secs));
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(500));
-    let mut outbox_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut last_history_prune = tokio::time::Instant::now();
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -3039,10 +3098,6 @@ async fn run_daemon(cfg: Config) -> Result<()> {
                     &state,
                     action,
                 ).await;
-                None
-            }
-            _ = outbox_tick.tick() => {
-                notifier.flush_outbox().await;
                 None
             }
             _ = shutdown_tick.tick() => None,
@@ -3076,10 +3131,24 @@ async fn run_daemon(cfg: Config) -> Result<()> {
         if maintenance {
             secs_since_dup_scan =
                 secs_since_dup_scan.saturating_add(cfg.runtime.poll_interval_secs);
+            if last_history_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
+                match state.prune_history() {
+                    Ok(pruned) => {
+                        if pruned > 0 {
+                            info!(pruned, "pruned old durable history");
+                        }
+                        last_history_prune = tokio::time::Instant::now();
+                    }
+                    Err(error) => warn!(error = %error, "periodic durable history prune failed"),
+                }
+            }
         }
     }
 
     if let Some(task) = telegram_task {
+        task.abort();
+    }
+    if let Some(task) = outbox_task {
         task.abort();
     }
 
@@ -3551,7 +3620,7 @@ async fn scan_new_torrents_dup(
     let qb_index = build_qb_index(torrents, "", &cfg.rules.code_strip_patterns);
 
     // first run: seed seen set without alerting (avoid storm on restart)
-    if dup_state.seen_hashes.is_empty() && !torrents.is_empty() {
+    if !dup_state.seen_initialized() {
         let mut seeded = 0usize;
         for t in torrents
             .iter()
@@ -3560,6 +3629,7 @@ async fn scan_new_torrents_dup(
             dup_state.mark_seen(&t.hash);
             seeded += 1;
         }
+        dup_state.initialize_seen();
         let _ = dup_state.save(&cfg.dup_check.state_file);
         info!(
             n = seeded,
@@ -3675,6 +3745,37 @@ async fn poll_once(
     snapshot.refresh(client).await?;
     let torrents = snapshot.to_vec();
     if maintenance {
+        let live_hashes = torrents
+            .iter()
+            .map(|torrent| torrent.hash.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let state_now = u64::try_from(now_unix()).unwrap_or_default();
+        let codec_pruned = codec_state.prune_stale(
+            |hash| live_hashes.contains(hash),
+            state_now,
+            qb_manager::codec::STALE_CODEC_HISTORY_TTL_SECS,
+            qb_manager::codec::STALE_CODEC_HISTORY_LIMIT,
+        );
+        let dup_pruned = dup_state.prune_stale(
+            |hash| live_hashes.contains(hash),
+            state_now,
+            qb_manager::dup::STALE_DUP_HISTORY_TTL_SECS,
+            qb_manager::dup::STALE_DUP_HISTORY_LIMIT,
+        );
+        let seen_pruned = dup_state.retain_live_seen(|hash| live_hashes.contains(hash));
+        if codec_pruned > 0 {
+            codec_state.save(&cfg.codec_check.state_file)?;
+        }
+        if dup_pruned > 0 || seen_pruned > 0 {
+            dup_state.save(&cfg.dup_check.state_file)?;
+        }
+        if codec_pruned > 0 || dup_pruned > 0 || seen_pruned > 0 {
+            info!(
+                codec_pruned,
+                dup_pruned, seen_pruned, "pruned stale in-memory state"
+            );
+        }
+
         refresh_due_library_indexes(cfg).await?;
         if cfg.actions_enabled() {
             let recovered =
@@ -3719,9 +3820,10 @@ async fn poll_once(
     let mut codec_alerted = 0usize;
     let mut dup_alerted = 0usize;
     for event in event_jobs {
-        let Some(torrent) = torrents.iter().find(|torrent| {
-            torrent.hash.eq_ignore_ascii_case(&event.hash) || torrent.hash.starts_with(&event.hash)
-        }) else {
+        let Some(torrent) = torrents
+            .iter()
+            .find(|torrent| torrent.hash.eq_ignore_ascii_case(&event.hash))
+        else {
             state.retry_hook_event(
                 &event,
                 "torrent is not visible in qBittorrent yet",
@@ -3731,6 +3833,18 @@ async fn poll_once(
         };
         if !cfg.tags_are_managed(&torrent.tags) {
             state.complete_hook_event(&event.id)?;
+            continue;
+        }
+        // qB's external-program hook can race its Web API update. Do not turn a "finished"
+        // filesystem event into a premature codec/duplicate result while bytes are still due.
+        // Seeding states are intentionally accepted here: this gate is for read-only completion
+        // analysis, not archive eligibility.
+        if !is_download_complete(torrent) {
+            state.retry_hook_event(
+                &event,
+                "download completion is not visible in qBittorrent yet",
+                cfg.hooks.finished.max_attempts,
+            )?;
             continue;
         }
         if torrent.content_path.is_empty() {
@@ -4192,6 +4306,7 @@ async fn poll_once(
                     &t.state,
                     now,
                     signal.threshold_secs,
+                    max_observation_gap_secs(cfg),
                 )?
             };
             let Some(episode_started_at) = episode_started_at else {
@@ -4241,38 +4356,101 @@ async fn poll_once(
                 continue;
             }
 
+            // The polling snapshot may be minutes old by the time a destructive action is
+            // reached. Refresh and re-authorize every safety boundary immediately before the
+            // audit/delete pair; a removed tag, recovered torrent, changed reason, or unsafe path
+            // cancels the episode instead of deleting from stale state.
+            let live = match client.torrent_by_hash(&t.hash).await {
+                Ok(Some(live)) => live,
+                Ok(None) => {
+                    state.clear_observations(&t.hash)?;
+                    info!(hash = %t.hash, "dead delete cancelled: torrent is no longer present");
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        hash = %t.hash,
+                        error = %format!("{error:#}"),
+                        "dead delete blocked: live qBittorrent refresh failed"
+                    );
+                    continue;
+                }
+            };
+            let live_signal = match authorize_live_dead_delete(&t.hash, signal.reason, &live, cfg) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    state.clear_observations(&t.hash)?;
+                    info!(
+                        hash = %t.hash,
+                        error = %format!("{error:#}"),
+                        "dead delete cancelled by final live safety check"
+                    );
+                    continue;
+                }
+            };
+            let live_started_at = state.observe_condition(
+                &live.hash,
+                live_signal.reason.as_str(),
+                true,
+                live.progress,
+                live.amount_left,
+                &live.state,
+                now_unix(),
+                live_signal.threshold_secs,
+                max_observation_gap_secs(cfg),
+            )?;
+            if live_started_at.is_none() {
+                info!(hash = %live.hash, "dead delete cancelled: continuous threshold is no longer satisfied");
+                continue;
+            }
+            let delete_line = format!(
+                "{} | {} | prog={:.3} | state={} | hash={}",
+                live_signal.reason.as_str(),
+                truncate(&live.name, 80),
+                live.progress,
+                live.state,
+                &live.hash[..live.hash.len().min(12)]
+            );
+            // A metadata-less torrent has no canonical content_path to authorize. Removing its
+            // qBittorrent entry is safe, but deleteFiles must stay false until a concrete path can
+            // be proven inside download_dir.
+            let delete_files = cfg.dead_torrent.delete_files && !live.content_path.is_empty();
+            if cfg.dead_torrent.delete_files && !delete_files {
+                info!(hash = %live.hash, "dead torrent has no verifiable content path; removing qBittorrent entry without deleteFiles");
+            }
             let mut record = build_record(
-                &t,
-                signal.reason,
-                &signal.detail,
-                cfg.dead_torrent.delete_files,
+                &live,
+                live_signal.reason,
+                &live_signal.detail,
+                delete_files,
                 false,
-                now,
+                now_unix(),
             );
             if let Err(error) = append_audit(&cfg.dead_torrent.audit_log, &record) {
                 let message = format!("{error:#}");
                 error!(
-                    hash = %t.hash,
+                    hash = %live.hash,
                     error = %message,
                     "audit log failed; skip delete to avoid unlogged removal"
                 );
                 notifier
-                    .notify_archive_error(&t.hash, &t.name, &format!("audit failed: {message}"))
+                    .notify_archive_error(
+                        &live.hash,
+                        &live.name,
+                        &format!("audit failed: {message}"),
+                    )
                     .await;
                 continue;
             }
-            if let Err(error) = client
-                .delete_torrent(&t.hash, cfg.dead_torrent.delete_files, false)
-                .await
-            {
+            if let Err(error) = client.delete_torrent(&live.hash, delete_files, false).await {
                 let message = format!("{error:#}");
                 record.set_phase("delete_failed", now_unix());
                 let _ = append_audit(&cfg.dead_torrent.audit_log, &record);
-                error!(hash = %t.hash, error = %message, "dead torrent delete failed");
+                error!(hash = %live.hash, error = %message, "dead torrent delete failed");
                 notifier
                     .notify_archive_error(
-                        &t.hash,
-                        &t.name,
+                        &live.hash,
+                        &live.name,
                         &format!("dead delete failed: {message}"),
                     )
                     .await;
@@ -4280,21 +4458,21 @@ async fn poll_once(
             }
             record.set_phase("delete_completed", now_unix());
             if let Err(error) = append_audit(&cfg.dead_torrent.audit_log, &record) {
-                error!(hash = %t.hash, error = %error, "dead delete completion audit failed");
+                error!(hash = %live.hash, error = %error, "dead delete completion audit failed");
                 notifier
                     .notify_archive_error(
-                        &t.hash,
-                        &t.name,
+                        &live.hash,
+                        &live.name,
                         &format!("delete completed but completion audit failed: {error:#}"),
                     )
                     .await;
             }
-            state.clear_observations(&t.hash)?;
-            info!(hash = %t.hash, reason = signal.reason.as_str(), "dead torrent removed");
+            state.clear_observations(&live.hash)?;
+            info!(hash = %live.hash, reason = live_signal.reason.as_str(), "dead torrent removed");
             if notifier.batch_dead {
-                dead_lines.push(line);
+                dead_lines.push(delete_line);
             } else {
-                notifier.notify_dead_one(&line).await;
+                notifier.notify_dead_one(&delete_line).await;
             }
         }
     }
@@ -4401,6 +4579,34 @@ mod cli_tests {
         assert_eq!(
             library_health_notification(Some("healthy"), "healthy"),
             LibraryHealthNotification::None
+        );
+    }
+
+    #[test]
+    fn torrent_lifecycle_distinguishes_seeding_from_archive_ready() {
+        assert_eq!(
+            torrent_lifecycle(0.80, 20, "stalledDL"),
+            TorrentLifecycle::Downloading
+        );
+        assert_eq!(
+            torrent_lifecycle(1.0, 0, "uploading"),
+            TorrentLifecycle::Seeding
+        );
+        assert_eq!(
+            torrent_lifecycle(1.0, 0, "stalledUP"),
+            TorrentLifecycle::Seeding
+        );
+        assert_eq!(
+            torrent_lifecycle(1.0, 0, "stoppedUP"),
+            TorrentLifecycle::ArchiveReady
+        );
+        assert_eq!(
+            torrent_lifecycle(1.0, 0, "pausedUP"),
+            TorrentLifecycle::ArchiveReady
+        );
+        assert_eq!(
+            torrent_lifecycle(1.0, 1, "stoppedUP"),
+            TorrentLifecycle::Downloading
         );
     }
 

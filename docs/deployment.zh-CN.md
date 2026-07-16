@@ -40,8 +40,10 @@ sudo ./scripts/install.sh ./target/release/qb-manager
 sudo apt-get install rclone   # 仅 rclone 挂载归档库需要
 ```
 
-安装器会创建受限服务用户，安装 `qb-manager` 和 `qb` 软链接，仅在配置不存在时复制
-主配置和媒体库 catalog 模板，并安装 unit。它不会自动启动服务。
+安装器会创建受限服务用户，安装 `qb-manager` 和 `qb` 软链接，在主配置不存在时创建模板，
+仅在状态目录也是本次新建时创建初始 catalog，并安装 unit。它不会自动启动服务。升级时
+会保留现有状态目录/catalog 的所有权与权限；如果安装目标是符号链接或非普通文件，则会
+拒绝以 root 身份跟随或覆盖。
 
 只授予服务用户对下载、归档、状态和审计路径所需的遍历及读写权限。对 qB 共享目录，
 通常使用组权限或 ACL 比修改所有权更合适：
@@ -124,6 +126,42 @@ qBittorrent 中配置：
 
 qB 进程必须能创建 `/downloads/.qb-manager/inbox`；`qb-manager` 服务用户必须能读取、
 重命名和删除 inbox 内文件。
+
+## 运维资源边界
+
+每轮钩子导入最多查看 1,024 个目录项、处理 256 个 `.job` 文件；每个钩子必须是不超过
+16 KiB 的 UTF-8 普通文件。qBittorrent 小型/错误响应体上限为 64 KiB，成功的任务/增量
+同步/文件列表响应体上限为 64 MiB；Telegram 普通 API 响应体上限为 256 KiB，
+`getUpdates` 上限为 4 MiB。超限会让该操作失败；超过单轮数量的有效钩子会留待后续处理。
+这些只是特定输入/工作量边界，并不保证守护进程所有数据结构都有固定硬上限。
+
+请同时监控 inbox 的 `quarantine` 目录和 `qb jobs list` 中的 `dead_letter`。它们需要运维
+人员复核：隔离文件应在检查后删除，死信任务只能在修复原因后显式重试。
+
+当前守护进程会在主轮询循环中等待唯一的归档 worker。较长的跨盘或 rclone 归档会推迟
+该进程后续的 qB 刷新、钩子处理和维护，但 Telegram 轮询/outbox 任务仍独立运行。单条
+rclone 命令会在 24 小时后超时；持久化事务可跨越多条命令和多次重试，因此没有 24 小时
+的整任务上限。崩溃后会保留已记录阶段用于恢复。
+
+## 死种审计保留
+
+`dead_torrent.audit_log` 包含任务名、路径、magnet 和 tracker URL，其中可能带私有站点
+passkey。即使 Unix 上新建文件权限为 `0600`，也要按含敏感信息的文件限制备份并配置
+轮转。例如创建 `/etc/logrotate.d/qb-manager`：
+
+```text
+/var/log/qb-manager/dead-torrents.jsonl {
+    weekly
+    rotate 12
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 qb-manager qb-manager
+}
+```
+
+程序每次追加都会重新打开审计文件，因此该轮转不需要 `copytruncate` 或重启服务。
 
 ## Compose 管理器
 
