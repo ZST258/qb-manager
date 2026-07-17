@@ -9,7 +9,7 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-当前源码版本为 `1.0.0-rc.1`。RC 必须先在 observe 模式通过两个维护周期，再完成连续
+当前源码版本为 `1.0.0-rc.2`。RC 必须先在 observe 模式通过两个维护周期，再完成连续
 24 小时 active soak；在此之前明确禁止发布稳定 `v1.0.0`。
 
 ## 系统总览

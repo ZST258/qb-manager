@@ -249,7 +249,7 @@ pub async fn enqueue_archive_to_library(
 
     let source = cfg.validate_download_path(Path::new(&torrent.content_path))?;
     let destination_root = prepare_destination_root(target, catalog_revision)?;
-    let folder_name = destination_name(cfg, torrent, &source);
+    let folder_name = destination_name(cfg, torrent, &source)?;
     let destination = choose_library_destination(
         cfg,
         target,
@@ -523,7 +523,7 @@ fn replan_attached_job(
 ) -> Result<()> {
     let source = PathBuf::from(&job.source);
     let destination_root = prepare_destination_root(target, catalog_revision)?;
-    let folder_name = destination_name(cfg, torrent, &source);
+    let folder_name = destination_name(cfg, torrent, &source)?;
     let destination = choose_library_destination(
         cfg,
         target,
@@ -3237,7 +3237,34 @@ fn choose_library_destination(
     }
 }
 
-fn destination_name(cfg: &Config, torrent: &Torrent, source: &Path) -> String {
+fn destination_name(cfg: &Config, torrent: &Torrent, source: &Path) -> Result<String> {
+    let download_root = fs::canonicalize(&cfg.paths.download_dir).with_context(|| {
+        format!(
+            "canonicalize download root {} while choosing archive name",
+            cfg.paths.download_dir.display()
+        )
+    })?;
+    let source_metadata = fs::symlink_metadata(source).with_context(|| {
+        format!(
+            "inspect archive source {} while choosing name",
+            source.display()
+        )
+    })?;
+
+    // A qB single-file task saved directly in the download root has no containing directory of
+    // its own. Give the archive transaction a readable wrapper directory derived from the media
+    // code (or the source stem when no code can be extracted). Nested files and directory tasks
+    // retain the configured organizer behavior.
+    if source_metadata.file_type().is_file()
+        && source
+            .parent()
+            .is_some_and(|parent| parent == download_root)
+    {
+        let raw =
+            resolve_folder_name_with_strip(source, &torrent.name, &cfg.rules.code_strip_patterns);
+        return Ok(safe_component_without_hash(&raw));
+    }
+
     let raw = match cfg.organizer.strategy {
         OrganizerStrategy::MediaCode => {
             resolve_folder_name_with_strip(source, &torrent.name, &cfg.rules.code_strip_patterns)
@@ -3247,10 +3274,10 @@ fn destination_name(cfg: &Config, torrent: &Torrent, source: &Path) -> String {
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| torrent.name.clone()),
     };
-    safe_component(&raw, &torrent.hash)
+    Ok(safe_component(&raw, &torrent.hash))
 }
 
-fn safe_component(value: &str, hash: &str) -> String {
+fn cleaned_component(value: &str, max_bytes: usize) -> String {
     let cleaned: String = value
         .chars()
         .map(|ch| match ch {
@@ -3265,6 +3292,22 @@ fn safe_component(value: &str, hash: &str) -> String {
     } else {
         cleaned
     };
+    let human = truncate_utf8_bytes(human, max_bytes)
+        .trim_matches([' ', '.', '_'])
+        .to_string();
+    if human.is_empty() {
+        "archive".to_string()
+    } else {
+        human
+    }
+}
+
+fn safe_component_without_hash(value: &str) -> String {
+    // Reserve five bytes for the largest conflict suffix (`-9999`).
+    cleaned_component(value, EXT4_COMPONENT_MAX_BYTES.saturating_sub(5))
+}
+
+fn safe_component(value: &str, hash: &str) -> String {
     let mut hash_token: String = hash
         .chars()
         .filter(|ch| ch.is_ascii_hexdigit())
@@ -3280,10 +3323,7 @@ fn safe_component(value: &str, hash: &str) -> String {
     let max_human_bytes = EXT4_COMPONENT_MAX_BYTES
         .saturating_sub(5)
         .saturating_sub(suffix.len());
-    let human = truncate_utf8_bytes(human, max_human_bytes)
-        .trim_matches([' ', '.', '_'])
-        .to_string();
-    let human = if human.is_empty() { "archive" } else { &human };
+    let human = cleaned_component(value, max_human_bytes);
     format!("{human}{suffix}")
 }
 
@@ -3724,6 +3764,102 @@ mod tests {
         assert!(component.len() <= EXT4_COMPONENT_MAX_BYTES - 5);
         assert!(component.ends_with("-abcdef0123456789"));
         assert!(std::str::from_utf8(component.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn exact_component_is_ext4_safe_and_reserves_conflict_suffix() {
+        let value = "影".repeat(200);
+        let component = safe_component_without_hash(&value);
+
+        assert!(component.len() <= EXT4_COMPONENT_MAX_BYTES - 5);
+        assert!(!component.contains("abcdef"));
+        assert!(std::str::from_utf8(component.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn download_root_file_uses_exact_media_code_wrapper() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, _, _, _, _, _) = local_test_job(&root, "planned");
+        config.paths.path_map.push(crate::config::PathMapEntry {
+            from: PathBuf::from("/downloads"),
+            to: config.paths.download_dir.clone(),
+        });
+        let source = config.paths.download_dir.join("hhd800.com@LULU-277.mp4");
+        std::fs::write(&source, b"media").unwrap();
+        let mapped = config
+            .validate_download_path(Path::new("/downloads/hhd800.com@LULU-277.mp4"))
+            .unwrap();
+        let torrent = Torrent {
+            hash: "9b464bb4e84e6d257629922bc1e433f3d3caaff4".to_string(),
+            name: "+++ [FHD] LULU-277 a very long torrent title".to_string(),
+            ..Torrent::default()
+        };
+
+        assert_eq!(mapped, source);
+        assert_eq!(
+            destination_name(&config, &torrent, &mapped).unwrap(),
+            "LULU-277"
+        );
+    }
+
+    #[test]
+    fn download_root_file_falls_back_to_its_stem_without_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, _, _, _, _) = local_test_job(&root, "planned");
+        let source = config.paths.download_dir.join("Vacation Movie.mp4");
+        std::fs::write(&source, b"media").unwrap();
+        let torrent = Torrent {
+            hash: "a".repeat(40),
+            name: "A title without a media code".to_string(),
+            ..Torrent::default()
+        };
+
+        assert_eq!(
+            destination_name(&config, &torrent, &source).unwrap(),
+            "Vacation Movie"
+        );
+    }
+
+    #[test]
+    fn nested_file_and_directory_keep_existing_hash_naming() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, _, directory, _, _) = local_test_job(&root, "planned");
+        let nested_root = config.paths.download_dir.join("existing-wrapper");
+        std::fs::create_dir(&nested_root).unwrap();
+        let nested_file = nested_root.join("LULU-277.mp4");
+        std::fs::write(&nested_file, b"media").unwrap();
+        let torrent = Torrent {
+            hash: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            name: "Existing torrent title".to_string(),
+            ..Torrent::default()
+        };
+        let expected = safe_component(&torrent.name, &torrent.hash);
+
+        assert_eq!(
+            destination_name(&config, &torrent, &nested_file).unwrap(),
+            expected
+        );
+        assert_eq!(
+            destination_name(&config, &torrent, &directory).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn exact_media_code_wrapper_obeys_existing_conflict_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, _, _, _, _, _) = local_test_job(&root, "planned");
+        let library = root.path().join("library");
+        std::fs::create_dir(library.join("LULU-277")).unwrap();
+
+        let error = choose_destination(&config, &library, "LULU-277").unwrap_err();
+        assert!(error.to_string().contains("destination already exists"));
+
+        config.archive.conflict_policy = ConflictPolicy::Suffix;
+        assert_eq!(
+            choose_destination(&config, &library, "LULU-277").unwrap(),
+            library.join("LULU-277-1")
+        );
     }
 
     #[test]

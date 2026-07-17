@@ -100,7 +100,8 @@ planned → detaching → detached → optimized → committed → cleaning → 
 
 1. 解析选定媒体库，检查启用状态/健康和目标冲突，捕获准确 qB 文件清单，要求至少存在一个
    会保留且优先级不为 `0` 的文件，再持久化 `planned`。冲突策略可以失败或选择后缀，但绝不
-   合并目录树。
+   合并目录树。canonical 后直接位于下载根的普通文件会获得纯编号/源 stem 包装目录，媒体
+   basename 保持不变；嵌套文件和目录任务继续使用常规 organizer 命名。
 2. 预检前校验实时哈希、管理标签、停止做种状态和源路径，执行后端专属预检，再在最后安全点
    重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；只有后续
    精确查询证明哈希消失后才记录 `detached`。

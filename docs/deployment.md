@@ -402,8 +402,8 @@ standard version first line, embedded commit, and ELF target. If `gh` is availab
 be verified before deployment:
 
 ```bash
-sha256sum -c qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-gh attestation verify qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
+sha256sum -c qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz \
   --repo OWNER/qb-manager
 ```
 
@@ -421,8 +421,8 @@ symlink back on failure:
 
 ```bash
 sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
-  ./scripts/deploy-atomic.sh 1.0.0-rc.1 COMMIT_SHA_12 \
-  qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+  ./scripts/deploy-atomic.sh 1.0.0-rc.2 COMMIT_SHA_12 \
+  qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
 ```
 
 It waits for two 300-second observe maintenance cycles by default. Keep the RC in observe for

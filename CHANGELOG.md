@@ -5,6 +5,25 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-07-17
+
+### Fixed
+
+- A regular file saved directly under the canonical download root is now archived inside a
+  readable wrapper directory named from its extracted media code, such as `LULU-277`, without a
+  torrent-hash suffix. The media filename itself is preserved; if no code can be extracted, the
+  source file stem is used.
+- Nested files and directory torrents retain the configured organizer behavior. Exact-code
+  wrapper conflicts continue to obey `archive.conflict_policy` and never overwrite or merge an
+  existing directory.
+
+### Compatibility and upgrade notes
+
+- Config v2, catalog v1, SQLite schema v3, existing archive jobs, and completed destinations are
+  unchanged. This behavior applies only to archive jobs planned after the upgrade.
+- This code change starts a new RC soak; `v1.0.0-rc.1` remains immutable and cannot be promoted as
+  the stable release candidate.
+
 ## [1.0.0-rc.1] - 2026-07-17
 
 ### Added

@@ -8,7 +8,7 @@ production dependency baseline, or missed soak target blocks promotion to stable
 ## Repository and source gate
 
 - [ ] `Cargo.toml`, the qb-manager entry in `Cargo.lock`, the tag, CLI first version line, and the
-      Changelog heading are identical. Run `scripts/check-release.sh v1.0.0-rc.1`.
+      Changelog heading are identical. Run `scripts/check-release.sh v1.0.0-rc.2`.
 - [ ] The tag points at the reviewed `main` commit and cannot be moved or deleted.
 - [ ] `cargo fmt --all --check`, Clippy with `-D warnings`, all target/doc/integration tests, MSRV
       1.88.0, stable forward-compatibility, and the benchmark job pass.

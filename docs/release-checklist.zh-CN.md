@@ -8,7 +8,7 @@
 ## 仓库与源码门禁
 
 - [ ] `Cargo.toml`、`Cargo.lock` 中 qb-manager 条目、tag、CLI 版本首行和 Changelog 标题
-      完全一致。运行 `scripts/check-release.sh v1.0.0-rc.1`。
+      完全一致。运行 `scripts/check-release.sh v1.0.0-rc.2`。
 - [ ] tag 指向已复核的 `main` commit，并禁止移动和删除。
 - [ ] fmt、Clippy `-D warnings`、全部 target/doc/integration tests、MSRV 1.88.0、stable
       前向兼容和 benchmark 全部通过。

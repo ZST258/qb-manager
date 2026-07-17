@@ -392,6 +392,13 @@ rules:
 numbered directory. Neither mode overwrites or merges existing media. `rules.video_exts` controls
 media discovery; extensions are normalized to lowercase with a leading dot.
 
+A canonical regular file whose parent is exactly `paths.download_dir` has no task-owned outer
+directory, so archive planning always creates one. Its name is the exact normalized media code
+extracted from the source basename (then the torrent name), for example `LULU-277`; no torrent hash
+is appended. If extraction fails, the source stem is used. The media filename is preserved inside
+the wrapper. Files already nested below another directory and directory torrents continue to use
+`organizer.strategy`. Wrapper collisions use the configured `fail` or `suffix` policy.
+
 The active transaction is:
 
 ```text

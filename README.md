@@ -9,7 +9,7 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
-The current source is `1.0.0-rc.1`. Stable `v1.0.0` is intentionally blocked until the RC passes
+The current source is `1.0.0-rc.2`. Stable `v1.0.0` is intentionally blocked until the RC passes
 two maintenance cycles in observe mode and then a continuous 24-hour active soak.
 
 ## System overview

@@ -110,7 +110,9 @@ The transaction executes as follows:
 
 1. Resolve the selected library, check enablement/health and destination conflict, capture the exact
    qB file manifest, require at least one kept non-priority-`0` file, and persist `planned`. Conflict
-   policy may fail or choose a suffix; it never merges trees.
+   policy may fail or choose a suffix; it never merges trees. A canonical regular file directly
+   below the download root gets an exact media-code/source-stem wrapper directory while preserving
+   the media basename; nested files and directory tasks retain normal organizer naming.
 2. Validate the live hash, managed tags, stopped-seeding state, and source path before preflight,
    perform backend-specific preflight, then repeat the live GET at the last safe point. Atomically
    claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached` only after

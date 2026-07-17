@@ -380,8 +380,8 @@ findmnt -o TARGET,SOURCE,FSTYPE,MAJ:MIN /srv/rclone/cloud
 commit 与 ELF target；可用 `gh` 验证证明：
 
 ```bash
-sha256sum -c qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-gh attestation verify qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
+sha256sum -c qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz \
   --repo OWNER/qb-manager
 ```
 
@@ -397,8 +397,8 @@ qb-manager，检查/备份 SQLite、配置、catalog、unit 和链接元数据�
 
 ```bash
 sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
-  ./scripts/deploy-atomic.sh 1.0.0-rc.1 COMMIT_SHA_12 \
-  qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+  ./scripts/deploy-atomic.sh 1.0.0-rc.2 COMMIT_SHA_12 \
+  qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
 ```
 
 脚本默认等待两个 300 秒 observe 维护周期。通过后切 active，开始连续 24 小时 RC soak；

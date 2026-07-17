@@ -63,6 +63,7 @@ archive:
 
 organizer:
   # original_name is generic; media_code enables the built-in code extractor.
+  # A regular file directly under download_dir always gets an exact code/stem wrapper directory.
   strategy: original_name
 
 media:

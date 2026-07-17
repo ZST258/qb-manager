@@ -366,6 +366,12 @@ rules:
 使用内置编号提取器。`fail` 拒绝已有目标；`suffix` 选择新的带编号目录。两种模式都不会
 覆盖或合并已有媒体。`rules.video_exts` 控制媒体发现；扩展名会规范化为带点的小写形式。
 
+canonical 后的普通文件如果父目录恰好是 `paths.download_dir`，就没有任务专属的外层目录，
+因此归档规划总会创建一个。目录名优先从源文件 basename（再从 torrent 名）提取规范化编号，
+例如纯 `LULU-277`，不追加 torrent hash；无法提取时使用源文件 stem。目录内保留原媒体文件名。
+已经位于其它目录下的文件以及目录型 torrent 继续遵循 `organizer.strategy`；包装目录冲突仍
+使用配置的 `fail` 或 `suffix` 策略。
+
 实际事务如下：
 
 ```text
