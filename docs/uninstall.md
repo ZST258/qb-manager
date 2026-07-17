@@ -4,6 +4,11 @@
 not load `config.yaml`, credentials, SQLite, or the library catalog, so a staged v2 binary can
 remove a broken or incomplete v1 installation.
 
+The installed `qb` wrapper normally changes root-invoked commands to the `qb-manager` service
+identity. It recognizes the real top-level `uninstall` subcommand (without confusing global option
+values or later arguments for it) and keeps that command as root. Non-root calls go directly to the
+binary.
+
 ## Preview
 
 ```bash
@@ -31,7 +36,8 @@ After those safety gates, the command attempts every remaining safe step, then e
 prints copyable manual commands for anything unresolved. It:
 
 - stops and disables only `qb-manager.service`;
-- removes verified qb-manager command links/binaries under `/usr/local/bin`;
+- removes verified qb-manager command links/binaries and the exact installed `qb` wrapper under
+  `/usr/local/bin`;
 - removes verified qb-manager units and regular `.conf` drop-ins;
 - removes verified release directories and the `current` link under `/opt/qb-manager`;
 - runs `systemctl daemon-reload`.

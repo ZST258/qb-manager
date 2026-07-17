@@ -43,6 +43,14 @@ All notable changes are documented here. The format follows
 - SQLite schema v4 stores archive telemetry and a crash-safe Telegram update queue. Read-only
   interrupted Telegram commands are replayable; interrupted mutations require review.
 
+### Fixed
+
+- The installed `qb` command now runs root-invoked ordinary commands as the `qb-manager` service
+  account, while preserving root only for a real top-level `qb uninstall`. This keeps direct
+  `sudo qb status/find/...` compatible with root-owned, service-group-readable credentials without
+  weakening their permissions. Install, atomic deployment, rollback, and uninstall all recognize
+  the same exact wrapper asset.
+
 ### Security
 
 - Webhook configuration accepts only an HTTPS public URL with a non-root path, an IP socket for the

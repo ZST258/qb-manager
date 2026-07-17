@@ -102,7 +102,10 @@ qb-manager --config ./config.yaml status --json
 qb-manager --config ./config.yaml run
 ```
 
-The release installer also creates the short `qb` command:
+The release installer also creates the short `qb` command. When root invokes `qb`, the wrapper runs
+ordinary commands as the `qb-manager` service account so credentials and state use the same access
+rules as the daemon. Only the root-only `qb uninstall` command stays privileged; non-root calls run
+the binary directly.
 
 ```bash
 qb find SSIS-522

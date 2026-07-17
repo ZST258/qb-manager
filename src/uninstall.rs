@@ -27,6 +27,7 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 exec /usr/local/bin/qb-manager "$@"
 "#;
+const ROOT_AWARE_QB_WRAPPER: &str = include_str!("../scripts/qb-wrapper.sh");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UninstallOptions {
@@ -595,14 +596,11 @@ impl<'a, H: Host> Runner<'a, H> {
         }
         let bytes = read_prefix(path, 4096).map_err(|error| error.to_string())?;
         let elf = bytes.starts_with(b"\x7fELF");
-        let legacy_wrapper = kind_matches_wrapper(kind, &bytes);
-        if elf || legacy_wrapper {
+        let known_wrapper = kind_matches_wrapper(kind, &bytes);
+        if elf || known_wrapper {
             Ok(())
         } else {
-            Err(
-                "regular command does not match an ELF binary or the known v1 qb wrapper"
-                    .to_string(),
-            )
+            Err("regular command does not match an ELF binary or a known qb wrapper".to_string())
         }
     }
 
@@ -1372,7 +1370,8 @@ fn read_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 }
 
 fn kind_matches_wrapper(kind: CommandKind, bytes: &[u8]) -> bool {
-    matches!(kind, CommandKind::Qb) && bytes == LEGACY_QB_WRAPPER.as_bytes()
+    matches!(kind, CommandKind::Qb)
+        && (bytes == LEGACY_QB_WRAPPER.as_bytes() || bytes == ROOT_AWARE_QB_WRAPPER.as_bytes())
 }
 
 fn owned_release_name(name: &str) -> bool {
@@ -1698,6 +1697,178 @@ mod tests {
         assert!(report.ok, "{report:#?}");
         assert!(!fixture.layout.qb_command.exists());
         assert!(!fixture.layout.manager_command.exists());
+    }
+
+    #[test]
+    fn root_aware_wrapper_is_removed_but_a_modified_copy_is_preserved() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.layout.qb_command.parent().unwrap()).unwrap();
+        write_executable(&fixture.layout.qb_command, ROOT_AWARE_QB_WRAPPER.as_bytes());
+        let mut host = fixture.host();
+
+        let report = uninstall_with(&fixture.layout, &mut host, &UninstallOptions::default());
+
+        assert!(report.ok, "{report:#?}");
+        assert!(!fixture.layout.qb_command.exists());
+
+        write_executable(
+            &fixture.layout.qb_command,
+            format!("{ROOT_AWARE_QB_WRAPPER}# modified\n").as_bytes(),
+        );
+        let mut host = fixture.host();
+        let report = uninstall_with(&fixture.layout, &mut host, &UninstallOptions::default());
+
+        assert!(!report.ok);
+        assert!(fixture.layout.qb_command.exists());
+        assert!(report
+            .manual_cleanup
+            .iter()
+            .any(|command| command.contains("/usr/local/bin/qb")));
+    }
+
+    fn wrapper_parser_selects_uninstall(args: &[&str]) -> bool {
+        assert!(ROOT_AWARE_QB_WRAPPER.len() < 4096);
+        let parser = ROOT_AWARE_QB_WRAPPER
+            .split_once("\nCURRENT_UID=")
+            .expect("wrapper parser boundary")
+            .0;
+        let harness =
+            format!("{parser}\nif qb_is_uninstall_command \"$@\"; then exit 0; else exit 1; fi\n");
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(harness)
+            .arg("qb-wrapper-test")
+            .args(args)
+            .status()
+            .expect("execute wrapper parser");
+        assert!(matches!(status.code(), Some(0 | 1)), "{status:?}");
+        status.success()
+    }
+
+    #[test]
+    fn root_aware_wrapper_identifies_only_a_valid_top_level_uninstall() {
+        for args in [
+            vec!["uninstall"],
+            vec!["uninstall", "--dry-run", "--json"],
+            vec!["--config", "/etc/qb-manager/config.yaml", "uninstall"],
+            vec!["--config=/etc/qb-manager/config.yaml", "uninstall"],
+            vec![
+                "-c/etc/qb-manager/config.yaml",
+                "--color=never",
+                "uninstall",
+            ],
+            vec![
+                "--color",
+                "auto",
+                "-c",
+                "/etc/qb-manager/config.yaml",
+                "uninstall",
+            ],
+            vec!["--color", "always", "uninstall", "--purge", "--yes"],
+        ] {
+            assert!(wrapper_parser_selects_uninstall(&args), "{args:?}");
+        }
+
+        for args in [
+            vec![],
+            vec!["status"],
+            vec!["find", "uninstall"],
+            vec!["--config", "uninstall"],
+            vec!["--config", "uninstall", "status"],
+            vec!["--config=uninstall", "find", "uninstall"],
+            vec!["-c", "uninstall", "status"],
+            vec!["-cuninstall", "find", "uninstall"],
+            vec!["--config", "--color", "uninstall"],
+            vec!["-c", "-x", "uninstall"],
+            vec!["--color", "bogus", "uninstall"],
+            vec!["--color=bogus", "uninstall"],
+            vec!["--help", "uninstall"],
+            vec!["--bogus", "uninstall"],
+            vec!["--", "uninstall"],
+        ] {
+            assert!(!wrapper_parser_selects_uninstall(&args), "{args:?}");
+        }
+    }
+
+    fn run_wrapper_dispatch_harness(uid: u32, args: &[&str]) -> String {
+        let temp = tempfile::tempdir().unwrap();
+        let primary_id = temp.path().join("fake-id-primary");
+        let fallback_id = temp.path().join("fake-id-fallback");
+        let runuser = temp.path().join("fake-runuser");
+        let manager = temp.path().join("fake-manager");
+        let wrapper = temp.path().join("qb-wrapper");
+        write_executable(&primary_id, b"#!/bin/sh\nprintf '%s\\n' \"$FAKE_UID\"\n");
+        write_executable(&fallback_id, b"#!/bin/sh\nprintf '%s\\n' \"$FAKE_UID\"\n");
+        write_executable(
+            &runuser,
+            b"#!/bin/sh\n[ \"$1\" = -u ] && [ \"$2\" = qb-manager ] && [ \"$3\" = -- ] || exit 91\nshift 3\nQB_WRAPPER_VIA=runuser exec \"$@\"\n",
+        );
+        write_executable(
+            &manager,
+            b"#!/bin/sh\nprintf 'via=%s\\n' \"${QB_WRAPPER_VIA:-direct}\"\nfor argument in \"$@\"; do printf 'arg=%s\\n' \"$argument\"; done\n",
+        );
+
+        let transformed = ROOT_AWARE_QB_WRAPPER
+            .replace("/usr/bin/id", primary_id.to_str().unwrap())
+            .replace("/bin/id", fallback_id.to_str().unwrap())
+            .replace("/usr/sbin/runuser", runuser.to_str().unwrap())
+            .replace("/sbin/runuser", runuser.to_str().unwrap())
+            .replace("/usr/local/bin/qb-manager", manager.to_str().unwrap());
+        write_executable(&wrapper, transformed.as_bytes());
+        let output = Command::new("/bin/sh")
+            .arg(&wrapper)
+            .args(args)
+            .env("FAKE_UID", uid.to_string())
+            .output()
+            .expect("execute wrapper dispatch harness");
+        assert!(
+            output.status.success(),
+            "status={:?} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn root_aware_wrapper_dispatches_with_the_expected_identity_and_argv() {
+        assert_eq!(
+            run_wrapper_dispatch_harness(0, &["status", "--json"]),
+            "via=runuser\narg=status\narg=--json\n"
+        );
+        assert_eq!(
+            run_wrapper_dispatch_harness(
+                0,
+                &[
+                    "--config",
+                    "/etc/qb-manager/config.yaml",
+                    "uninstall",
+                    "--dry-run",
+                ],
+            ),
+            "via=direct\narg=--config\narg=/etc/qb-manager/config.yaml\narg=uninstall\narg=--dry-run\n"
+        );
+        assert_eq!(
+            run_wrapper_dispatch_harness(1000, &["status", "--once"]),
+            "via=direct\narg=status\narg=--once\n"
+        );
+        assert_eq!(
+            run_wrapper_dispatch_harness(1000, &["uninstall", "--dry-run"]),
+            "via=direct\narg=uninstall\narg=--dry-run\n"
+        );
+    }
+
+    #[test]
+    fn installers_use_and_verify_the_canonical_wrapper_file() {
+        let installer = include_str!("../scripts/install.sh");
+        assert!(installer.contains("QB_WRAPPER=$SOURCE_ROOT/scripts/qb-wrapper.sh"));
+        assert!(installer.contains("cmp -s \"$QB_WRAPPER\" /usr/local/bin/qb"));
+        assert!(installer.contains("cmp -s \"$QB_WRAPPER\" \"$QB_COMMAND_TEMP\""));
+
+        let atomic = include_str!("../scripts/deploy-atomic.sh");
+        assert!(atomic.contains("$STAGE/scripts/qb-wrapper.sh"));
+        assert!(atomic.contains("install -m 0755 \"$FINAL/scripts/qb-wrapper.sh\""));
+        assert!(atomic.contains("cmp -s \"$FINAL/scripts/qb-wrapper.sh\""));
     }
 
     #[test]

@@ -96,7 +96,9 @@ qb-manager --config ./config.yaml status --json
 qb-manager --config ./config.yaml run
 ```
 
-发布安装脚本还会创建简短命令 `qb`：
+发布安装脚本还会创建简短命令 `qb`。root 调用 `qb` 时，包装层会用 `qb-manager` 服务账号
+执行普通命令，使凭据和状态文件遵循与 daemon 相同的访问规则；只有仅限 root 的
+`qb uninstall` 保持特权，非 root 调用则直接执行二进制。
 
 ```bash
 qb find SSIS-522

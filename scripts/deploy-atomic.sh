@@ -102,7 +102,7 @@ if [ ! -f "$ARCHIVE" ] || [ -L "$ARCHIVE" ]; then
   die "archive must be a regular non-symlink file"
 fi
 id "$SERVICE_USER" >/dev/null 2>&1 || die "service user does not exist: $SERVICE_USER"
-for program in awk chmod chown cp date dirname file find grep install ln mktemp mv readlink rm rmdir runuser sed sha256sum sleep sqlite3 sync systemctl tar; do
+for program in awk chmod chown cmp cp date dirname file find grep install ln mktemp mv readlink rm rmdir runuser sed sha256sum sleep sqlite3 sync systemctl tar; do
   command -v "$program" >/dev/null 2>&1 || die "required deployment command is missing: $program"
 done
 if [ ! -f "$CONFIG" ] || [ -L "$CONFIG" ]; then
@@ -182,6 +182,7 @@ INHIBITOR_INSTALLED=false
 ALLOW_INSTALLED=false
 INHIBITOR_TEMP=
 ALLOW_TEMP=
+QB_WRAPPER_NEXT=
 
 install_start_inhibitor() {
   if [ ! -e "$SYSTEMD_DROPIN_DIR" ]; then
@@ -402,6 +403,7 @@ cleanup() {
   rollback_ready=true
   rm -f "$NEXT_LINK"
   rm -f "/usr/local/bin/qb-manager.next.$$" "/usr/local/bin/qb.next.$$"
+  [ -z "$QB_WRAPPER_NEXT" ] || rm -f "$QB_WRAPPER_NEXT"
   [ -z "$GATE_TEMP" ] || rm -f "$GATE_TEMP"
   [ -z "$INHIBITOR_TEMP" ] || rm -f "$INHIBITOR_TEMP"
   [ -z "$ALLOW_TEMP" ] || rm -f "$ALLOW_TEMP"
@@ -455,7 +457,7 @@ cleanup() {
       SWITCHED=false
     else
       rollback_ready=false
-      echo "automatic rollback could not restore the previous command links; service remains stopped" >&2
+      echo "automatic rollback could not restore the previous command paths; service remains stopped" >&2
     fi
   fi
   if [ "$SUCCESS" = false ] && [ "$GATE_INSTALLED" = true ] && \
@@ -509,6 +511,10 @@ fi
 if [ ! -f "$STAGE/qb-manager" ] || [ -L "$STAGE/qb-manager" ] || [ ! -x "$STAGE/qb-manager" ]; then
   die "staged archive has no regular executable qb-manager"
 fi
+if [ ! -f "$STAGE/scripts/qb-wrapper.sh" ] || [ -L "$STAGE/scripts/qb-wrapper.sh" ]; then
+  die "staged archive has no regular qb command wrapper"
+fi
+/bin/sh -n "$STAGE/scripts/qb-wrapper.sh" || die "staged qb command wrapper has invalid shell syntax"
 # mktemp creates a root-only directory. After rejecting links/special entries, make the immutable
 # release tree traversable so configuration-loading checks can run as the service identity.
 chown -R root:root "$STAGE"
@@ -676,12 +682,17 @@ mv -Tf "$NEXT_LINK" "$CURRENT"
 SWITCHED=true
 sync -f "$(dirname "$CURRENT")"
 
-for command_name in qb-manager qb; do
-  command_link="/usr/local/bin/$command_name"
-  command_next="$command_link.next.$$"
-  ln -s "$CURRENT/qb-manager" "$command_next"
-  mv -Tf "$command_next" "$command_link"
-done
+MANAGER_COMMAND=/usr/local/bin/qb-manager
+MANAGER_COMMAND_NEXT="$MANAGER_COMMAND.next.$$"
+ln -s "$CURRENT/qb-manager" "$MANAGER_COMMAND_NEXT"
+QB_WRAPPER_NEXT=$(mktemp /usr/local/bin/.qb-wrapper.XXXXXX)
+install -m 0755 "$FINAL/scripts/qb-wrapper.sh" "$QB_WRAPPER_NEXT"
+cmp -s "$FINAL/scripts/qb-wrapper.sh" "$QB_WRAPPER_NEXT" ||
+  die "installed qb command wrapper verification failed"
+sync -f "$QB_WRAPPER_NEXT"
+mv -Tf "$MANAGER_COMMAND_NEXT" "$MANAGER_COMMAND"
+mv -Tf "$QB_WRAPPER_NEXT" /usr/local/bin/qb
+QB_WRAPPER_NEXT=
 sync -f /usr/local/bin
 
 systemctl daemon-reload

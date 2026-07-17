@@ -42,12 +42,16 @@ Install rclone separately when using an rclone-mounted archive library:
 sudo apt-get install rclone
 ```
 
-The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
-creates the starter main configuration when absent, creates the starter catalog only with a newly
-created state directory, and installs the unit. It deliberately does not start the service. On a
-same-major upgrade it preserves ownership and modes of an existing state directory/catalog, and
-refuses symlinked or non-regular installation targets instead of following them as root.
-`install.sh` refuses cross-major/state migration; use the atomic helper below for 1.x to 2.x.
+The installer creates a locked-down service user, installs `qb-manager` plus a root-aware `qb`
+wrapper, creates the starter main configuration when absent, creates the starter catalog only with
+a newly created state directory, and installs the unit. It deliberately does not start the
+service. Root-invoked ordinary `qb` commands automatically run as the service user; only
+`qb uninstall` remains root. Non-root calls execute the binary directly. On a same-major upgrade
+the installer preserves ownership and modes of an existing state directory/catalog, safely
+reinstalls an identical existing wrapper or upgrades its legacy owned symlink, and refuses unknown
+command files, symlink targets, and other non-regular installation targets instead of following
+them as root. `install.sh` refuses cross-major/state migration; use the atomic helper below for
+1.x to 2.x.
 
 ### Prepare credentials
 

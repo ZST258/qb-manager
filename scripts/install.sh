@@ -32,6 +32,11 @@ require_regular_or_absent() {
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SOURCE_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+QB_WRAPPER=$SOURCE_ROOT/scripts/qb-wrapper.sh
+if [ ! -f "$QB_WRAPPER" ] || [ -L "$QB_WRAPPER" ]; then
+  die "qb command wrapper is missing or not a regular file: $QB_WRAPPER"
+fi
+/bin/sh -n "$QB_WRAPPER" || die "qb command wrapper has invalid shell syntax"
 if [ "$#" -gt 0 ]; then
   BINARY=$1
 elif [ -x "$SOURCE_ROOT/qb-manager" ]; then
@@ -85,8 +90,20 @@ for file in \
 do
   require_regular_or_absent "$file"
 done
-if [ -e /usr/local/bin/qb ] && [ ! -L /usr/local/bin/qb ]; then
-  die "refusing to replace non-symlink command: /usr/local/bin/qb"
+if [ -e /usr/local/bin/qb ] || [ -L /usr/local/bin/qb ]; then
+  [ "$(find /usr/local/bin/qb -maxdepth 0 -user root -print)" = /usr/local/bin/qb ] ||
+    die "refusing to replace qb command not owned by root: /usr/local/bin/qb"
+  if [ -L /usr/local/bin/qb ]; then
+    QB_LINK_TARGET=$(readlink /usr/local/bin/qb) || die "cannot read existing qb command link"
+    case "$QB_LINK_TARGET" in
+      /usr/local/bin/qb-manager|qb-manager) ;;
+      *) die "refusing qb command link with an unknown target: $QB_LINK_TARGET" ;;
+    esac
+  elif [ ! -f /usr/local/bin/qb ]; then
+    die "refusing to replace non-regular qb command: /usr/local/bin/qb"
+  elif ! cmp -s "$QB_WRAPPER" /usr/local/bin/qb; then
+    die "refusing to replace an unknown regular qb command: /usr/local/bin/qb"
+  fi
 fi
 
 if ! getent group qb-manager >/dev/null 2>&1; then
@@ -98,7 +115,17 @@ if ! id qb-manager >/dev/null 2>&1; then
 fi
 
 install -D -m 0755 "$BINARY" /usr/local/bin/qb-manager
-ln -sfn /usr/local/bin/qb-manager /usr/local/bin/qb
+QB_COMMAND_TEMP=
+cleanup_qb_command_temp() {
+  [ -z "$QB_COMMAND_TEMP" ] || rm -f -- "$QB_COMMAND_TEMP"
+}
+trap cleanup_qb_command_temp 0
+QB_COMMAND_TEMP=$(mktemp /usr/local/bin/.qb-wrapper.XXXXXX)
+install -m 0755 "$QB_WRAPPER" "$QB_COMMAND_TEMP"
+cmp -s "$QB_WRAPPER" "$QB_COMMAND_TEMP" || die "installed qb command wrapper verification failed"
+mv -Tf "$QB_COMMAND_TEMP" /usr/local/bin/qb
+QB_COMMAND_TEMP=
+trap - 0
 
 # Keep a newly created state directory root-owned until its initial catalog is in place. This
 # prevents the service identity from swapping a catalog path while this root installer writes or
@@ -151,5 +178,6 @@ fi
 
 echo "installed qb-manager and qb"
 echo "next: configure credentials, paths, external archive workspaces, and service-user permissions"
-echo "then: sudo -u qb-manager qb --config /etc/qb-manager/config.yaml doctor"
+echo "then: sudo qb --config /etc/qb-manager/config.yaml doctor"
+echo "the qb wrapper runs ordinary root-invoked commands as qb-manager; uninstall remains root"
 echo "the service was not enabled or started automatically"

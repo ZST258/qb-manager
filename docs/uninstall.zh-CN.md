@@ -4,6 +4,10 @@
 `config.yaml`、凭据、SQLite 或媒体库 catalog，因此即使 v1 安装损坏或不完整，也能直接用
 staged v2 二进制卸载。
 
+安装后的 `qb` 包装层通常会把 root 发起的命令切换为 `qb-manager` 服务身份。它只识别真实的
+顶层 `uninstall` 子命令（不会把全局选项值或后续参数误判成该子命令），并让此命令保持 root；
+非 root 调用直接进入二进制。
+
 ## 预演
 
 ```bash
@@ -30,7 +34,8 @@ systemctl 明确报告 `qb-manager.service` 不存在。其他 stop 失败同样
 的人工命令。它会：
 
 - 只停止并禁用 `qb-manager.service`；
-- 删除 `/usr/local/bin` 中已验证属于 qb-manager 的命令链接或二进制；
+- 删除 `/usr/local/bin` 中已验证属于 qb-manager 的命令链接、二进制和内容完全匹配的已安装
+  `qb` 包装层；
 - 删除已验证的 qb-manager unit 和普通 `.conf` drop-in；
 - 删除 `/opt/qb-manager` 下已验证的 release 目录和 `current` 链接；
 - 执行 `systemctl daemon-reload`。
