@@ -50,8 +50,8 @@ systemctl 明确报告 `qb-manager.service` 不存在。其他 stop 失败同样
 - `/etc/qb-manager`、`/var/lib/qb-manager`、`/var/log/qb-manager` 和
   `/var/backups/qb-manager`；
 - `qb-manager` 用户和用户组；
-- 所有媒体库、qBittorrent 下载、外部本地/远端归档 workspace、rclone 挂载/remote、
-  qBittorrent 安装、Docker 服务和容器。
+- 所有媒体库、qBittorrent 下载、外部本地归档 workspace、旧远端 workspace/staging 路径、
+  rclone 挂载/remote、qBittorrent 安装、Docker 服务和容器。
 
 ## 清除内部数据
 

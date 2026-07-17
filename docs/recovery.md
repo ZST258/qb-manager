@@ -181,7 +181,7 @@ For a new layout-v2 rclone job, SQLite `staging` is always the external **local*
 `destination` is the final bookkeeping path in the FUSE mount namespace. The target snapshot
 freezes `publish_protocol: incomplete_rename_v2` and `remote_root`. The legacy
 `remote_workspace_root` field may remain in an old catalog or snapshot, but this protocol never
-reads or writes it.
+reads from or writes to that remote path.
 
 The remote leaf is published with this fixed sequence:
 

@@ -61,21 +61,24 @@ logs.
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
+sudo install -d -m 0700 -o qb-manager -g qb-manager /etc/qb-manager/rclone
 sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/qb-api-key
 sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/telegram-token
 sudoedit /etc/qb-manager/credentials/qb-api-key
 sudoedit /etc/qb-manager/credentials/telegram-token
 sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
-  /etc/qb-manager/credentials/rclone.conf
+  /etc/qb-manager/rclone/rclone.conf
 sudo chown root:qb-manager /etc/qb-manager/config.yaml
 sudo chmod 0640 /etc/qb-manager/config.yaml
 ```
 
 Regenerate a Telegram bot token with BotFather; it cannot be rotated through this application.
 An OAuth-backed rclone configuration is different from the read-only API and bot credentials:
-rclone must be able to persist refreshed access tokens. Keep that file service-owned and mode
-`0600`; `qb lib check` rejects an archive-enabled cloud library when its rclone configuration is
-not safely writable by the running service identity.
+rclone must be able to atomically persist refreshed access tokens. Keep that file service-owned and
+mode `0600` in the dedicated service-owned `0700` directory. The systemd unit exposes only
+`/etc/qb-manager/rclone` as writable through `ProtectSystem=full`; `qb lib check` rejects an
+archive-enabled cloud library when the file or its parent cannot be replaced safely by the running
+service identity.
 
 Create external workspaces before validation. They must not overlap any download or media root.
 The local-library workspace must be on the same filesystem as its media root; an rclone local
@@ -133,7 +136,7 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    rclone_config: /etc/qb-manager/credentials/rclone.conf
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     # Keep a new cloud library out of routing and indexing until all checks below pass.
     enabled: false
@@ -486,7 +489,7 @@ units, links, and permissions. Create empty external local workspaces. As `qb-ma
 apply `qb lib migrate-catalog`, supplying a local workspace for every archive-enabled library.
 Use `--disable-archive` for a browse/index-only remote. `--remote-workspace` remains accepted only
 as optional compatibility metadata for older migration automation; new
-`incomplete_rename_v2` jobs ignore it. Only after catalog v2 is
+`incomplete_rename_v2` jobs never read from or write to that remote path. Only after catalog v2 is
 durable may 2.x open SQLite and migrate schema v3 to v4. Still offline and as the service user, run
 `jobs list --json`, doctor, `lib check`, strict dry-run, and one-shot JSON status. Root is used only
 for directories, backups, symlinks, and systemd; config-loading commands run as root can fail
@@ -508,7 +511,8 @@ sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
 For a browse/index-only remote, omit its local workspace mapping and add, for example,
 `QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`. Legacy automation may still set
 `QB_MANAGER_CATALOG_REMOTE_WORKSPACES`; the helper forwards those values as optional compatibility
-fields, but they are not required and new archives never write there. `QB_MANAGER_STATE_DB` and
+fields, but they are not required and new archives never read from or write to those remote paths.
+`QB_MANAGER_STATE_DB` and
 `QB_MANAGER_CATALOG_FILE`, when used, must exactly match the paths in the selected configuration.
 Never start the old binary against catalog v2 or schema v4. The pre-migration runtime-settings
 backup is intentionally taken after the observe transition, so an automatically restored old
@@ -521,6 +525,14 @@ the old service still on v1/v3: with no allow file, a reboot, `Restart=`, depend
 manual start cannot launch either binary. The allow file is created as `root:root 0600` only after
 `current` points to the candidate and the ingress marker below has been validated by that exact
 binary.
+
+Still behind that inhibitor, the helper ensures the dedicated rclone configuration directory is
+service-owned `0700`, verifies the packaged unit, and atomically installs it at
+`/etc/systemd/system/qb-manager.service`. This deliberately overrides either a previous `/etc` unit
+or a vendor unit loaded from `/usr/lib`; after `daemon-reload`, a second test start must remain
+inactive with `ConditionResult=no`. A pre-commit rollback restores the previous `/etc` unit, or
+removes the candidate override to reveal the original vendor unit, and verifies the exact prior
+`FragmentPath` before removing the inhibitor.
 
 Before the candidate daemon starts, the helper also creates the persistent root-owned
 `/etc/qb-manager/.deployment-ingress-gate.yaml` marker and requires the staged binary to report

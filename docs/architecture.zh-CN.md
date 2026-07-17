@@ -169,7 +169,8 @@ Unix 上的源/根身份包含 device、inode、纳秒 mtime/ctime、mode、路�
 结构化日志明确证明原生 `DirMove` 成功且没有逐文件 fallback 时，同一 remote 的目录改名
 才会被接受；随后在 final 内写入绑定 job 的 `.qb-manager-publish.json` 证明。再次校验 final
 及三个标记后才删除 `.ignore`。新事务不会把部分 payload 复制进最终媒体名称；结果不确定时
-会持久进入 `needs_attention`。
+会持久进入 `needs_attention`。新事务不会读取或写入远端 workspace；
+`remote_workspace_root` 仅作为旧 catalog 与快照的兼容元数据保留。
 
 恢复证据消失时，校验强度会变化：
 

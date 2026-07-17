@@ -53,9 +53,14 @@
       test start 保持 inactive、`ConditionResult=no`。只有 `current` 已为 2.x 且该二进制报告
       匹配的持久 ingress marker 后才创建 allow；commit/rollback 都先关闭 allow，再严格保持
       数据 → links → marker → inhibitor 顺序。
+- [ ] 备份后且仍在 inhibitor 保护下，把已验证包内 unit 原子安装到
+      `/etc/systemd/system/qb-manager.service`；其唯一可写 `/etc` 例外必须是服务用户所有、权限
+      `0700` 的 `/etc/qb-manager/rclone`。reload 后重复 inhibitor start 证明，并证明回滚恢复此前
+      来自 `/etc` 或 `/usr/lib` 的精确 `FragmentPath`。
 - [ ] 1.x → 2.x 时，以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`；
       为每个允许归档的库提供外部本地 workspace。rclone 库通过受 `.ignore` 保护的
-      `.incomplete` 同级目录发布，不再要求远端 workspace。随后用受支持流程打开 SQLite，
+      `.incomplete` 同级目录发布；旧远端 workspace 元数据仅用于兼容，当前事务不会访问对应
+      远端路径。随后用受支持流程打开 SQLite，
       执行 v3 → v4。
 - [ ] 在隔离的 remote 前缀中证明已安装 rclone 的原生改名会输出结构化
       `Server side directory move succeeded`；同时强制触发真实 fallback 文案，确认

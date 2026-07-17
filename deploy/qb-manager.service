@@ -22,6 +22,9 @@ RuntimeDirectoryMode=0700
 
 # Keep /srv paths on their original mount so same-filesystem rename remains atomic.
 ProtectSystem=full
+# rclone persists refreshed OAuth tokens with an atomic sibling rename. Expose only its
+# dedicated service-owned private directory through the otherwise read-only /etc tree.
+ReadWritePaths=/etc/qb-manager/rclone
 ProtectHome=true
 PrivateDevices=true
 PrivateTmp=true

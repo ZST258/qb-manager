@@ -58,9 +58,14 @@ production dependency baseline, or missed soak target blocks promotion to stable
       the allow file only after `current` is 2.x and that binary reports the matching persistent
       ingress marker. At commit/rollback, close allow before stopping and preserve the documented
       data → links → marker → inhibitor ordering.
+- [ ] After the backup and behind the inhibitor, atomically install the verified packaged unit at
+      `/etc/systemd/system/qb-manager.service`; require its only writable `/etc` exception to be the
+      service-owned `0700` `/etc/qb-manager/rclone` directory. Reload, repeat the inhibited-start
+      proof, and prove rollback restores the prior `/etc` or `/usr/lib` `FragmentPath`.
 - [ ] For 1.x → 2.x, dry-run then apply `qb lib migrate-catalog` as `qb-manager`, providing an
       external local workspace for every archive-enabled library. Rclone libraries publish through
-      a guarded `.incomplete` sibling and do not require a remote workspace. Then open SQLite
+      a guarded `.incomplete` sibling; legacy remote-workspace metadata is compatibility-only and
+      current transactions never access that remote path. Then open SQLite
       through the supported v3 → v4 migration.
 - [ ] In an isolated remote prefix, prove that the installed rclone emits structured
       `Server side directory move succeeded` for native rename. Also force its real fallback

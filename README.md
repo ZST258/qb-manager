@@ -62,7 +62,9 @@ on the same filesystem. Rclone archives upload the verified local payload direct
 then a positively authenticated same-remote server-side directory rename publishes the complete
 directory. qb-manager persists a native-publish proof before activation removes the guard. Recovery
 remains bound to the job claim, completion marker, and publish proof; an uncertain rename is parked
-for operator inspection and is never activated by an automatic retry.
+for operator inspection and is never activated by an automatic retry. New transactions never read
+from or write to a remote workspace; `remote_workspace_root` is retained only as compatibility
+metadata for legacy catalogs and job snapshots.
 
 Important destructive settings:
 
@@ -153,8 +155,7 @@ qb lib add local local-backup --path /srv/media/backup \
   --workspace /srv/media/.qb-manager-archive/local-backup --name "Local backup"
 qb lib add rclone cloud-backup --mount /srv/rclone/backup \
   --remote 'backup:Media' --workspace /var/lib/qb-manager/archive/cloud-backup \
-  --remote-workspace 'backup:qb-manager-archive/cloud-backup' \
-  --rclone-config /etc/rclone/rclone.conf --name "Cloud backup"
+  --rclone-config /etc/qb-manager/rclone/rclone.conf --name "Cloud backup"
 qb lib list
 
 # Change the global destination; existing per-torrent assignments survive.

@@ -29,6 +29,9 @@ All notable changes are documented here. The format follows
   instead of advancing stale 1.x aliases.
 - The terminal dashboard now uses Ratatui 0.30/Crossterm 0.29, removing the unmaintained `paste`
   dependency and the affected older `lru` release from the locked graph while retaining MSRV 1.88.
+- OAuth-backed rclone configuration now lives in a dedicated service-owned private directory that
+  is the unit's only writable `/etc` exception. Atomic deployment verifies and installs the
+  packaged unit after backup, and a pre-commit rollback restores the prior `/etc` or vendor unit.
 
 ## [2.0.0-rc.1] - 2026-07-17
 

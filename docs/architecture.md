@@ -193,7 +193,9 @@ a completion marker. A same-remote directory rename is accepted only when rclone
 explicitly proves native `DirMove` success and contains no file-move fallback. qb-manager then writes
 the job-bound `.qb-manager-publish.json` proof inside final. The final payload and all three markers
 are rechecked before `.ignore` is removed. No new transaction copies a partial payload into the
-final media name; an uncertain outcome is durably parked as `needs_attention`.
+final media name; an uncertain outcome is durably parked as `needs_attention`. No new transaction
+reads from or writes to a remote workspace; `remote_workspace_root` remains only as compatibility
+metadata for legacy catalogs and snapshots.
 
 The verification strength changes when recovery evidence has disappeared:
 

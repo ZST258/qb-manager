@@ -56,20 +56,22 @@ Git 历史或日志中的 token 都不要继续使用。
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
+sudo install -d -m 0700 -o qb-manager -g qb-manager /etc/qb-manager/rclone
 sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/qb-api-key
 sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/telegram-token
 sudoedit /etc/qb-manager/credentials/qb-api-key
 sudoedit /etc/qb-manager/credentials/telegram-token
 sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
-  /etc/qb-manager/credentials/rclone.conf
+  /etc/qb-manager/rclone/rclone.conf
 sudo chown root:qb-manager /etc/qb-manager/config.yaml
 sudo chmod 0640 /etc/qb-manager/config.yaml
 ```
 
 Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为轮换。
-基于 OAuth 的 rclone 配置不同于只读的 API/bot 凭据：rclone 必须能写回刷新的 access token。
-该文件应由服务用户所有且权限为 `0600`；如果允许归档的云媒体库配置文件不能由当前服务身份
-安全写入，`qb lib check` 会拒绝通过。
+基于 OAuth 的 rclone 配置不同于只读的 API/bot 凭据：rclone 必须能原子写回刷新的 access token。
+该文件应位于服务用户所有的专用 `0700` 目录，并由服务用户所有且权限为 `0600`。systemd unit
+在 `ProtectSystem=full` 下只把 `/etc/qb-manager/rclone` 放行写入；如果允许归档的云媒体库配置
+文件或其父目录不能由当前服务身份安全原子替换，`qb lib check` 会拒绝通过。
 
 验证前先创建外部 workspace；它们不能与任何下载或媒体库根重叠。本地库 workspace
 必须与媒体库在同一文件系统；rclone 本地 workspace 可使用私有状态存储。只授予服务用户必需权限：
@@ -125,7 +127,7 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    rclone_config: /etc/qb-manager/credentials/rclone.conf
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     # 下文检查全部通过前，不让新云库参与路由和索引。
     enabled: false
@@ -453,7 +455,7 @@ checkpoint/integrity-check，并备份数据库、config、catalog、runtime set
 创建空外部本地 workspace。以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`：
 每个允许归档的库只需提供本地 workspace。只浏览/索引 remote 使用 `--disable-archive`。
 `--remote-workspace` 仅作为旧迁移自动化的可选兼容元数据保留；新的
-`incomplete_rename_v2` 任务会忽略它。只有 catalog v2 已持久化后，
+`incomplete_rename_v2` 任务不会读取或写入对应远端路径。只有 catalog v2 已持久化后，
 2.x 才能打开 SQLite 并把 schema v3 迁移到 v4。仍保持离线，以服务用户运行 `jobs list --json`、
 doctor、`lib check`、严格 dry-run 和单次 JSON status。root 只用于目录、备份、链接和 systemd；
 以 root 运行加载配置的命令可能触发凭据所有权校验失败。
@@ -473,7 +475,7 @@ sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
 对只浏览/索引 remote，省略它的本地 workspace 映射，并例如设置
 `QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`。旧自动化仍可设置
 `QB_MANAGER_CATALOG_REMOTE_WORKSPACES`；脚本会把这些值作为可选兼容字段传递，但它们不再
-是必需项，新归档也不会写入其中。使用 `QB_MANAGER_STATE_DB` 和
+是必需项，新归档也不会读取或写入对应远端路径。使用 `QB_MANAGER_STATE_DB` 和
 `QB_MANAGER_CATALOG_FILE` 时，必须与所选配置中的路径完全一致。绝不能让旧二进制面对 catalog v2
 或 schema v4 启动。迁移前 runtime-settings 备份有意在切换 observe 后创建，因此自动恢复的旧服务
 仍保持 observe。
@@ -484,6 +486,12 @@ sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
 时实测：allow 文件不存在时，重启、`Restart=`、依赖激活或人工 start 都不能启动任一版本。
 只有 `current` 已指向候选版本，且下述 ingress marker 已由该精确二进制验证后，才创建
 `root:root 0600` allow 文件。
+
+仍在该 inhibitor 保护下，脚本确保专用 rclone 配置目录为服务用户所有的 `0700`，验证包内 unit，
+并将其原子安装到 `/etc/systemd/system/qb-manager.service`。它会明确覆盖此前来自 `/etc` 或
+`/usr/lib` 的 unit；`daemon-reload` 后第二次 test start 仍必须保持 inactive 且
+`ConditionResult=no`。commit 前回滚会恢复旧 `/etc` unit，或删除候选 override 以重新露出原
+vendor unit，并在删除 inhibitor 前验证精确的旧 `FragmentPath`。
 
 候选 daemon 首次启动前，脚本还会创建持久、root 所有的
 `/etc/qb-manager/.deployment-ingress-gate.yaml` marker，并要求 staged binary 报告

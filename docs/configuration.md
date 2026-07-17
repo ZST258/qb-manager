@@ -189,7 +189,7 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    rclone_config: /etc/rclone/rclone.conf
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     enabled: false
     archive_enabled: false
@@ -204,10 +204,11 @@ not overlap `download_dir` or each other. Every archive-enabled entry also requi
 canonical local `workspace_root` outside all download/media roots and other workspaces. A local
 library's workspace must be on the same filesystem as its `root`, because final publish is an
 atomic no-replace rename. An archive-enabled rclone entry uploads only after local processing is
-complete, using a sibling `<media-code>.incomplete` directory below `remote_root`; the legacy
-`remote_workspace_root` key is optional and ignored by new jobs.
+complete, using a sibling `<media-code>.incomplete` directory below `remote_root`. The legacy
+`remote_workspace_root` key may remain for catalog/snapshot compatibility, but new transactions
+never read from or write to that remote path.
 `enabled` permits indexing and routing participation, while `archive_enabled` permits new archive
-jobs. A browse/index-only entry may set `archive_enabled: false` and omit both workspace fields.
+jobs. A browse/index-only entry may set `archive_enabled: false` and omit `workspace_root`.
 The active library must have both flags enabled. Each CLI mutation increments `revision`; `use
 --all` also increments `assignment_epoch`.
 
@@ -233,10 +234,10 @@ qb lib list [--json]
 qb lib show <id> [--json]
 qb lib add local <id> --path <absolute-path> --workspace <absolute-path> [--name <name>] [--use]
 qb lib add rclone <id> --mount <absolute-path> --remote <remote:path> \
-  --workspace <absolute-path> --remote-workspace <remote:path> \
+  --workspace <absolute-path> \
   --rclone-config <rclone.conf> [--binary /usr/bin/rclone] [--name <name>] [--use]
 qb lib edit <id> [--name <name>] [--path <path>] [--workspace <path>] \
-  [--remote <remote:path>] [--remote-workspace <remote:path>] \
+  [--remote <remote:path>] \
   [--rclone-config <file>] [--binary <path>] [--transfers <count>] \
   [--checkers <count>] [--multi-thread-streams <count>] [--index-interval-secs <seconds>] \
   [--archive-enabled true|false]
@@ -256,8 +257,10 @@ qb lib migrate-catalog [--dry-run] --workspace <id=/absolute/path>... \
 
 `qb lib migrate` still converts a legacy `config_version: 1` monolithic configuration. The
 separate `migrate-catalog` command is the required 1.x-to-2.x catalog migration. It accepts a
-local workspace mapping for every archive-enabled library. `--remote-workspace` remains accepted
-only for compatibility with older migration automation and is not used by new jobs. Use
+local workspace mapping for every archive-enabled library. The deprecated `--remote-workspace`
+parser remains available on rclone add/edit and catalog migration only to import or preserve legacy
+`remote_workspace_root` metadata. Do not supply it for a current-protocol library: new transactions
+never read from or write to that remote path. Use
 `--disable-archive` to retain a library for browsing/indexing. Migration requires quiescent SQLite state, no
 legacy journal needing review, and the daemon stopped for the real write. `--dry-run` prints the
 complete catalog v2 and has no side effects; the real migration creates `libraries.yaml.v1.bak`
@@ -431,7 +434,8 @@ capture immutable qB file manifest
   -> copy the unchanged source to <workspace_root>/<job-id>/payload
   -> verify the copy; perform manifest-bound small-file cleanup there
   -> conditional Faststart there; persist the optimized layout
-  -> local atomic no-replace publish, or rclone remote-workspace publish; verify
+  -> local atomic no-replace publish, or rclone upload to sibling <media-code>.incomplete
+  -> prove native same-remote DirMove to final; verify and activate
   -> confirm the same hash is still absent from qB
   -> manifest/identity-authorized original-source and workspace cleanup
 ```

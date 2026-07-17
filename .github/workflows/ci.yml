@@ -59,6 +59,7 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: shellcheck scripts/*.sh
       - run: sh -n scripts/*.sh
+      - run: scripts/test-deploy-atomic-unit.sh
       - run: actionlint
       - name: Verify systemd unit
         run: |
@@ -66,6 +67,9 @@ jobs:
           sudo useradd --system --gid qb-manager --home-dir /var/lib/qb-manager \
             --shell /usr/sbin/nologin qb-manager
           sudo install -m 0755 /bin/true /usr/local/bin/qb-manager
+          sudo install -d -m 0700 -o qb-manager -g qb-manager /etc/qb-manager/rclone
+          test "$(grep -c '^ReadWritePaths=/etc/qb-manager/rclone$' deploy/qb-manager.service)" -eq 1
+          test "$(grep -c '^ReadWritePaths=' deploy/qb-manager.service)" -eq 1
           systemd-analyze verify deploy/qb-manager.service
       - run: docker compose -f deploy/compose.yaml config --quiet
 
@@ -163,6 +167,10 @@ jobs:
           test -x "$root/qb-manager"
           sh -n "$root/scripts/install.sh"
           sh -n "$root/scripts/deploy-atomic.sh"
+          "$root/scripts/test-deploy-atomic-unit.sh"
+          cmp deploy/qb-manager.service "$root/deploy/qb-manager.service"
+          test "$(grep -c '^ReadWritePaths=/etc/qb-manager/rclone$' \
+            "$root/deploy/qb-manager.service")" -eq 1
 
           mkdir -p "$stage/releases/previous" "$stage/releases/$version-test"
           cp "$root/qb-manager" "$stage/releases/$version-test/qb-manager"

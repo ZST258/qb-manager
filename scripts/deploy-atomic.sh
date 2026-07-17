@@ -67,7 +67,14 @@ CATALOG_WORKSPACES=${QB_MANAGER_CATALOG_WORKSPACES:-}
 CATALOG_REMOTE_WORKSPACES=${QB_MANAGER_CATALOG_REMOTE_WORKSPACES:-}
 CATALOG_DISABLE_ARCHIVE=${QB_MANAGER_CATALOG_DISABLE_ARCHIVE:-}
 SERVICE_USER=qb-manager
+SERVICE_GROUP=qb-manager
 SERVICE=qb-manager.service
+SYSTEM_UNIT_OWNER=root
+SYSTEM_UNIT_GROUP=root
+SYSTEM_UNIT=/etc/systemd/system/qb-manager.service
+VENDOR_UNIT=/usr/lib/systemd/system/qb-manager.service
+VENDOR_UNIT_COMPAT=/lib/systemd/system/qb-manager.service
+RCLONE_CONFIG_DIR=/etc/qb-manager/rclone
 INGRESS_GATE=/etc/qb-manager/.deployment-ingress-gate.yaml
 SYSTEMD_DROPIN_DIR=/etc/systemd/system/qb-manager.service.d
 START_INHIBITOR=$SYSTEMD_DROPIN_DIR/99-qb-manager-deployment-inhibit.conf
@@ -104,7 +111,7 @@ if [ ! -f "$ARCHIVE" ] || [ -L "$ARCHIVE" ]; then
   die "archive must be a regular non-symlink file"
 fi
 id "$SERVICE_USER" >/dev/null 2>&1 || die "service user does not exist: $SERVICE_USER"
-for program in awk chmod chown cmp cp date dirname file find grep install ln mktemp mv readlink rm rmdir runuser sed sha256sum sleep sqlite3 sync systemctl tar; do
+for program in awk chmod chown cmp cp date dirname file find grep install ln mktemp mv readlink rm rmdir runuser sed sha256sum sleep sqlite3 sync systemctl systemd-analyze tar; do
   command -v "$program" >/dev/null 2>&1 || die "required deployment command is missing: $program"
 done
 if [ ! -f "$CONFIG" ] || [ -L "$CONFIG" ]; then
@@ -149,6 +156,44 @@ if [ -z "$RUNNING_BINARY" ] || [ ! -x "$RUNNING_BINARY" ]; then
   die "the installed qb-manager binary is unavailable"
 fi
 systemctl is-active --quiet "$SERVICE" || die "$SERVICE must be active before an atomic upgrade"
+OLD_UNIT_FRAGMENT=$(systemctl show "$SERVICE" -p FragmentPath --value)
+HAD_SYSTEM_UNIT=false
+[ "$(find /etc/systemd/system -maxdepth 0 -type d -user root ! -perm /022 -print)" = \
+  /etc/systemd/system ] ||
+  die "/etc/systemd/system must be a real root-owned directory not writable by group or others"
+if [ -e "$SYSTEMD_DROPIN_DIR" ] || [ -L "$SYSTEMD_DROPIN_DIR" ]; then
+  [ "$(find "$SYSTEMD_DROPIN_DIR" -maxdepth 0 -type d -user root ! -perm /022 -print)" = \
+    "$SYSTEMD_DROPIN_DIR" ] ||
+    die "$SYSTEMD_DROPIN_DIR must be a real root-owned directory not writable by group or others"
+  UNTRUSTED_DROPIN=$(find "$SYSTEMD_DROPIN_DIR" -mindepth 1 -maxdepth 1 \
+    \( ! -type f -o ! -user root -o -perm /022 \) -print -quit)
+  [ -z "$UNTRUSTED_DROPIN" ] ||
+    die "systemd drop-ins must be root-owned, non-writable regular files: $UNTRUSTED_DROPIN"
+fi
+case "$OLD_UNIT_FRAGMENT" in
+  "$SYSTEM_UNIT")
+    if [ "$(find "$SYSTEM_UNIT" -maxdepth 0 -type f -user root ! -perm /022 -print)" != "$SYSTEM_UNIT" ] ||
+      [ -L "$SYSTEM_UNIT" ]; then
+      die "loaded system unit must be a root-owned, non-writable regular file: $SYSTEM_UNIT"
+    fi
+    HAD_SYSTEM_UNIT=true
+    ;;
+  "$VENDOR_UNIT"|"$VENDOR_UNIT_COMPAT")
+    if [ -e "$SYSTEM_UNIT" ] || [ -L "$SYSTEM_UNIT" ]; then
+      die "loaded vendor unit conflicts with an existing system unit: $SYSTEM_UNIT"
+    fi
+    OLD_UNIT_PARENT=$(dirname "$OLD_UNIT_FRAGMENT")
+    if [ "$(find "$OLD_UNIT_PARENT" -maxdepth 0 -type d -user root ! -perm /022 -print)" != "$OLD_UNIT_PARENT" ]; then
+      die "loaded vendor unit directory must be root-owned and not writable by group or others: $OLD_UNIT_PARENT"
+    fi
+    if [ "$(find "$OLD_UNIT_FRAGMENT" -maxdepth 0 -type f -user root ! -perm /022 -print)" != "$OLD_UNIT_FRAGMENT" ] ||
+      [ -L "$OLD_UNIT_FRAGMENT" ]; then
+      die "loaded vendor unit must be a root-owned, non-writable regular file: $OLD_UNIT_FRAGMENT"
+    fi
+    ;;
+  *) die "unsupported loaded unit source for rollback: $OLD_UNIT_FRAGMENT" ;;
+esac
+OLD_UNIT_SHA256=$(sha256sum "$OLD_UNIT_FRAGMENT" | awk '{print $1}')
 
 FINAL="$RELEASES/$VERSION-$COMMIT"
 if [ -e "$FINAL" ] || [ -L "$FINAL" ]; then
@@ -185,6 +230,10 @@ ALLOW_INSTALLED=false
 INHIBITOR_TEMP=
 ALLOW_TEMP=
 QB_WRAPPER_NEXT=
+SYSTEMD_UNIT_TEMP=
+UNIT_CHANGED=false
+CREATED_RCLONE_CONFIG_DIR=false
+CANDIDATE_UNIT_SHA256=
 
 install_start_inhibitor() {
   if [ ! -e "$SYSTEMD_DROPIN_DIR" ]; then
@@ -248,6 +297,111 @@ remove_start_inhibitor() {
   systemctl daemon-reload || return 1
 }
 
+verify_start_inhibited() {
+  # This function is invoked from an OR-list, which suppresses POSIX `set -e` inside the
+  # function body. Propagate a failed start request explicitly so stale ConditionResult state
+  # can never make the second (candidate-unit) inhibitor proof pass.
+  systemctl start "$SERVICE" || return 1
+  if systemctl is-active --quiet "$SERVICE"; then
+    systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+    return 1
+  fi
+  CONDITION_RESULT=$(systemctl show "$SERVICE" -p ConditionResult --value)
+  case "$CONDITION_RESULT" in
+    no|false) ;;
+    *) return 1 ;;
+  esac
+}
+
+prepare_rclone_config_directory() {
+  rclone_config_parent=$(dirname "$RCLONE_CONFIG_DIR")
+  if [ -e "$RCLONE_CONFIG_DIR" ] || [ -L "$RCLONE_CONFIG_DIR" ]; then
+    [ "$(find "$RCLONE_CONFIG_DIR" -maxdepth 0 -type d -user "$SERVICE_USER" \
+      -group "$SERVICE_GROUP" -perm 0700 -print)" = "$RCLONE_CONFIG_DIR" ] ||
+      die "$RCLONE_CONFIG_DIR must be a real service-owned directory with mode 0700"
+    return 0
+  fi
+  install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$RCLONE_CONFIG_DIR"
+  CREATED_RCLONE_CONFIG_DIR=true
+  sync -f "$RCLONE_CONFIG_DIR"
+  sync -f "$rclone_config_parent"
+}
+
+remove_created_rclone_config_directory() {
+  [ "$CREATED_RCLONE_CONFIG_DIR" = true ] || return 0
+  if rmdir "$RCLONE_CONFIG_DIR" 2>/dev/null; then
+    CREATED_RCLONE_CONFIG_DIR=false
+    sync -f "$(dirname "$RCLONE_CONFIG_DIR")" || return 1
+  else
+    echo "preserving nonempty rclone config directory created during deployment: $RCLONE_CONFIG_DIR" >&2
+  fi
+}
+
+install_candidate_unit() {
+  candidate_unit=$STAGE/deploy/qb-manager.service
+  system_unit_parent=$(dirname "$SYSTEM_UNIT")
+  SYSTEMD_UNIT_TEMP=$(mktemp "$system_unit_parent/.qb-manager.service.XXXXXX")
+  install -m 0644 -o "$SYSTEM_UNIT_OWNER" -g "$SYSTEM_UNIT_GROUP" \
+    "$candidate_unit" "$SYSTEMD_UNIT_TEMP"
+  cmp -s "$candidate_unit" "$SYSTEMD_UNIT_TEMP" ||
+    die "staged systemd unit verification failed"
+  sync -f "$SYSTEMD_UNIT_TEMP"
+  # Set the rollback flag before the atomic replacement. A signal between the rename and the next
+  # shell command must still restore the prior /etc unit or reveal the untouched vendor unit.
+  UNIT_CHANGED=true
+  mv -Tf "$SYSTEMD_UNIT_TEMP" "$SYSTEM_UNIT"
+  SYSTEMD_UNIT_TEMP=
+  sync -f "$system_unit_parent"
+  cmp -s "$candidate_unit" "$SYSTEM_UNIT" || die "installed systemd unit verification failed"
+  systemctl daemon-reload
+  [ "$(systemctl show "$SERVICE" -p FragmentPath --value)" = "$SYSTEM_UNIT" ] ||
+    die "candidate systemd unit did not become the loaded fragment"
+  [ "$(systemctl show "$SERVICE" -p ProtectSystem --value)" = full ] ||
+    die "candidate systemd unit must keep ProtectSystem=full"
+  [ "$(systemctl show "$SERVICE" -p ReadWritePaths --value)" = "$RCLONE_CONFIG_DIR" ] ||
+    die "candidate systemd unit must expose only $RCLONE_CONFIG_DIR as writable under /etc"
+}
+
+restore_file_from_backup() {
+  backup_path=$1
+  destination=$2
+  restore_path="$destination.rollback.$$"
+  [ -e "$backup_path" ] && [ ! -L "$backup_path" ] || return 1
+  rm -f "$restore_path" || return 1
+  cp -a "$backup_path" "$restore_path" || return 1
+  mv -Tf "$restore_path" "$destination" || return 1
+  sync -f "$destination" || return 1
+  sync -f "$(dirname "$destination")" || return 1
+}
+
+restore_previous_unit() {
+  [ "$UNIT_CHANGED" = true ] || return 0
+  # UNIT_CHANGED is set immediately before the atomic rename so a signal after the rename is
+  # rollback-safe. A signal just before the rename is also possible; recognize the untouched
+  # prior state instead of needlessly stranding the old service stopped.
+  if [ "$HAD_SYSTEM_UNIT" = true ] && [ -f "$SYSTEM_UNIT" ] && [ ! -L "$SYSTEM_UNIT" ] &&
+    cmp -s "$BACKUP$SYSTEM_UNIT" "$SYSTEM_UNIT"; then
+    UNIT_CHANGED=false
+    return 0
+  fi
+  if [ "$HAD_SYSTEM_UNIT" = false ] && [ ! -e "$SYSTEM_UNIT" ] && [ ! -L "$SYSTEM_UNIT" ]; then
+    UNIT_CHANGED=false
+    return 0
+  fi
+  [ -n "$CANDIDATE_UNIT_SHA256" ] && [ -f "$SYSTEM_UNIT" ] && [ ! -L "$SYSTEM_UNIT" ] ||
+    return 1
+  [ "$(sha256sum "$SYSTEM_UNIT" | awk '{print $1}')" = "$CANDIDATE_UNIT_SHA256" ] || return 1
+  if [ "$HAD_SYSTEM_UNIT" = true ]; then
+    restore_file_from_backup "$BACKUP$SYSTEM_UNIT" "$SYSTEM_UNIT" || return 1
+  else
+    rm -f "$SYSTEM_UNIT" || return 1
+    sync -f "$(dirname "$SYSTEM_UNIT")" || return 1
+  fi
+  systemctl daemon-reload || return 1
+  [ "$(systemctl show "$SERVICE" -p FragmentPath --value)" = "$OLD_UNIT_FRAGMENT" ] || return 1
+  UNIT_CHANGED=false
+}
+
 install_deployment_gate() {
   GATE_TEMP=$(mktemp /etc/qb-manager/.deployment-ingress-gate.XXXXXX)
   {
@@ -306,18 +460,6 @@ restore_previous() {
     fi
   done
   sync -f /usr/local/bin || return 1
-}
-
-restore_file_from_backup() {
-  backup_path=$1
-  destination=$2
-  restore_path="$destination.rollback.$$"
-  [ -e "$backup_path" ] && [ ! -L "$backup_path" ] || return 1
-  rm -f "$restore_path" || return 1
-  cp -a "$backup_path" "$restore_path" || return 1
-  mv -Tf "$restore_path" "$destination" || return 1
-  sync -f "$destination" || return 1
-  sync -f "$(dirname "$destination")" || return 1
 }
 
 restore_pre_migration_data() {
@@ -409,6 +551,7 @@ cleanup() {
   [ -z "$GATE_TEMP" ] || rm -f "$GATE_TEMP"
   [ -z "$INHIBITOR_TEMP" ] || rm -f "$INHIBITOR_TEMP"
   [ -z "$ALLOW_TEMP" ] || rm -f "$ALLOW_TEMP"
+  [ -z "$SYSTEMD_UNIT_TEMP" ] || rm -f "$SYSTEMD_UNIT_TEMP"
   if [ "$SUCCESS" = false ] && [ "$COMMITTED" = true ]; then
     if ! systemctl stop "$SERVICE" >/dev/null 2>&1; then
       echo "post-commit failure: could not stop $SERVICE; immediately isolate Telegram ingress and inspect the service" >&2
@@ -461,6 +604,18 @@ cleanup() {
       rollback_ready=false
       echo "automatic rollback could not restore the previous command paths; service remains stopped" >&2
     fi
+  fi
+  if [ "$SUCCESS" = false ] && [ "$UNIT_CHANGED" = true ] && \
+    [ "$SWITCHED" = false ] && [ "$DATA_CHANGED" = false ] && [ "$rollback_ready" = true ]; then
+    if ! restore_previous_unit; then
+      rollback_ready=false
+      echo "automatic rollback could not restore the previous systemd unit source; service remains stopped" >&2
+    fi
+  fi
+  if [ "$SUCCESS" = false ] && [ "$UNIT_CHANGED" = false ] && \
+    [ "$DATA_CHANGED" = false ] && [ "$rollback_ready" = true ]; then
+    remove_created_rclone_config_directory ||
+      echo "automatic rollback could not fsync rclone config directory cleanup" >&2
   fi
   if [ "$SUCCESS" = false ] && [ "$GATE_INSTALLED" = true ] && \
     [ "$SWITCHED" = false ] && [ "$DATA_CHANGED" = false ] && [ "$rollback_ready" = true ]; then
@@ -516,6 +671,9 @@ fi
 if [ ! -f "$STAGE/scripts/qb-wrapper.sh" ] || [ -L "$STAGE/scripts/qb-wrapper.sh" ]; then
   die "staged archive has no regular qb command wrapper"
 fi
+if [ ! -f "$STAGE/deploy/qb-manager.service" ] || [ -L "$STAGE/deploy/qb-manager.service" ]; then
+  die "staged archive has no regular systemd unit"
+fi
 /bin/sh -n "$STAGE/scripts/qb-wrapper.sh" || die "staged qb command wrapper has invalid shell syntax"
 # mktemp creates a root-only directory. After rejecting links/special entries, make the immutable
 # release tree traversable so configuration-loading checks can run as the service identity.
@@ -524,6 +682,9 @@ find "$STAGE" -type d -exec chmod 0755 {} \;
 find "$STAGE" -type f -exec chmod 0644 {} \;
 find "$STAGE" -type f -name '*.sh' -exec chmod 0755 {} \;
 chmod 0755 "$STAGE/qb-manager"
+systemd-analyze verify "$STAGE/deploy/qb-manager.service" ||
+  die "staged systemd unit failed verification"
+CANDIDATE_UNIT_SHA256=$(sha256sum "$STAGE/deploy/qb-manager.service" | awk '{print $1}')
 
 VERSION_OUTPUT=$("$STAGE/qb-manager" --version)
 FIRST_LINE=$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1p')
@@ -585,9 +746,9 @@ for path in \
   "$CONFIG" \
   "$CATALOG" \
   "$RUNTIME_SETTINGS" \
-  /etc/systemd/system/qb-manager.service \
+  "$SYSTEM_UNIT" \
   /etc/systemd/system/qb-manager.service.d \
-  /usr/lib/systemd/system/qb-manager.service \
+  "$OLD_UNIT_FRAGMENT" \
   /usr/local/bin/qb-manager \
   /usr/local/bin/qb; do
   if [ -e "$path" ] || [ -L "$path" ]; then
@@ -611,21 +772,25 @@ sync -f "$BACKUP/state.db"
 sync -f "$BACKUP/permissions.txt"
 sync -f "$BACKUP"
 sync -f "$BACKUP_ROOT"
+if [ ! -f "$BACKUP$OLD_UNIT_FRAGMENT" ] || [ -L "$BACKUP$OLD_UNIT_FRAGMENT" ] ||
+  ! cmp -s "$OLD_UNIT_FRAGMENT" "$BACKUP$OLD_UNIT_FRAGMENT"; then
+  die "loaded systemd unit changed or was not captured faithfully during backup"
+fi
+[ "$(sha256sum "$OLD_UNIT_FRAGMENT" | awk '{print $1}')" = "$OLD_UNIT_SHA256" ] ||
+  die "loaded systemd unit changed during deployment preflight"
 
 # Persistently inhibit every systemd activation before migration. Unlike a runtime mask, this
 # survives reboot. Prove the condition actually blocks the still-installed old unit while all
 # data is still v1/v3; only the reviewed allow marker may later start the gated 2.x candidate.
 install_start_inhibitor
-systemctl start "$SERVICE"
-if systemctl is-active --quiet "$SERVICE"; then
-  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
-  die "deployment start inhibitor did not block $SERVICE"
-fi
-CONDITION_RESULT=$(systemctl show "$SERVICE" -p ConditionResult --value)
-case "$CONDITION_RESULT" in
-  no|false) ;;
-  *) die "deployment start inhibitor was not confirmed (ConditionResult=$CONDITION_RESULT)" ;;
-esac
+verify_start_inhibited || die "deployment start inhibitor did not block the previous unit"
+
+# The candidate unit is itself rollback-relevant state. Create its one narrowly writable /etc
+# directory, atomically install the reviewed unit only after the backup is durable, reload systemd,
+# and prove the same persistent condition also blocks the newly loaded fragment.
+prepare_rclone_config_directory
+install_candidate_unit
+verify_start_inhibited || die "deployment start inhibitor did not block the candidate unit"
 
 # No candidate command that loads configuration runs before the old catalog/database are backed
 # up. From here on, any failure restores these files before the previous binary may be restarted.
@@ -745,6 +910,9 @@ MANIFEST="$FINAL/deployment-manifest.txt"
   echo "previous=$OLD_TARGET"
   echo "backup=$BACKUP"
   echo "service=$SERVICE"
+  echo "unit=$SYSTEM_UNIT"
+  echo "previous_unit_fragment=$OLD_UNIT_FRAGMENT"
+  echo "rclone_config_directory=$RCLONE_CONFIG_DIR"
   echo "observe_cycles=$OBSERVE_CYCLES"
   echo "observe_interval_secs=$POLL_INTERVAL_SECS"
   echo "observe_settle_secs=$OBSERVE_SETTLE_SECS"

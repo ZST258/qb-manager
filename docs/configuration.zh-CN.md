@@ -177,7 +177,7 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    rclone_config: /etc/rclone/rclone.conf
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     enabled: false
     archive_enabled: false
@@ -192,9 +192,10 @@ libraries:
 且它位于所有下载/媒体库根和其它 workspace 之外。本地库的 workspace 必须与 `root`
 在同一文件系统，因为最终发布使用原子、不覆盖 rename。允许归档的 rclone 条目只在
 本地处理完成后上传到 `remote_root` 下同级的 `<番号>.incomplete` 目录；旧的
-`remote_workspace_root` 字段可选，新任务会忽略它。
+`remote_workspace_root` 字段可作为 catalog/快照兼容元数据保留，但新事务不会读取或写入该
+远端路径。
 `enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。只用于浏览/索引的
-条目可以设为 `archive_enabled: false` 并省略两个 workspace。活动库必须同时启用两项。
+条目可以设为 `archive_enabled: false` 并省略 `workspace_root`。活动库必须同时启用两项。
 每次 CLI 修改都会递增 `revision`；`use --all` 还会递增 `assignment_epoch`。
 
 示例云库默认禁用。先让挂载和凭据可用，再明确启用两种角色：
@@ -218,10 +219,10 @@ qb lib list [--json]
 qb lib show <id> [--json]
 qb lib add local <id> --path <绝对路径> --workspace <绝对路径> [--name <名称>] [--use]
 qb lib add rclone <id> --mount <绝对路径> --remote <remote:path> \
-  --workspace <绝对路径> --remote-workspace <remote:path> \
+  --workspace <绝对路径> \
   --rclone-config <rclone.conf> [--binary /usr/bin/rclone] [--name <名称>] [--use]
 qb lib edit <id> [--name <名称>] [--path <路径>] [--workspace <路径>] \
-  [--remote <remote:path>] [--remote-workspace <remote:path>] \
+  [--remote <remote:path>] \
   [--rclone-config <文件>] [--binary <路径>] [--transfers <数量>] \
   [--checkers <数量>] [--multi-thread-streams <数量>] [--index-interval-secs <秒>] \
   [--archive-enabled true|false]
@@ -241,7 +242,9 @@ qb lib migrate-catalog [--dry-run] --workspace <id=/绝对路径>... \
 
 `qb lib migrate` 仍用于把旧 `config_version: 1` 单文件配置转为 v2。独立的
 `migrate-catalog` 是 1.x 升级到 2.x 的必需 catalog 迁移：每个允许归档的库都需一条
-本地 workspace 映射。`--remote-workspace` 仅为旧迁移自动化保留兼容，新任务不会使用。
+本地 workspace 映射。已弃用的 `--remote-workspace` parser 仅在 rclone add/edit 与 catalog
+迁移中保留，用于导入或保存旧 `remote_workspace_root` 兼容元数据。当前协议的媒体库不要传入
+该参数；新事务不会读取或写入对应远端路径。
 需要只浏览时可用 `--disable-archive`。迁移要求 SQLite quiescent、
 没有待复核旧 journal，真实写入时 daemon 必须停止。`--dry-run` 会输出完整 catalog v2
 且无副作用；真实迁移会创建 `libraries.yaml.v1.bak` 并原子替换 catalog。
@@ -400,7 +403,8 @@ rules:
   -> 把未变更的源复制到 <workspace_root>/<job-id>/payload
   -> 验证复制，并且只在其中按清单清理小文件
   -> 只在其中执行条件式 Faststart，持久化优化后布局
-  -> 本地原子不覆盖发布，或 rclone remote-workspace 发布；验证
+  -> 本地原子不覆盖发布，或 rclone 上传到同级 <番号>.incomplete
+  -> 证明原生同 remote DirMove 到 final；验证并激活
   -> 确认同一哈希仍不在 qB 中
   -> 由清单/身份授权的原源与 workspace 清理
 ```

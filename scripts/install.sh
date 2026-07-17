@@ -76,6 +76,7 @@ fi
 for directory in \
   /etc/qb-manager \
   /etc/qb-manager/credentials \
+  /etc/qb-manager/rclone \
   /var/lib/qb-manager \
   /var/log/qb-manager
 do
@@ -138,6 +139,7 @@ if [ ! -d /var/lib/qb-manager ]; then
 fi
 install -d -m 0750 -o qb-manager -g qb-manager /var/log/qb-manager
 install -d -m 0750 -o root -g qb-manager /etc/qb-manager /etc/qb-manager/credentials
+install -d -m 0700 -o qb-manager -g qb-manager /etc/qb-manager/rclone
 
 created_config=false
 if [ ! -e /etc/qb-manager/config.yaml ]; then

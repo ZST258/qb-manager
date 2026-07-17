@@ -151,7 +151,7 @@ layout-v2 本地 job 目录为 `<workspace_root>/<job-id>`，payload 是其 `pay
 对于新的 layout-v2 rclone 任务，SQLite 中的 `staging` 始终是外部**本地** workspace
 payload；`destination` 是 FUSE 挂载命名空间内的最终记账路径。目标快照会冻结
 `publish_protocol: incomplete_rename_v2` 与 `remote_root`。旧 catalog 或快照中可以继续保留
-`remote_workspace_root`，但该协议不会读取或写入它。
+`remote_workspace_root`，但该协议不会读取或写入对应远端路径。
 
 远端叶目录固定按以下顺序发布：
 

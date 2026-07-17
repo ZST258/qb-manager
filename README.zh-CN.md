@@ -57,7 +57,8 @@ detach 前，qb-manager 会冻结源身份并校验选定的外部 workspace。d
 `<番号>.incomplete` 目录；`.ignore` 会在校验期间阻止媒体扫描，随后通过同一 remote
 且带明确成功证明的服务端目录改名发布完整目录。qb-manager 会先持久化原生发布证明，
 再删除 guard 完成激活。恢复同时绑定 job claim、完成 marker 与发布证明；无法确定结果的
-改名会进入人工复核，自动重试绝不会激活它。
+改名会进入人工复核，自动重试绝不会激活它。新事务不会读取或写入远端 workspace；
+`remote_workspace_root` 仅作为旧 catalog 与 job 快照的兼容元数据保留。
 
 需要特别留意的破坏性配置：
 
@@ -142,8 +143,7 @@ qb lib add local local-backup --path /srv/media/backup \
   --workspace /srv/media/.qb-manager-archive/local-backup --name "本地备用库"
 qb lib add rclone cloud-backup --mount /srv/rclone/backup \
   --remote 'backup:Media' --workspace /var/lib/qb-manager/archive/cloud-backup \
-  --remote-workspace 'backup:qb-manager-archive/cloud-backup' \
-  --rclone-config /etc/rclone/rclone.conf --name "云端备用库"
+  --rclone-config /etc/qb-manager/rclone/rclone.conf --name "云端备用库"
 qb lib list
 
 # 切换全局目标；保留已有的单任务指定。

@@ -27,8 +27,9 @@ libraries:
     # Local transforms never run inside the mount or media library.
     workspace_root: /var/lib/qb-manager/archive/cloud-main
     # New jobs upload to <media-code>.incomplete beside the final directory. The legacy
-    # remote_workspace_root key is accepted only to recover old job snapshots.
-    rclone_config: /etc/rclone/rclone.conf
+    # remote_workspace_root key may remain for catalog/snapshot compatibility, but new
+    # transactions never read from or write to that remote path.
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     # Enable both only after the mount, remote, and credentials pass `qb lib check`.
     enabled: false

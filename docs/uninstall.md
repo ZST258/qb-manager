@@ -53,8 +53,9 @@ The following remain untouched and are listed in the report:
 - `/etc/qb-manager`, `/var/lib/qb-manager`, `/var/log/qb-manager`, and
   `/var/backups/qb-manager`;
 - the `qb-manager` user and group;
-- every media library, qBittorrent download, external local/remote archive workspace, rclone
-  mount/remote, qBittorrent installation, Docker service, and container.
+- every media library, qBittorrent download, external local archive workspace, legacy remote
+  workspace/staging path, rclone mount/remote, qBittorrent installation, Docker service, and
+  container.
 
 ## Purge internal data
 
