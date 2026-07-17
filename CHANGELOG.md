@@ -5,6 +5,31 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0-rc.2] - 2026-07-18
+
+### Changed
+
+- Rclone archives now finish all cleanup, Faststart, naming, and verification in the local
+  workspace, upload directly to a job-owned `<media-code>.incomplete` directory guarded by
+  `.ignore`, and publish with a same-remote server-side directory rename. New jobs no longer use a
+  separate remote workspace or copy a partial payload into the final media name.
+- Directory publication now requires rclone's structured native-DirMove success evidence and a
+  retained job-bound publish-proof marker. A file-move fallback, missing success evidence, or an
+  ambiguous final/incomplete result is parked as `needs_attention` and can never be activated by an
+  automatic retry.
+- The deprecated `remote_workspace_root` catalog field remains readable for recovery compatibility
+  but is no longer required or used by new archive jobs. Library indexes, search, duplicate checks,
+  and Telegram read views exclude `.incomplete` entries.
+
+### Fixed
+
+- Telegram search and paginated list cards now label their context and separate it from the first
+  result, so a query or library name cannot be mistaken for a result row.
+- Stable container tag promotion derives the major and minor aliases from the verified release tag
+  instead of advancing stale 1.x aliases.
+- The terminal dashboard now uses Ratatui 0.30/Crossterm 0.29, removing the unmaintained `paste`
+  dependency and the affected older `lru` release from the locked graph while retaining MSRV 1.88.
+
 ## [2.0.0-rc.1] - 2026-07-17
 
 ### Added

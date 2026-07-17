@@ -9,7 +9,7 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-当前源码版本为 `2.0.0-rc.1`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
+当前源码版本为 `2.0.0-rc.2`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
 catalog v1 离线迁移到 v2，才能用此二进制启动服务。
 
 ## 系统总览
@@ -53,9 +53,11 @@ detach 前，qb-manager 会冻结源身份并校验选定的外部 workspace。d
 ```
 
 本地发布使用 Linux 原子、不覆盖的 rename，所以 workspace 与媒体库根必须在同一
-文件系统。rclone 先从本地 workspace 上传到与媒资目录不重叠的
-`remote_workspace_root`，验证后才发布并写最终完成 marker。云端最终 copy 不保证
-原子性，恢复必须依赖 job marker。
+文件系统。rclone 将已验证的本地 payload 直接上传到同级的
+`<番号>.incomplete` 目录；`.ignore` 会在校验期间阻止媒体扫描，随后通过同一 remote
+且带明确成功证明的服务端目录改名发布完整目录。qb-manager 会先持久化原生发布证明，
+再删除 guard 完成激活。恢复同时绑定 job claim、完成 marker 与发布证明；无法确定结果的
+改名会进入人工复核，自动重试绝不会激活它。
 
 需要特别留意的破坏性配置：
 

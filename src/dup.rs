@@ -11,7 +11,9 @@ use tracing::{debug, info, warn};
 
 use crate::code::{extract_code_with_strip, extract_normalized_code_with_strip, normalize_code};
 use crate::config::Config;
-use crate::library::LibraryCatalog;
+use crate::library::{
+    is_incomplete_archive_name, path_has_incomplete_archive_component, LibraryCatalog,
+};
 use crate::qb::Torrent;
 use crate::state::StateStore;
 
@@ -296,7 +298,7 @@ pub fn build_library_index(cfg: &Config) -> LibraryIndex {
     };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || is_incomplete_archive_name(&name) {
             continue;
         }
         if let Some(code) = extract_normalized_code_with_strip(&name, strip) {
@@ -330,7 +332,9 @@ pub fn build_cached_library_index(
             .get(&library.id)
             .is_none_or(|status| status.health_state == "offline" || status.index_state != "fresh");
         for entry in state.list_library_index(&library.id)? {
-            if entry.normalized_code.is_empty() {
+            if entry.normalized_code.is_empty()
+                || cached_entry_is_incomplete(&entry.name, &entry.relative_path)
+            {
                 continue;
             }
             index
@@ -392,7 +396,9 @@ pub fn build_targeted_cached_library_index(
         let Some(library) = enabled.get(&entry.library_id) else {
             continue;
         };
-        if entry.normalized_code.is_empty() {
+        if entry.normalized_code.is_empty()
+            || cached_entry_is_incomplete(&entry.name, &entry.relative_path)
+        {
             continue;
         }
         let stale = statuses
@@ -410,6 +416,11 @@ pub fn build_targeted_cached_library_index(
     }
     index.incomplete_libraries.sort_unstable();
     Ok(index)
+}
+
+fn cached_entry_is_incomplete(name: &str, relative_path: &str) -> bool {
+    is_incomplete_archive_name(name)
+        || path_has_incomplete_archive_component(Path::new(relative_path))
 }
 
 /// Index other torrents by normalized code (exclude self_hash).
@@ -703,6 +714,19 @@ mod tests {
         index.incomplete_libraries.push("cloud-main".to_string());
         assert!(!index.is_complete());
         assert_eq!(index.incomplete_libraries(), ["cloud-main"]);
+    }
+
+    #[test]
+    fn cached_unpublished_entries_are_excluded_case_insensitively() {
+        assert!(cached_entry_is_incomplete(
+            "ABC-123.InCoMpLeTe",
+            "ABC-123.InCoMpLeTe"
+        ));
+        assert!(cached_entry_is_incomplete(
+            "video.mp4",
+            "ABC-123.incomplete/video.mp4"
+        ));
+        assert!(!cached_entry_is_incomplete("ABC-123", "ABC-123"));
     }
 
     #[test]

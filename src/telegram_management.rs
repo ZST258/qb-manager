@@ -8,7 +8,10 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::dead::now_unix;
-use crate::library::{CatalogStore, LibraryCatalog, LibraryKind};
+use crate::library::{
+    is_incomplete_archive_name, path_has_incomplete_archive_component, CatalogStore,
+    LibraryCatalog, LibraryKind,
+};
 use crate::notify::{CallbackAction, Notifier};
 use crate::qb::QbClient;
 use crate::search::{
@@ -24,6 +27,13 @@ const READ_PAGE_SIZE: usize = 6;
 const READ_SESSION_TTL_SECS: i64 = 10 * 60;
 const MAX_READ_SESSIONS: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 600;
+const LIST_SECTION_DIVIDER: &str = "<code>────────────</code>";
+
+#[derive(Debug, Clone, Copy)]
+enum ListContext<'a> {
+    Keyword(&'a str),
+    Library(&'a str),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadSessionKind {
@@ -1907,6 +1917,33 @@ fn load_read_catalog(cfg: &Config) -> Result<LibraryCatalog> {
     }
 }
 
+fn append_list_section_header(
+    html: &mut String,
+    zh: bool,
+    context: Option<ListContext<'_>>,
+    notice: Option<&str>,
+) {
+    html.push_str("\n\n");
+    if let Some(context) = context {
+        let (label, value) = match context {
+            ListContext::Keyword(value) => (l(zh, "Keyword", "关键词"), value),
+            ListContext::Library(value) => (l(zh, "Library", "媒体库"), value),
+        };
+        html.push_str("<b>");
+        html.push_str(label);
+        html.push_str(if zh { "：</b>" } else { ":</b> " });
+        html.push_str("<code>");
+        html.push_str(&escape_bounded(value, 180));
+        html.push_str("</code>\n");
+    }
+    if let Some(notice) = notice {
+        html.push_str("<i>");
+        html.push_str(&escape_bounded(notice, 500));
+        html.push_str("</i>\n");
+    }
+    html.push_str(LIST_SECTION_DIVIDER);
+}
+
 async fn send_find_help(
     cfg: &Config,
     notifier: &Notifier,
@@ -2052,25 +2089,24 @@ async fn send_find(
         SearchSource::Qb => "QB",
     };
     let mut html = format!(
-        "<b>QB / {}</b>\n<code>● {} · {} {} · {}/{}</code>\n\n<b>{}</b>",
+        "<b>QB / {}</b>\n<code>● {} · {} {} · {}/{}</code>",
         l(zh, "FIND", "搜索"),
         source_label,
         total,
         l(zh, "RESULTS", "条结果"),
         page + 1,
         page_count,
-        escape_bounded(&request.query, 180),
     );
-    if truncated_results {
-        html.push_str(&format!(
-            "\n<i>{}</i>",
-            l(
-                zh,
-                "Only the first 600 results are shown; narrow the query for more precision.",
-                "仅显示前 600 条结果，请缩小查询范围。",
-            )
-        ));
-    }
+    append_list_section_header(
+        &mut html,
+        zh,
+        Some(ListContext::Keyword(&request.query)),
+        truncated_results.then_some(l(
+            zh,
+            "Only the first 600 results are shown; narrow the query for more precision.",
+            "仅显示前 600 条结果，请缩小查询范围。",
+        )),
+    );
     let mut rows = Vec::new();
     if hits.is_empty() {
         html.push_str(&format!(
@@ -2202,6 +2238,7 @@ async fn send_libraries(
         page + 1,
         page_count,
     );
+    append_list_section_header(&mut html, zh, None, None);
     let mut rows = Vec::new();
     if catalog.libraries.is_empty() {
         html.push_str(&format!(
@@ -2405,7 +2442,11 @@ async fn send_library_contents(
     let Some(library) = catalog.find(library_id) else {
         return send_library_missing(cfg, notifier, chat_id, message_id, library_id).await;
     };
-    let entries = state.list_library_index(library_id)?;
+    let entries = state
+        .list_library_index(library_id)?
+        .into_iter()
+        .filter(|entry| library_entry_is_published(&entry.name, &entry.relative_path))
+        .collect::<Vec<_>>();
     let status = state.library_snapshot_status(library_id)?;
     let (page, page_count, start, end) = page_bounds(entries.len(), page, READ_PAGE_SIZE);
     let zh = is_zh(cfg);
@@ -2413,7 +2454,7 @@ async fn send_library_contents(
         .as_ref()
         .map_or("missing", |status| status.index_state.as_str());
     let mut html = format!(
-        "<b>QB / {}</b>\n<code>● {} · {} {} · {} · {}/{}</code>\n\n<b>{}</b>",
+        "<b>QB / {}</b>\n<code>● {} · {} {} · {} · {}/{}</code>",
         l(zh, "LIBRARY CONTENTS", "媒体库内容"),
         escape_bounded(&library.id, 70),
         entries.len(),
@@ -2421,7 +2462,12 @@ async fn send_library_contents(
         escape_bounded(index_state, 50),
         page + 1,
         page_count,
-        escape_bounded(&library.name, 120),
+    );
+    append_list_section_header(
+        &mut html,
+        zh,
+        Some(ListContext::Library(&library.name)),
+        None,
     );
     if entries.is_empty() {
         html.push_str(&format!(
@@ -2484,6 +2530,11 @@ async fn send_library_contents(
         Some(json!({"inline_keyboard":rows})),
     )
     .await
+}
+
+fn library_entry_is_published(name: &str, relative_path: &str) -> bool {
+    !is_incomplete_archive_name(name)
+        && !path_has_incomplete_archive_component(Path::new(relative_path))
 }
 
 fn safe_relative_path(value: &str) -> bool {
@@ -2690,7 +2741,7 @@ async fn send_list(
     let (page, page_count, start, end) = page_bounds(torrents.len(), page, PAGE_SIZE);
     let zh = is_zh(cfg);
     let mut html = format!(
-        "<b>QB / {}</b>\n<code>● {} {} · {} {} · {}/{}</code>\n",
+        "<b>QB / {}</b>\n<code>● {} {} · {} {} · {}/{}</code>",
         l(zh, "TORRENTS", "任务列表"),
         torrents.len(),
         if zh { "受管" } else { "MANAGED" },
@@ -2699,11 +2750,12 @@ async fn send_list(
         page + 1,
         page_count,
     );
+    append_list_section_header(&mut html, zh, None, None);
     let mut rows = Vec::new();
     for torrent in &torrents[start..end] {
         let short = crate::qb::short_hash(&torrent.hash);
         html.push_str(&format!(
-            "\n<b>{}</b>\n<code>{}  {:>5.1}%  {}</code>\n",
+            "\n\n<b>{}</b>\n<code>{}  {:>5.1}%  {}</code>",
             escape(&truncate(&torrent.name, 42)),
             progress_bar(torrent.progress),
             torrent.progress * 100.0,
@@ -3226,7 +3278,7 @@ mod tests {
 
     #[test]
     fn opaque_read_callbacks_are_short_and_strictly_parsed() {
-        let token = "0123456789abcdef";
+        let token = "0123456789abcdef"; // gitleaks:allow
         let find = find_callback(token, SearchSource::Library, usize::MAX);
         assert!(find.len() <= 64);
         assert_eq!(
@@ -3307,6 +3359,89 @@ mod tests {
         assert!(!may_reveal_paths(true, TorrentRole::Admin, 42, -100, 42));
         assert!(!may_reveal_paths(false, TorrentRole::Reader, 42, 42, 42));
         assert!(may_reveal_paths(false, TorrentRole::Admin, 42, 42, 42));
+    }
+
+    #[test]
+    fn list_section_header_localizes_context_and_escapes_values() {
+        let mut english = "<header>".to_string();
+        append_list_section_header(
+            &mut english,
+            false,
+            Some(ListContext::Keyword("A&B <query>")),
+            Some("Only the first page is shown."),
+        );
+        assert_eq!(
+            english,
+            "<header>\n\n<b>Keyword:</b> <code>A&amp;B &lt;query&gt;</code>\n<i>Only the first page is shown.</i>\n<code>────────────</code>"
+        );
+
+        let mut chinese = "<header>".to_string();
+        append_list_section_header(
+            &mut chinese,
+            true,
+            Some(ListContext::Library("媒体库<&")),
+            None,
+        );
+        assert_eq!(
+            chinese,
+            "<header>\n\n<b>媒体库：</b><code>媒体库&lt;&amp;</code>\n<code>────────────</code>"
+        );
+    }
+
+    #[test]
+    fn keyword_context_is_distinct_when_query_matches_the_first_result() {
+        let hit = SearchHit {
+            source: "library",
+            code: Some("SSIS-669".to_string()),
+            name: "SSIS-669".to_string(),
+            path: None,
+            hash: None,
+            library_id: Some("local-main".to_string()),
+            library_kind: Some("local".to_string()),
+            stale: false,
+        };
+        let mut html = "<header>".to_string();
+        append_list_section_header(
+            &mut html,
+            true,
+            Some(ListContext::Keyword("SSIS-669")),
+            None,
+        );
+        html.push_str(&render_search_hit(&hit, false, true));
+
+        let context = html.find("<b>关键词：</b><code>SSIS-669</code>").unwrap();
+        let divider = html.find(LIST_SECTION_DIVIDER).unwrap();
+        let result = html.find("<b>SSIS-669</b>").unwrap();
+        assert!(context < divider && divider < result);
+        assert_eq!(html.matches(LIST_SECTION_DIVIDER).count(), 1);
+    }
+
+    #[test]
+    fn empty_and_paginated_list_sections_keep_one_divider() {
+        for (total, requested) in [(0, 0), (1, 0), (7, 0), (7, 1), (20, usize::MAX)] {
+            let (page, page_count, _, _) = page_bounds(total, requested, READ_PAGE_SIZE);
+            let mut html = format!("<header>{}/{}", page + 1, page_count);
+            append_list_section_header(&mut html, false, None, None);
+            if total == 0 {
+                html.push_str("\n\n<i>No entries.</i>");
+            } else {
+                html.push_str("\n\n<b>Entry</b>");
+            }
+            assert_eq!(html.matches(LIST_SECTION_DIVIDER).count(), 1);
+        }
+    }
+
+    #[test]
+    fn telegram_library_contents_hide_stale_incomplete_cache_entries() {
+        assert!(!library_entry_is_published(
+            "SSIS-669.InCoMpLeTe",
+            "SSIS-669.InCoMpLeTe"
+        ));
+        assert!(!library_entry_is_published(
+            "video.mp4",
+            "SSIS-669.incomplete/video.mp4"
+        ));
+        assert!(library_entry_is_published("SSIS-669", "SSIS-669"));
     }
 
     #[test]

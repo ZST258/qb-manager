@@ -1591,7 +1591,7 @@ rules: {}
     fn webhook_requires_https_private_listener_and_a_strong_file_secret() {
         let root = tempfile::tempdir().unwrap();
         let secret = root.path().join("webhook-secret");
-        std::fs::write(&secret, "0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::write(&secret, "0123456789abcdef0123456789abcdef\n").unwrap(); // gitleaks:allow
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -102,8 +102,8 @@ Archive failures keep the current safe phase and persist `last_error`, `attempts
 eligibility; attempts continue without a limit at 1,800-second eligibility intervals. Actual
 recovery runs only at startup or a maintenance pass, so the default 300-second poll and a long
 backoff can delay it further. The single worker advances one ready phase at a time. Archive jobs do
-not enter `dead_letter`. `needs_attention` is a
-quarantined compatibility state from pre-release builds that lost their execution phase and is
+not enter `dead_letter`. `needs_attention` is a quarantined compatibility state for records that
+cannot be resumed safely, including an uncommitted legacy `copy_marker_v1` rclone publish. It is
 never resumed automatically. A library-wait health event before detach keeps the torrent in qB and
 is checked again on later maintenance passes.
 
@@ -177,42 +177,79 @@ device, inode, nanosecond mtime/ctime, mode, path, and length. Copy completion r
 and published modes have special bits removed. During `cleaning`, only entries whose full identity
 still matches are eligible for deletion; a replaced, new, or changed entry stops recovery.
 
-For a layout-v2 rclone job, SQLite `staging` is the external local workspace payload and
-`destination` is a bookkeeping path in the mount namespace. The JSON target snapshot freezes
-`remote_root` and the non-overlapping `remote_workspace_root`; the backend derives a remote job path
-below the latter. A matching
-`.qb-manager-complete.json` binds that staging tree to the job and the planner-recorded digest,
-count, and byte total; it does not contain the original path list. The final path first receives
-`.qb-manager-claim.json`; payload is copied only under that exact claim, and the final
-`.qb-manager-complete.json` is written last as the commit mutation. Unlike a local transaction,
-remote staging and final payloads normally coexist during this copy.
+For a new layout-v2 rclone job, SQLite `staging` is always the external **local** workspace payload;
+`destination` is the final bookkeeping path in the FUSE mount namespace. The target snapshot
+freezes `publish_protocol: incomplete_rename_v2` and `remote_root`. The legacy
+`remote_workspace_root` field may remain in an old catalog or snapshot, but this protocol never
+reads or writes it.
 
-Do not delete a local workspace, partial remote staging tree, claim marker, or completion marker
-while the service is running. After mount/remote recovery, restart normally: the job repairs and
-rechecks its staging tree, then resumes a partial final only when the hidden claim belongs to that
-exact job. A final path without a matching claim is deliberately ambiguous and requires operator
-review; qb-manager never adopts or purges it.
+The remote leaf is published with this fixed sequence:
 
-Verification degrades with the available evidence:
+1. The final `<media-code>` leaf must not exist. qb-manager creates its sibling
+   `<media-code>.incomplete`, with a job-bound `.qb-manager-claim.json`, then installs `.ignore`
+   before uploading any media.
+2. rclone uploads the already optimized local payload into the owned incomplete directory.
+   qb-manager performs a size-only path check, verifies aggregate file count/bytes, and writes the
+   matching `.qb-manager-complete.json` only after those checks pass.
+3. After rechecking the claim, completion marker, `.ignore`, destination absence, uniqueness, and
+   backend directory-move capability, rclone attempts one same-remote directory rename with JSON
+   logging. qb-manager accepts it only when the process exits successfully, reports the exact native
+   server-side directory-move success event, reports no file-move fallback, and leaves exactly one
+   final directory. It then writes and rereads `.qb-manager-publish.json` as the durable proof that
+   this job observed a native publish. There is no accepted copy-or-merge fallback.
+4. The renamed final tree still contains `.ignore`. qb-manager verifies its claim, completion and
+   publish-proof markers, aggregate values, and local payload when available, then removes
+   `.ignore`. Only this activation authorizes the archive state to commit and the original source
+   to be cleaned. All three qb-manager markers remain as durable recovery evidence.
 
-- while the optimized local workspace exists, rclone compares its relative paths/sizes with remote
-  staging and final, then qb-manager checks count/total bytes independently;
-- if the local workspace is missing but remote staging remains, markers and aggregate values bind
-  the job, and staging can be compared path-for-path with final, but neither tree can be compared
-  back to the original manifest path list;
-- if local and remote workspaces are both missing, only matching final claim/completion markers and
-  final count/total bytes remain.
+Library indexing, search, duplicate detection, and Telegram media lists ignore a case-insensitive
+terminal `.incomplete` suffix. That visibility filter and `.ignore` are containment layers, not
+permission to accept an ambiguous transaction. Do not manually delete the local workspace,
+incomplete/final directory, `.ignore`, claim, completion marker, or publish proof while the service
+is running.
 
-Original-source cleanup requires matching final markers, a successful local-workspace-to-final
-path/size check, matching aggregates, and the separately frozen original-source identity. The
-recorded payload SHA-256 is the planner's canonical path/length digest; it is not recomputed from
-remote contents. A separate cleanup SHA-256 binds captured source identities, and neither digest
-hashes media bytes. The low-I/O default does not detect same-length content corruption. Empty
-directories and filesystem metadata are outside the cloud payload manifest. If the remote is
-delayed, offline, or differs from the available proof, preserving current payload/evidence is the
-expected safe result. After logical commit, a failed best-effort staging purge leaves a hidden
-duplicate and logs its deterministic path. Stop the service and verify the final markers before
-removing that staging path manually; the valid final archive does not depend on this cleanup.
+With the service stopped, compare remote state with the persisted job and apply this recovery
+matrix:
+
+- **Incomplete only:** its claim must match the exact job. If the local workspace exists, restart
+  may idempotently upload and recheck it. If the workspace is gone, a matching completion marker
+  and matching aggregates are required before publication can continue. A missing claim, or a
+  missing workspace before the incomplete tree was sealed, stops recovery.
+- **Final only, current protocol:** matching claim/completion/publish-proof markers and aggregates
+  are required. A surviving local workspace is checked against final. If `.ignore` remains after a
+  proven native rename, restart repeats final verification and activation; if it is already absent,
+  activation is idempotently treated as complete. A missing publish proof can mean the process
+  crashed after rename or rclone used a file-move fallback, so the job is parked as
+  `needs_attention` and automatic retry never activates it.
+- **Both final and incomplete, duplicate directory names, or conflicting ownership:** recovery
+  stops without merging, overwriting, or deleting either tree. A final path without the exact
+  markers is never adopted.
+- **Neither path where the durable phase requires one:** recovery stops and preserves the database
+  and any local evidence for operator review.
+
+Verification strength still depends on available evidence. While the optimized local workspace
+exists, its relative paths/sizes are compared with incomplete and then final, with an independent
+file-count/byte check. Once it is missing, the compact claim/completion markers and aggregate values
+can bind a sealed incomplete tree; a final tree additionally requires its native-publish proof. The
+original path list cannot be reconstructed from these markers. The recorded payload SHA-256 is the
+planner's canonical path/length digest; it is not
+recomputed from remote media. A separate cleanup SHA-256 binds captured original-source identities,
+and neither digest hashes media bytes. The low-I/O default cannot detect same-length content
+corruption; empty directories and filesystem metadata are outside the cloud payload manifest.
+Remote delay, outage, mismatch, or unsupported server-side rename must preserve all evidence and
+fail closed.
+
+Snapshots without `publish_protocol` are interpreted as legacy `copy_marker_v1`. A still-attached
+`planned` job can be safely replanned to `incomplete_rename_v2`. An uncommitted legacy job that has
+crossed detach is parked as `needs_attention` before any old copy-into-final operation can resume;
+inspect its recorded local workspace, legacy remote workspace, and final path manually. An already
+committed legacy final can still be revalidated, but a leftover legacy remote staging tree is not
+used by new publishing and must not be removed until its ownership and final markers are reviewed.
+Legacy `copy_marker_v1` finals predate `.qb-manager-publish.json`; only a job whose immutable
+snapshot explicitly records that legacy protocol may use the legacy verify-only rule.
+The remote marker schema entered the published codebase at version `3`; no qb-manager release wrote
+a version-`2` remote marker. Unknown or structurally different marker versions are never upgraded or
+adopted implicitly.
 
 To end automatic recovery and take permanent manual ownership without changing qB or any path:
 
@@ -226,10 +263,10 @@ state change, so it loses safely if a worker has already crossed into `detaching
 have crossed the destination commit boundary and must retain their verification/cleanup duties.
 Other terminal or compatibility states are also not cancellable. The command prints every
 recorded path and changes no qB or filesystem data. After cancelling `detached` or `optimized`, the
-operator owns any partially cleaned/remuxed source and any staging path; qb-manager will not
-reconcile them automatically. `cancelled` is a terminal state, not a pause: there is currently no
-archive-job resume/retry CLI, and normal scans do not restart that archive record, including a
-cancelled `planned` job for the same hash.
+operator owns any partially cleaned/remuxed source, local workspace, and remote incomplete path;
+qb-manager will not reconcile them automatically. `cancelled` is a terminal state, not a pause:
+there is currently no archive-job resume/retry CLI, and normal scans do not restart that archive
+record, including a cancelled `planned` job for the same hash.
 
 ## Library catalog failure
 
@@ -275,5 +312,6 @@ pruned after 30 days. Re-open live qB state and request a new review if needed.
 
 Do not delete a damaged database while archive paths are in flight. Stop the service, copy the
 database plus `-wal` and `-shm`, and use SQLite recovery tooling on the copy. A fresh database loses
-the fixed transaction paths, library assignments, remote staging keys, and verification records;
-it therefore cannot safely infer old archive intent.
+the fixed transaction paths, library assignments, publish protocol, incomplete/final ownership
+evidence, legacy remote staging keys, and verification records; it therefore cannot safely infer
+old archive intent.

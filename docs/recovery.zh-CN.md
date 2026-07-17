@@ -89,9 +89,9 @@ planned -> detaching -> detached -> optimized -> committed -> cleaning -> comple
 归档失败会保留当前安全阶段，并持久化 `last_error`、`attempts` 和 `next_attempt`。30、60、
 120、240、480、960、1,800 秒延迟设置的是**最早**重试资格，之后以 1,800 秒资格间隔无限
 继续。真正恢复只在启动或维护轮次执行，因此默认 300 秒轮询和退避还会继续推迟；单 worker
-每次只推进一个 ready phase。归档任务不会进入 `dead_letter`。`needs_attention` 仅用于隔离早期预发布版本中已经
-丢失执行阶段的兼容任务，系统绝不会自动恢复它。detach 前出现媒体库等待健康事件时，
-torrent 会留在 qB，并在后续维护轮次再次检查。
+每次只推进一个 ready phase。归档任务不会进入 `dead_letter`。`needs_attention` 用于隔离
+无法安全恢复的兼容记录，包括尚未提交的旧 `copy_marker_v1` rclone 发布；系统绝不会自动
+恢复它。detach 前出现媒体库等待健康事件时，torrent 会留在 qB，并在后续维护轮次再次检查。
 
 2.x 绝不会自动执行 `runtime.job_dir` 下的旧 JSON archive journal，无论 qB 是否存在或
 安全模式为何。它们只计入 `legacy_needs_attention`，并让 `status --json` 的 `quiescent`
@@ -148,35 +148,64 @@ layout-v2 本地 job 目录为 `<workspace_root>/<job-id>`，payload 是其 `pay
 绑定 device、inode、纳秒 mtime/ctime、mode、路径和长度；复制完成后会再次校验，发布的 mode 会清除
 特殊位。`cleaning` 只能删除全身份仍匹配的条目；被替换、新增或变更条目会停止恢复。
 
-layout-v2 rclone 任务在 SQLite 中的 `staging` 是外部本地 workspace payload，`destination`
-是挂载命名空间中的记账路径。JSON 目标快照固定 `remote_root` 和不重叠的
-`remote_workspace_root`，后端会在后者之下确定性派生 job 路径。暂存树内匹配的
-`.qb-manager-complete.json` 会把暂存树绑定到 job 及规划器记录的 digest、文件数和总字节；
-它不包含原始路径列表。最终路径会先写入 `.qb-manager-claim.json`；只有该 claim 精确匹配
-才复制载荷，最终 `.qb-manager-complete.json` 是最后写入的提交动作。与本地事务不同，远端
-复制期间 staging 与最终载荷正常情况下会同时存在。
+对于新的 layout-v2 rclone 任务，SQLite 中的 `staging` 始终是外部**本地** workspace
+payload；`destination` 是 FUSE 挂载命名空间内的最终记账路径。目标快照会冻结
+`publish_protocol: incomplete_rename_v2` 与 `remote_root`。旧 catalog 或快照中可以继续保留
+`remote_workspace_root`，但该协议不会读取或写入它。
 
-服务运行时不要删除本地 workspace、部分远端暂存树、认领标记或完成标记。挂载/remote
-恢复后正常重启：任务会修复并重新校验暂存树；只有隐藏认领属于完全相同的任务时才会续传
-部分最终目标。最终路径没有匹配认领时属于刻意保留的歧义，必须人工检查；qb-manager
-不会接管或清除它。
+远端叶目录固定按以下顺序发布：
 
-验证会随可用证据退化：
+1. 最终 `<番号>` 叶目录必须不存在。qb-manager 创建同级 `<番号>.incomplete`，写入绑定 job
+   的 `.qb-manager-claim.json`，并在上传任何媒体前放置 `.ignore`。
+2. rclone 把已经在本地优化完成的 payload 上传到自有 incomplete 目录。qb-manager 进行
+   size-only 路径校验，核对聚合文件数/字节；全部通过后才写入匹配的
+   `.qb-manager-complete.json`。
+3. 再次核验 claim、completion marker、`.ignore`、最终目标不存在、名称唯一和后端目录移动
+   能力后，rclone 通过 JSON 日志尝试一次同 remote 目录改名。只有进程成功退出、日志明确
+   报告原生服务端目录移动成功、没有逐文件 fallback，且远端只留下 final 时才接受；随后写入
+   并回读 `.qb-manager-publish.json`，持久证明该 job 观察到了原生发布。任何复制或合并
+   fallback 都不会被接受。
+4. 改名后的 final 树仍带 `.ignore`。qb-manager 再次校验 claim、completion、发布证明、
+   聚合值以及仍可用的本地 payload，随后删除 `.ignore`。只有该 activation 才允许归档状态
+   进入 committed 并清理原源；三个 qb-manager 标记都会留在 final 中作为持久恢复证据。
 
-- 优化后本地 workspace 仍存在时，rclone 会把其相对路径/大小与远端 staging/最终位置比较，
-  qb-manager 再独立核对文件数/总字节；
-- 本地 workspace 缺失但远端 staging 还在时，标记和聚合值会绑定 job，暂存也能与最终位置
-  逐路径比较，但两棵树都不能重新与原始清单路径列表对照；
-- 本地与远端 workspace 都缺失时，只剩匹配的最终 claim/completion marker 与最终文件数/总字节。
+媒体库索引、搜索、重复检测和 Telegram 媒体列表都会忽略大小写不敏感、位于名称末尾的
+`.incomplete`。该可见性过滤与 `.ignore` 都只是隔离层，不代表可以接受有歧义的事务。服务
+运行时不要人工删除本地 workspace、incomplete/final 目录、`.ignore`、claim、completion
+marker 或发布证明。
 
-原源清理要求最终标记匹配、本地 workspace 到最终位置的路径/大小检查成功、聚合值一致，
-且独立冻结的原源身份仍匹配。载荷 SHA-256 是规划器记录的规范化路径/长度 digest，不会根据
-远端内容重新计算；另一个清理 SHA-256 绑定捕获的源身份，二者都不哈希媒体字节。低 IO 默认
-无法发现长度相同的内容
-损坏，空目录和文件系统元数据也不在云端载荷清单范围内。remote 延迟、离线或不符合现有
-证明时，保留当前载荷/证据正是预期结果。逻辑提交后，best-effort 暂存 purge 失败只会留下
-隐藏副本并记录其确定性路径。停止服务、确认最终标记后可人工删除该暂存路径；有效最终归档
-不依赖这次清理。
+保持服务停止，对照持久化 job 与 remote 状态，按以下矩阵恢复：
+
+- **只有 incomplete：**claim 必须精确匹配该 job。本地 workspace 仍在时，重启可幂等续传
+  并重新校验；workspace 已不存在时，必须有匹配 completion marker 和聚合值，才可继续发布。
+  claim 缺失，或 incomplete 尚未封存而本地 workspace 已缺失时停止恢复。
+- **只有 final（当前协议）：**必须有匹配的 claim/completion/publish-proof marker 与聚合值；
+  仍在的本地 workspace 会与 final 对照。经证明的原生改名后 `.ignore` 仍存在时，重启会
+  重复最终校验和 activation；它已不存在时则幂等视为 activation 完成。发布证明缺失既可能
+  表示进程在改名后崩溃，也可能表示 rclone 使用了逐文件 fallback，因此任务会进入
+  `needs_attention`，自动重试绝不会激活它。
+- **final 与 incomplete 同时存在、remote 出现同名重复目录或所有权冲突：**停止恢复，不合并、
+  不覆盖，也不删除任何一棵树。没有精确匹配标记的 final 绝不会被接管。
+- **持久化阶段要求远端路径，但两者都不存在：**停止恢复，并保留数据库和全部本地证据等待
+  人工检查。
+
+验证强度仍取决于可用证据。本地优化 workspace 仍存在时，会把其相对路径/大小依次与
+incomplete、final 比较，并独立核对文件数/总字节。它一旦缺失，紧凑的 claim/completion
+marker 与聚合值仍可绑定已封存的 incomplete；final 还必须有原生发布证明，但仍无法从这些
+marker 还原原始路径列表。
+载荷 SHA-256 是规划器记录的规范化路径/长度 digest，不会根据远端媒体重新计算；另一个清理
+SHA-256 绑定捕获的原源身份，二者都不哈希媒体字节。低 IO 默认无法发现同长度内容损坏；
+空目录和文件系统元数据也不在云端载荷清单范围内。remote 延迟、离线、不一致或不支持服务端
+目录改名时，必须保留全部证据并 fail closed。
+
+快照没有 `publish_protocol` 时会按旧 `copy_marker_v1` 解释。仍附着在 qB 的 `planned` job
+可以安全重规划为 `incomplete_rename_v2`；已跨过 detach 且尚未提交的旧 job 会在任何旧式
+copy-into-final 继续前进入 `needs_attention`，需人工检查记录的本地 workspace、旧远端
+workspace 与 final 路径。已经 committed 的旧 final 仍可重新验证，但残留的旧远端 staging
+不会被新发布流程使用；核验其所有权与最终标记前不得删除。旧 `copy_marker_v1` final 早于
+`.qb-manager-publish.json`；只有不可变快照明确记录该旧协议的 job 才可使用旧式只读验证规则。
+远端 marker schema 首次进入已发布代码时就是版本 `3`；没有 qb-manager release 写过版本 `2`
+的远端 marker。未知版本或结构不同的 marker 绝不会被隐式升级或接管。
 
 若要终止自动恢复并永久人工接管，但不改变 qB 或任何路径：
 
@@ -188,9 +217,10 @@ qb jobs cancel <完整任务哈希>
 `detaching`、`committed` 或 `cleaning`，取消会安全失败。`detaching` 的结果必须先与 qB
 实时状态协调；`committed` 和 `cleaning` 已跨过目标提交边界，必须继续承担校验/清理职责。
 其它终态或兼容状态也不能取消。命令会打印所有固定路径，不修改 qB，也不删除任何文件。
-取消 `detached` 或 `optimized` 后，任何已经部分清理/重封装的源和暂存路径都由运维人员
-接管，qb-manager 不再自动协调它们。`cancelled` 是终态，不是暂停：当前没有归档 job 的
-resume/retry CLI，正常扫描也不会重启该归档记录，包括相同哈希被取消的 `planned` job。
+取消 `detached` 或 `optimized` 后，任何已经部分清理/重封装的源、本地 workspace 和远端
+incomplete 路径都由运维人员接管，qb-manager 不再自动协调它们。`cancelled` 是终态，不是
+暂停：当前没有归档 job 的 resume/retry CLI，正常扫描也不会重启该归档记录，包括相同哈希
+被取消的 `planned` job。
 
 ## 媒体库 catalog 故障
 
@@ -227,5 +257,5 @@ CAS 返回 true 后才会执行。启动时发现执行中提案会标记为 `st
 ## 数据库损坏
 
 存在进行中的归档路径时，不要删除损坏数据库。停止服务，复制数据库及 `-wal`、`-shm`
-文件，再对副本使用 SQLite 恢复工具。新数据库会丢失事务固定路径、媒体库指定、远端
-暂存 key 和校验记录，因此无法安全推断旧归档意图。
+文件，再对副本使用 SQLite 恢复工具。新数据库会丢失事务固定路径、媒体库指定、发布协议、
+incomplete/final 所有权证据、旧远端暂存 key 和校验记录，因此无法安全推断旧归档意图。

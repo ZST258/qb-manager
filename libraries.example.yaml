@@ -26,8 +26,8 @@ libraries:
     remote_root: "cloud:Media"
     # Local transforms never run inside the mount or media library.
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    # Remote upload staging must use the same remote and must not overlap remote_root.
-    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
+    # New jobs upload to <media-code>.incomplete beside the final directory. The legacy
+    # remote_workspace_root key is accepted only to recover old job snapshots.
     rclone_config: /etc/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     # Enable both only after the mount, remote, and credentials pass `qb lib check`.

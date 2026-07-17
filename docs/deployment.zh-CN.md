@@ -60,13 +60,16 @@ sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials
 sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/telegram-token
 sudoedit /etc/qb-manager/credentials/qb-api-key
 sudoedit /etc/qb-manager/credentials/telegram-token
-sudo install -m 0640 -o root -g qb-manager /path/to/rclone.conf \
+sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
   /etc/qb-manager/credentials/rclone.conf
 sudo chown root:qb-manager /etc/qb-manager/config.yaml
 sudo chmod 0640 /etc/qb-manager/config.yaml
 ```
 
 Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为轮换。
+基于 OAuth 的 rclone 配置不同于只读的 API/bot 凭据：rclone 必须能写回刷新的 access token。
+该文件应由服务用户所有且权限为 `0600`；如果允许归档的云媒体库配置文件不能由当前服务身份
+安全写入，`qb lib check` 会拒绝通过。
 
 验证前先创建外部 workspace；它们不能与任何下载或媒体库根重叠。本地库 workspace
 必须与媒体库在同一文件系统；rclone 本地 workspace 可使用私有状态存储。只授予服务用户必需权限：
@@ -122,7 +125,6 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/qb-manager/credentials/rclone.conf
     rclone_binary: /usr/bin/rclone
     # 下文检查全部通过前，不让新云库参与路由和索引。
@@ -156,9 +158,9 @@ sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-mai
 ```
 
 `lib check <id>` 可以检查指定的禁用条目。只有 `archive_enabled` 为 true 时，
-`--write-test` 才会创建并删除探针。本地探针只在 `workspace_root`，远端探针只在
-`remote_workspace_root`，绝不进入媒体树。在探针成功前保持 `enabled: false`，可防止守护进程
-选中该媒体库。启用媒体库不会自动把它设成全局目标。在考虑 `qb lib use cloud-main` 或
+`--write-test` 才会在 `remote_root` 下创建并立即删除隐藏探针；本地处理探针使用
+`workspace_root`。两项探针成功前保持 `enabled: false`，可防止守护进程选中该媒体库。
+启用媒体库不会自动把它设成全局目标。在考虑 `qb lib use cloud-main` 或
 `qb lib use cloud-main --all` 前，先用一个小任务做单独 canary 归档。
 
 Telegram 默认使用 polling，不需入站 listener。主机没有公网 HTTPS 域名和证书时应保持
@@ -234,12 +236,21 @@ codec/index worker 共享同一磁盘许可，Telegram executor 使用独立有�
 rclone phase 会延迟后续磁盘工作，但不会阻塞 qB 同步、hook 导入或 callback ACK。停机时
 worker 会完成当前 phase，且不再开始下一 phase。提高信号量不会创建跨 torrent 并行归档。
 
-rclone 事务会先在外部本地 workspace 中复制并变换源，把完整载荷上传到
-`remote_workspace_root`，再复制到 `remote_root` 下已认领的最终路径。最终化期间应预留接近
-两倍载荷大小的远端空间，此外本地源仍会保留。只有最终
-claim、载荷校验和 completion marker 全部成功后才会清除暂存，而且该清除是 best-effort；
-失败时隐藏的重复副本会一直存在，直到运维人员验证并删除。该临时双份空间要求不包含
-rclone 服务商自身的计费方式和版本历史开销。
+rclone 事务会先在外部**本地** workspace 复制、过滤、按需 Faststart 重封装并校验源。
+随后在 `remote_root` 下创建同级 `<番号>.incomplete` 目录，在任何媒体上传前先写入
+`.qb-manager-claim.json` 与 `.ignore`，上传完整本地 payload，按路径/大小校验并独立核对
+文件数/总字节，最后写入 `.qb-manager-complete.json`。发布使用同一 remote 的服务端目录
+改名得到 `<番号>`，不存在 remote-to-remote payload 复制或云端 workspace。命令使用结构化
+日志，只有明确报告原生目录移动成功且没有逐文件 fallback 时才会被接受，随后在 final 中
+持久化 `.qb-manager-publish.json`。再次校验 final 与全部标记后才删除 `.ignore` 并授权源
+清理。最终名称冲突、remote 同名重复、标记或发布证明缺失/不匹配、服务端目录移动不可用、
+fallback 或命令结果不确定时都会 fail closed，并把任务置为 `needs_attention`，绝不合并进
+媒体目录。因此远端正常只需一份 payload，不再需要旧流程的临时双份空间峰值；服务商版本
+历史和回收站计费仍需单独考虑。
+
+`qb status` 会依次显示 `rclone_incomplete_prepare`、`rclone_incomplete_upload`、
+`rclone_incomplete_verify`、`rclone_publish_rename`、`rclone_final_verify` 和
+`rclone_activate`；失败与重试也会在归档事件/错误视图保留相同 operation 名称。
 
 每轮钩子导入最多查看 1,024 个目录项、处理 256 个 `.job` 文件；每个钩子必须是不超过
 16 KiB 的 UTF-8 普通文件。qBittorrent 小型/错误响应体上限为 64 KiB，成功的任务/增量
@@ -284,13 +295,14 @@ mkdir -p deploy/state deploy/credentials
 chmod 700 deploy/state deploy/credentials
 cp config.example.yaml deploy/config.yaml
 cp libraries.example.yaml deploy/state/libraries.yaml
-# 把 rclone.conf 和其它凭据复制进 deploy/credentials，权限设为 0600。
+# 把 API/bot/webhook secret 复制进 deploy/credentials，权限设为 0600。
+# 把 rclone.conf 复制为 deploy/rclone.conf，由服务 UID 所有，权限设为 0600。
 ```
 
 在 `deploy/.env` 中把 `QB_MANAGER_UID`/`QB_MANAGER_GID` 设为宿主机上
-`deploy/state`、`deploy/credentials`、下载 bind 和本地媒体 bind 的所有者；也可以把
-这些路径全部 chown 给 Compose 默认的 `10001:10001`。由其它 UID 拥有的 `0700` 目录会
-直接阻止启动。
+`deploy/state`、`deploy/credentials`、`deploy/rclone.conf`、下载 bind 和本地媒体 bind 的
+所有者；也可以把这些路径全部 chown 给 Compose 默认的 `10001:10001`。由其它 UID 拥有的
+`0700` 目录会直接阻止启动。
 
 Compose 文件中的 RC tag 只是复核默认值。生产必须先验证 Release manifest，再在
 `deploy/.env` 固定不可变镜像引用；不得部署浮动 tag：
@@ -334,16 +346,17 @@ active_library: local-main
 # cloud-main mount_path: /media/cloud
 # cloud-main remote_root: cloud:Media
 # cloud-main workspace_root: 使用 /media/cloud 之外的私有可写 bind
-# cloud-main remote_workspace_root: cloud:qb-manager-archive/cloud-main
-# cloud-main rclone_config: /run/credentials/rclone.conf
+# cloud-main rclone_config: /var/lib/qb-manager/rclone.conf
 # 挂载、配置和写入检查通过前，保持 cloud-main enabled/archive_enabled 为 false。
 ```
 
 Compose 示例把公共 `/srv/media` 文件系统读写挂载到 `/media`，避免本地 workspace 到最终目标的
 rename 跨越两个 bind-mount ID；该父路径下只应放预期媒体库和 workspace。它将宿主机
 `/srv/rclone/cloud` 以只读和
-`rslave` 传播导入；凭据目录也只读。它不会授予 `/dev/fuse`、`CAP_SYS_ADMIN` 或 mount
-权限。先启动并验证宿主机 rclone mount；使用 `findmnt -o TARGET,FSTYPE,PROPAGATION
+`rslave` 传播导入；API/bot/webhook 凭据也保持只读。OAuth rclone 配置则单独可写绑定到
+`/var/lib/qb-manager/rclone.conf`；宿主机文件必须由 `QB_MANAGER_UID`/`QB_MANAGER_GID`
+所有且权限为 `0600`，才能持久保存刷新 token。容器不会获得 `/dev/fuse`、`CAP_SYS_ADMIN`
+或 mount 权限。先启动并验证宿主机 rclone mount；使用 `findmnt -o TARGET,FSTYPE,PROPAGATION
 /srv/rclone/cloud` 确认它是 `fuse.rclone`，重新挂载后仍对容器可见。如果宿主机父挂载是
 private，请在启动 Compose 前为父挂载正确配置传播。
 
@@ -354,7 +367,7 @@ docker network create qbittorrent
 ```
 
 两个容器都加入该网络。把 `QB_MANAGER_UID`、`QB_MANAGER_GID` 设为能够访问两处 bind
-和读取 `rclone.conf` 的身份。Compose 不覆盖时，镜像默认 UID/GID 为 `10001`。镜像已
+并拥有可写 `rclone.conf` 的身份。Compose 不覆盖时，镜像默认 UID/GID 为 `10001`。镜像已
 包含 rclone CLI；FUSE 挂载仍由宿主机负责。
 
 启动常驻守护进程前，通过一次性容器执行相同的分阶段云库启用流程：
@@ -430,16 +443,17 @@ findmnt -o TARGET,SOURCE,FSTYPE,MAJ:MIN /srv/rclone/cloud
 commit 与 ELF target；可用 `gh` 验证证明：
 
 ```bash
-sha256sum -c qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-gh attestation verify qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
+sha256sum -c qb-manager-2.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-2.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz \
   --repo OWNER/qb-manager
 ```
 
 1.x 到 2.x 首先要求旧二进制报告 observe 且 `quiescent=true`。只停止 qb-manager，对 SQLite
 checkpoint/integrity-check，并备份数据库、config、catalog、runtime settings、unit、链接和权限。
 创建空外部本地 workspace。以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`：
-每个允许归档的库提供本地 workspace，每个允许归档的 rclone 库提供不重叠 remote workspace。
-无法创建安全 workspace 的只浏览/索引 remote 使用 `--disable-archive`。只有 catalog v2 已持久化后，
+每个允许归档的库只需提供本地 workspace。只浏览/索引 remote 使用 `--disable-archive`。
+`--remote-workspace` 仅作为旧迁移自动化的可选兼容元数据保留；新的
+`incomplete_rename_v2` 任务会忽略它。只有 catalog v2 已持久化后，
 2.x 才能打开 SQLite 并把 schema v3 迁移到 v4。仍保持离线，以服务用户运行 `jobs list --json`、
 doctor、`lib check`、严格 dry-run 和单次 JSON status。root 只用于目录、备份、链接和 systemd；
 以 root 运行加载配置的命令可能触发凭据所有权校验失败。
@@ -452,13 +466,14 @@ doctor、`lib check`、严格 dry-run 和单次 JSON status。root 只用于目�
 ```bash
 sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
   QB_MANAGER_CATALOG_WORKSPACES='local-main=/srv/media/.qb-manager-archive/local-main cloud-main=/var/lib/qb-manager/archive/cloud-main' \
-  QB_MANAGER_CATALOG_REMOTE_WORKSPACES='cloud-main=cloud:qb-manager-archive/cloud-main' \
-  ./scripts/deploy-atomic.sh 2.0.0-rc.1 COMMIT_SHA_12 \
-  qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+  ./scripts/deploy-atomic.sh 2.0.0-rc.2 COMMIT_SHA_12 \
+  qb-manager-2.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
 ```
 
-对只浏览/索引 remote，省略它的 workspace 映射，并例如设置
-`QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`。使用 `QB_MANAGER_STATE_DB` 和
+对只浏览/索引 remote，省略它的本地 workspace 映射，并例如设置
+`QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`。旧自动化仍可设置
+`QB_MANAGER_CATALOG_REMOTE_WORKSPACES`；脚本会把这些值作为可选兼容字段传递，但它们不再
+是必需项，新归档也不会写入其中。使用 `QB_MANAGER_STATE_DB` 和
 `QB_MANAGER_CATALOG_FILE` 时，必须与所选配置中的路径完全一致。绝不能让旧二进制面对 catalog v2
 或 schema v4 启动。迁移前 runtime-settings 备份有意在切换 observe 后创建，因此自动恢复的旧服务
 仍保持 observe。
@@ -498,4 +513,5 @@ current/schema-v4，因为恢复旧数据库可能丢失已确认 ingress，明�
 root-only 备份保留七天；七天无异常后再删除被取代 release、RC、旧备份和临时 ACL 清单。
 绝不清理 Docker、媒体、归档 workspace、凭据、挂载或无关日志。
 
-处理进行中的暂存路径前，请先阅读[恢复文档](recovery.zh-CN.md)。
+处理进行中的本地 workspace、`.incomplete` 目录、final 目录或事务标记前，请先阅读
+[恢复文档](recovery.zh-CN.md)。

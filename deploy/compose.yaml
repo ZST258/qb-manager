@@ -7,7 +7,7 @@ x-qbittorrent-finished-hook: &qbittorrent-finished-hook
 
 services:
   qb-manager:
-    image: ${QB_MANAGER_IMAGE:-ghcr.io/zst258/qb-manager:2.0.0-rc.1}
+    image: ${QB_MANAGER_IMAGE:-ghcr.io/zst258/qb-manager:2.0.0-rc.2}
     # Or build the checked-out source:
     # build: ..
     restart: unless-stopped
@@ -23,8 +23,11 @@ services:
     stop_grace_period: 6h
     volumes:
       - ./config.yaml:/etc/qb-manager/config.yaml:ro
-      # Includes qb-api-key, optional telegram-token, and rclone.conf. Keep it read-only.
+      # Includes qb-api-key, optional telegram-token, and webhook secret. Keep it read-only.
       - ./credentials:/run/credentials:ro
+      # OAuth-backed rclone configs must be owned by the container service UID, mode 0600, and
+      # writable so refreshed tokens can be persisted. Point the catalog at this container path.
+      - ./rclone.conf:/var/lib/qb-manager/rclone.conf
       # state.db and the independently managed libraries.yaml catalog live here.
       - ./state:/var/lib/qb-manager
       # Use the same download bind mount as qBittorrent.

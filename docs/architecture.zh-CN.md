@@ -39,7 +39,7 @@ update，单 executor 消费该队列，outbox 另为独立任务；归档 IO �
 | `hooks` | 原子 inbox 监听、校验、SQLite 导入、重试和隔离 |
 | `state` | SQLite 迁移、实例锁、归档 telemetry、Telegram update 队列、重试、outbox、操作、指定和 job |
 | `archive` | 资格、源/workspace 身份冻结、脱离、workspace 变换、发布和清理 |
-| `archive_backend` | 本地不覆盖发布、rclone 远端 workspace、claim/完成标记、校验和有界子进程 |
+| `archive_backend` | 本地不覆盖发布、rclone incomplete 目录发布、claim/完成/原生发布标记、校验和有界子进程 |
 | `notify` / `telegram_actions` | 本地化转义 HTML、传输、授权、确认和破坏性操作实时复核 |
 | `telegram_management` / `torrent_control` | 单 Admin 群组审批、现代控制卡片、必需标签任务命令和最终实时复核 |
 | `codec` / `faststart` | 有界媒体探测和可选的无转码重封装 |
@@ -163,20 +163,21 @@ Unix 上的源/根身份包含 device、inode、纳秒 mtime/ctime、mode、路�
 ### rclone 后端
 
 云端数据通过 rclone CLI 直接写入捕获的 remote。配置的挂载点只用于挂载健康检查和媒体
-访问；搜索与重复索引同样通过 rclone CLI 读取媒体库当前配置的 `remote_root`。后端把优化后
-本地 workspace 上传到不重叠的 `remote_workspace_root` 下任务唯一树，以 `rclone check
---size-only` 比较 workspace 与暂存，核对聚合文件数/字节数，创建不可变最终
-claim，把暂存复制到最终远端路径，校验暂存/最终目标（源仍存在时还会再次与源比较），最后
-才写完成标记。云提供商的 remote-to-remote 最终 copy 不作原子性假设；claim/completion marker
-用于区分部分发布与已提交。提交后的远端/本地 workspace 清理属于 best effort。
+访问；搜索与重复索引同样通过 rclone CLI 读取媒体库当前配置的 `remote_root`。后端先在
+同级 `<番号>.incomplete` 目录中写 `.ignore` 与任务 claim，再上传优化后的本地 workspace，
+通过 `rclone check --size-only` 与聚合文件数/字节校验后写 completion marker。只有 rclone
+结构化日志明确证明原生 `DirMove` 成功且没有逐文件 fallback 时，同一 remote 的目录改名
+才会被接受；随后在 final 内写入绑定 job 的 `.qb-manager-publish.json` 证明。再次校验 final
+及三个标记后才删除 `.ignore`。新事务不会把部分 payload 复制进最终媒体名称；结果不确定时
+会持久进入 `needs_attention`。
 
 恢复证据消失时，校验强度会变化：
 
-- 本地源仍存在时，源到暂存、源到最终位置的 size-only 检查会比较原始相对路径和长度，并
+- 本地源仍存在时，源到 incomplete、源到最终位置的 size-only 检查会比较原始相对路径和长度，并
   独立核对聚合文件数/字节数。
-- 本地源一旦缺失，无论暂存是否还在，针对原始清单的证明都只剩匹配的 job 标记与远端聚合
-  文件数/字节数。剩余暂存仍可在远端复制时与最终位置逐路径比较，但紧凑标记只保存规划器
-  清单 digest，不包含原始路径列表，因此这不属于针对原始清单的逐路径校验。
+- 本地源一旦缺失，针对原始清单的证明只剩匹配的 job 标记与远端聚合文件数/字节数。剩余
+  incomplete 可在重新校验后继续发布，但紧凑标记只保存规划器清单 digest，不包含原始路径
+  列表，因此这不属于针对原始清单的逐路径校验。
 
 任何云端证明都不计算媒体内容哈希。同长度内容变化可能通过 size-only 校验；空目录和文件
 系统元数据不会保留；单条 rclone 命令超时也不是整个事务的总时限。

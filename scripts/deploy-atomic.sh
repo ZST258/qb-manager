@@ -6,8 +6,8 @@ export LC_ALL=C
 
 usage() {
   echo "usage: $0 VERSION COMMIT_12 ARCHIVE EXPECTED_SHA256 [CONFIG]" >&2
-  echo "catalog v1 -> v2: set QB_MANAGER_CATALOG_WORKSPACES, optional" >&2
-  echo "QB_MANAGER_CATALOG_REMOTE_WORKSPACES and QB_MANAGER_CATALOG_DISABLE_ARCHIVE" >&2
+  echo "catalog v1 -> v2: set QB_MANAGER_CATALOG_WORKSPACES and optional" >&2
+  echo "QB_MANAGER_CATALOG_DISABLE_ARCHIVE; legacy QB_MANAGER_CATALOG_REMOTE_WORKSPACES is accepted" >&2
   exit 2
 }
 
@@ -19,6 +19,8 @@ die() {
 config_scalar() {
   section=$1
   key=$2
+  # Keep the awk program literal; only -v values are supplied by the shell.
+  # shellcheck disable=SC2016
   runuser -u "$SERVICE_USER" -- awk -v wanted_section="$section" -v wanted_key="$key" '
     /^[^[:space:]#][^:]*:[[:space:]]*($|#)/ {
       current=$1
@@ -628,6 +630,8 @@ esac
 # No candidate command that loads configuration runs before the old catalog/database are backed
 # up. From here on, any failure restores these files before the previous binary may be restarted.
 DATA_CHANGED=true
+# Keep the awk program literal; the catalog path is the only shell-supplied argument.
+# shellcheck disable=SC2016
 CATALOG_VERSION=$(runuser -u "$SERVICE_USER" -- awk '
   $1 == "catalog_version:" { value=$2; count++ }
   END { if (count != 1 || value !~ /^[0-9]+$/) exit 1; print value }
@@ -636,8 +640,9 @@ case "$TARGET_MAJOR:$CATALOG_VERSION" in
   1:1)
     ;;
   2:1)
-    [ ! -e "$CATALOG.v1.bak" ] && [ ! -L "$CATALOG.v1.bak" ] ||
+    if [ -e "$CATALOG.v1.bak" ] || [ -L "$CATALOG.v1.bak" ]; then
       die "catalog migration backup already exists: $CATALOG.v1.bak"
+    fi
     CATALOG_MIGRATED=true
     prepare_catalog_workspaces
     run_catalog_v2_migration
@@ -775,8 +780,9 @@ FINAL_MAINPID=$(systemctl show "$SERVICE" -p MainPID --value)
 case "$FINAL_MAINPID" in
   *[!0-9]*|'') die "cannot read final $SERVICE main PID" ;;
 esac
-[ "$FINAL_MAINPID" -gt 0 ] && [ "$FINAL_MAINPID" != "$GATED_MAINPID" ] ||
+if [ "$FINAL_MAINPID" -le 0 ] || [ "$FINAL_MAINPID" = "$GATED_MAINPID" ]; then
   die "$SERVICE did not start as a fresh ungated process"
+fi
 sleep "$OBSERVE_SETTLE_SECS"
 systemctl is-active --quiet "$SERVICE" || die "$SERVICE left active state after ingress opened"
 [ "$(systemctl show "$SERVICE" -p MainPID --value)" = "$FINAL_MAINPID" ] ||

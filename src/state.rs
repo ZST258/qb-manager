@@ -1534,6 +1534,187 @@ impl StateStore {
         Ok(changed == 1)
     }
 
+    /// Permanently stop automatic recovery of an uncommitted rclone job created by the legacy
+    /// copy-into-final protocol. The destination reservation is deliberately retained: an
+    /// operator must inspect the remote staging/final paths before the name can be reused.
+    pub fn park_legacy_rclone_archive_needs_attention(
+        &self,
+        hash: &str,
+        expected: ArchiveJobState,
+        error: &str,
+    ) -> Result<bool> {
+        if !matches!(
+            expected,
+            ArchiveJobState::Planned
+                | ArchiveJobState::Detaching
+                | ArchiveJobState::Detached
+                | ArchiveJobState::Optimized
+        ) {
+            bail!(
+                "only an uncommitted legacy rclone archive may be parked; found {}",
+                expected.as_str()
+            );
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                "SELECT state, library_kind, target_snapshot_json
+                 FROM archive_jobs WHERE hash=?1",
+                params![hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((state, library_kind, snapshot_json)) = current else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if state != expected.as_str() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if library_kind != "rclone_mount" {
+            bail!("only a legacy rclone archive may be parked as needs_attention");
+        }
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot_json)
+            .context("parse archive target snapshot before parking legacy rclone job")?;
+        let protocol = snapshot
+            .get("publish_protocol")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("copy_marker_v1");
+        if protocol != "copy_marker_v1" {
+            bail!("only a copy_marker_v1 rclone archive may be parked as legacy");
+        }
+        let changed = tx.execute(
+            "UPDATE archive_jobs
+             SET state='needs_attention', attempts=0, next_attempt=0, last_error=?3,
+                 updated_at=?4
+             WHERE hash=?1 AND state=?2 AND library_kind='rclone_mount'",
+            params![hash, expected.as_str(), truncate(error, 2000), now_unix()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Stop automatic processing when an incomplete-rename transaction can no longer prove that
+    /// its final directory was published atomically. The destination reservation is retained so
+    /// no later job can claim or merge with the path while an operator inspects the remote state.
+    pub fn park_rclone_publish_needs_attention(
+        &self,
+        hash: &str,
+        expected: ArchiveJobState,
+        error: &str,
+    ) -> Result<bool> {
+        if !matches!(
+            expected,
+            ArchiveJobState::Optimized | ArchiveJobState::Committed | ArchiveJobState::Cleaning
+        ) {
+            bail!(
+                "only an active rclone publish may be parked; found {}",
+                expected.as_str()
+            );
+        }
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                "SELECT state, library_kind, target_snapshot_json
+                 FROM archive_jobs WHERE hash=?1",
+                params![hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((state, library_kind, snapshot_json)) = current else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if state != expected.as_str() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if library_kind != "rclone_mount" {
+            bail!("only an rclone archive may be parked after an unsafe publish");
+        }
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot_json)
+            .context("parse archive target snapshot before parking unsafe rclone publish")?;
+        if snapshot
+            .get("publish_protocol")
+            .and_then(serde_json::Value::as_str)
+            != Some("incomplete_rename_v2")
+        {
+            bail!("only an incomplete_rename_v2 archive may be parked after an unsafe publish");
+        }
+        let changed = tx.execute(
+            "UPDATE archive_jobs
+             SET state='needs_attention', attempts=0, next_attempt=0, last_error=?3,
+                 updated_at=?4
+             WHERE hash=?1 AND state=?2 AND library_kind='rclone_mount'",
+            params![hash, expected.as_str(), truncate(error, 2000), now_unix()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Upgrade only the publish-protocol discriminator of a detached legacy rclone snapshot.
+    /// Detached is the last durable phase at which no remote archive command has started.
+    pub fn upgrade_detached_legacy_rclone_publish_protocol(
+        &self,
+        hash: &str,
+        expected_snapshot_json: &str,
+        replacement_snapshot_json: &str,
+    ) -> Result<bool> {
+        let mut expected: serde_json::Value = serde_json::from_str(expected_snapshot_json)
+            .context("parse expected legacy rclone snapshot")?;
+        let mut replacement: serde_json::Value = serde_json::from_str(replacement_snapshot_json)
+            .context("parse replacement rclone snapshot")?;
+        let expected_object = expected
+            .as_object_mut()
+            .context("legacy rclone snapshot must be a JSON object")?;
+        let expected_protocol = expected_object
+            .remove("publish_protocol")
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "copy_marker_v1".to_string());
+        let replacement_object = replacement
+            .as_object_mut()
+            .context("replacement rclone snapshot must be a JSON object")?;
+        let replacement_protocol = replacement_object
+            .remove("publish_protocol")
+            .and_then(|value| value.as_str().map(str::to_string));
+        if expected_protocol != "copy_marker_v1"
+            || replacement_protocol.as_deref() != Some("incomplete_rename_v2")
+            || expected != replacement
+        {
+            bail!(
+                "detached legacy rclone upgrade may only change publish_protocol from copy_marker_v1 to incomplete_rename_v2"
+            );
+        }
+        let conn = self.connection()?;
+        let changed = conn.execute(
+            "UPDATE archive_jobs SET target_snapshot_json=?3, updated_at=?4
+             WHERE hash=?1 AND state='detached' AND library_kind='rclone_mount'
+               AND target_snapshot_json=?2",
+            params![
+                hash,
+                expected_snapshot_json,
+                replacement_snapshot_json,
+                now_unix()
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn reset_archive_retry(&self, hash: &str) -> Result<()> {
         let conn = self.connection()?;
         conn.execute(
@@ -4010,6 +4191,141 @@ mod tests {
         assert!(job.next_attempt > now_unix());
         assert_eq!(job.last_error.as_deref(), Some("faststart failed"));
         assert!(store.ready_archive_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_uncommitted_legacy_rclone_jobs_can_be_parked_and_keep_their_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "e".repeat(40);
+        let mut legacy = archive_job(&hash, ArchiveJobState::Optimized);
+        legacy.library_id = "cloud-main".to_string();
+        legacy.library_kind = "rclone_mount".to_string();
+        // A missing publish_protocol is the persisted copy_marker_v1 representation from the
+        // previous release candidate.
+        legacy.target_snapshot_json = r#"{"library":{"id":"cloud-main"}}"#.to_string();
+        store
+            .create_archive_job_with_reservation(&legacy, "rclone:Google:Media/ABC-123")
+            .unwrap();
+
+        assert!(store
+            .park_legacy_rclone_archive_needs_attention(
+                &hash,
+                ArchiveJobState::Optimized,
+                "legacy protocol requires operator inspection",
+            )
+            .unwrap());
+        let parked = store.archive_job(&hash).unwrap().unwrap();
+        assert_eq!(parked.state, ArchiveJobState::NeedsAttention.as_str());
+        assert_eq!(
+            parked.last_error.as_deref(),
+            Some("legacy protocol requires operator inspection")
+        );
+        assert_eq!(
+            destination_reservation_key(&store, &hash).as_deref(),
+            Some("rclone:Google:Media/ABC-123")
+        );
+
+        let new_hash = "f".repeat(40);
+        let mut current = archive_job(&new_hash, ArchiveJobState::Optimized);
+        current.library_id = "cloud-main".to_string();
+        current.library_kind = "rclone_mount".to_string();
+        current.target_snapshot_json = r#"{"publish_protocol":"incomplete_rename_v2"}"#.to_string();
+        store.create_archive_job(&current).unwrap();
+        let error = store
+            .park_legacy_rclone_archive_needs_attention(
+                &new_hash,
+                ArchiveJobState::Optimized,
+                "must not park",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("copy_marker_v1"));
+        assert_eq!(
+            store.archive_job(&new_hash).unwrap().unwrap().state,
+            ArchiveJobState::Optimized.as_str()
+        );
+    }
+
+    #[test]
+    fn unsafe_v2_rclone_publish_is_parked_without_releasing_its_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "7".repeat(40);
+        let mut job = archive_job(&hash, ArchiveJobState::Committed);
+        job.library_id = "cloud-main".to_string();
+        job.library_kind = "rclone_mount".to_string();
+        job.target_snapshot_json = r#"{"publish_protocol":"incomplete_rename_v2"}"#.to_string();
+        store
+            .create_archive_job_with_reservation(&job, "rclone:Google:Media/ABC-124")
+            .unwrap();
+
+        assert!(store
+            .park_rclone_publish_needs_attention(
+                &hash,
+                ArchiveJobState::Committed,
+                "native directory-move proof is missing",
+            )
+            .unwrap());
+        let parked = store.archive_job(&hash).unwrap().unwrap();
+        assert_eq!(parked.state, ArchiveJobState::NeedsAttention.as_str());
+        assert_eq!(parked.attempts, 0);
+        assert_eq!(parked.next_attempt, 0);
+        assert_eq!(
+            parked.last_error.as_deref(),
+            Some("native directory-move proof is missing")
+        );
+        assert_eq!(
+            destination_reservation_key(&store, &hash).as_deref(),
+            Some("rclone:Google:Media/ABC-124")
+        );
+    }
+
+    #[test]
+    fn detached_legacy_rclone_upgrade_can_only_change_the_protocol_discriminator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "9".repeat(40);
+        let mut job = archive_job(&hash, ArchiveJobState::Detached);
+        job.library_id = "cloud-main".to_string();
+        job.library_kind = "rclone_mount".to_string();
+        job.target_snapshot_json = r#"{"library":{"id":"cloud-main"}}"#.to_string();
+        store.create_archive_job(&job).unwrap();
+        let replacement =
+            r#"{"library":{"id":"cloud-main"},"publish_protocol":"incomplete_rename_v2"}"#;
+        assert!(store
+            .upgrade_detached_legacy_rclone_publish_protocol(
+                &hash,
+                &job.target_snapshot_json,
+                replacement,
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .archive_job(&hash)
+                .unwrap()
+                .unwrap()
+                .target_snapshot_json,
+            replacement
+        );
+
+        let other_hash = "8".repeat(40);
+        let mut other = archive_job(&other_hash, ArchiveJobState::Detached);
+        other.library_id = "cloud-main".to_string();
+        other.library_kind = "rclone_mount".to_string();
+        other.target_snapshot_json = job.target_snapshot_json.clone();
+        store.create_archive_job(&other).unwrap();
+        let changed_library =
+            r#"{"library":{"id":"cloud-other"},"publish_protocol":"incomplete_rename_v2"}"#;
+        let error = store
+            .upgrade_detached_legacy_rclone_publish_protocol(
+                &other_hash,
+                &other.target_snapshot_json,
+                changed_library,
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("may only change publish_protocol"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! destination was committed and verified; only the caller may then delete the source.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -15,23 +16,59 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tracing::warn;
 use uuid::Uuid;
 
 use crate::command::{output_with_timeout_limits_allowing, RCLONE_CONFIG_PASS_ENV};
 
 const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 const RCLONE_FS_TYPE: &str = "fuse.rclone";
-const STAGING_DIRECTORY: &str = ".qb-manager-staging";
+const INCOMPLETE_SUFFIX: &str = ".incomplete";
+const IGNORE_MARKER: &str = ".ignore";
 const CLAIM_MARKER: &str = ".qb-manager-claim.json";
 const COMPLETION_MARKER: &str = ".qb-manager-complete.json";
+const PUBLISH_MARKER: &str = ".qb-manager-publish.json";
 const MARKER_VERSION: u8 = 3;
 const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
 const MARKER_READ_BYTES: usize = MAX_MARKER_BYTES + 1;
 const MAX_RCLONE_STDOUT_BYTES: usize = MARKER_READ_BYTES;
+const MAX_DIRECTORY_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RCLONE_STDERR_BYTES: usize = 64 * 1024;
+const NATIVE_DIR_MOVE_SUCCESS: &str = "Server side directory move succeeded";
+const DIR_MOVE_FALLBACK_FAILED: &str = "Server side directory move failed - fallback to file moves";
+const DIR_MOVE_FALLBACK_CANT: &str = "Can't DirMove - falling back to file moves";
+
+/// A fail-closed archive result that requires an operator to inspect the remote final and
+/// incomplete paths. Callers should park the durable job instead of scheduling an automatic
+/// retry, because a file-move fallback may already have materialized the final directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcloneArchiveNeedsAttention {
+    detail: String,
+}
+
+impl RcloneArchiveNeedsAttention {
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for RcloneArchiveNeedsAttention {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "rclone archive requires operator attention: {}",
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for RcloneArchiveNeedsAttention {}
 
 /// Immutable connection information captured when an archive job is planned.
 ///
@@ -45,8 +82,8 @@ pub struct RcloneTargetSnapshot {
     pub catalog_revision: u64,
     pub mount_path: PathBuf,
     pub remote_root: String,
-    /// Remote-only transaction workspace. This must be outside `remote_root` while using the
-    /// same named rclone remote, so an incomplete upload is never visible in the media library.
+    /// Compatibility-only field retained so pre-v2 job snapshots remain deserializable.
+    /// New transactions never read or write this remote workspace.
     #[serde(default)]
     pub remote_workspace_root: String,
     pub rclone_binary: PathBuf,
@@ -88,11 +125,19 @@ pub struct RcloneManifestSnapshot {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RclonePublishProtocol {
+    CopyMarkerV1,
+    IncompleteRenameV2,
+}
+
 /// One archive transaction. `final_relative_path` always names a destination directory.
 /// A single-file source is placed inside that directory using its original basename.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RcloneArchiveRequest {
+    pub publish_protocol: RclonePublishProtocol,
     pub job_id: String,
     pub source_path: PathBuf,
     pub final_relative_path: PathBuf,
@@ -160,14 +205,12 @@ pub struct RcloneCommandOutput {
 #[serde(rename_all = "snake_case")]
 pub enum RcloneOperation {
     Probe,
-    StagingPrepare,
-    StagingUpload,
-    StagingVerify,
-    Claim,
-    FinalCopy,
+    IncompletePrepare,
+    IncompleteUpload,
+    IncompleteVerify,
+    PublishRename,
     FinalVerify,
-    CompletionMarker,
-    StagingCleanup,
+    Activate,
     Command,
 }
 
@@ -175,14 +218,12 @@ impl RcloneOperation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Probe => "rclone_probe",
-            Self::StagingPrepare => "rclone_staging_prepare",
-            Self::StagingUpload => "rclone_staging_upload",
-            Self::StagingVerify => "rclone_staging_verify",
-            Self::Claim => "rclone_claim",
-            Self::FinalCopy => "rclone_final_copy",
+            Self::IncompletePrepare => "rclone_incomplete_prepare",
+            Self::IncompleteUpload => "rclone_incomplete_upload",
+            Self::IncompleteVerify => "rclone_incomplete_verify",
+            Self::PublishRename => "rclone_publish_rename",
             Self::FinalVerify => "rclone_final_verify",
-            Self::CompletionMarker => "rclone_completion_marker",
-            Self::StagingCleanup => "rclone_staging_cleanup",
+            Self::Activate => "rclone_activate",
             Self::Command => "rclone_command",
         }
     }
@@ -390,18 +431,26 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     pub fn destination_exists(&self, relative_path: &Path) -> Result<bool> {
         self.check_ready()?;
         let relative = normalize_relative_remote_path(relative_path)?;
-        let remote = remote_child(&self.target.remote_root, &relative);
         let parent_relative = relative_parent(&relative).unwrap_or_default();
         let parent = if parent_relative.is_empty() {
             self.target.remote_root.trim_end_matches('/').to_string()
         } else {
             remote_child(&self.target.remote_root, &parent_relative)
         };
-        self.remote_exists(&remote, &parent)
+        let final_leaf = relative
+            .rsplit_once('/')
+            .map_or(relative.as_str(), |(_, leaf)| leaf);
+        let incomplete_leaf = format!("{final_leaf}{INCOMPLETE_SUFFIX}");
+        Ok(self.inspect_sibling_names(
+            RcloneOperation::Probe,
+            &parent,
+            final_leaf,
+            &incomplete_leaf,
+        )? != TransactionPathState::Absent)
     }
 
-    /// Create and remove a unique zero-byte object to prove the selected remote is writable.
-    /// The configured external workspace is retained for normal archive transactions.
+    /// Create and remove a unique hidden zero-byte object in the media root to prove the selected
+    /// remote is writable. Archive transactions themselves never need a remote workspace.
     pub fn check_writable(&self, probe_id: &str) -> Result<()> {
         if probe_id.is_empty()
             || !probe_id
@@ -411,9 +460,10 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             bail!("rclone write probe id contains unsupported characters");
         }
         self.check_ready()?;
-        let staging_root = effective_remote_workspace_root(&self.target);
-        self.ensure_remote_directory(&staging_root)?;
-        let probe = remote_child(&staging_root, &format!(".write-probe-{probe_id}"));
+        let probe = remote_child(
+            &self.target.remote_root,
+            &format!(".qb-manager-write-probe-{probe_id}"),
+        );
         let output = self.run(
             "create remote write probe",
             vec![OsString::from("touch"), OsString::from(&probe)],
@@ -441,78 +491,64 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     ) -> Result<RcloneArchiveResult> {
         let paths = RemoteTransactionPaths::new(&self.target, request)?;
 
-        self.ensure_remote_directory_as(RcloneOperation::Claim, &paths.final_parent)?;
-        if self.remote_exists_as(
-            RcloneOperation::Claim,
+        if request.publish_protocol == RclonePublishProtocol::CopyMarkerV1 {
+            // A committed legacy final implies its parent already exists. Recovery is strictly
+            // read-only: do not even issue an idempotent mkdir before validating FinalOnly.
+            let path_state =
+                self.inspect_transaction_paths(RcloneOperation::FinalVerify, &paths)?;
+            if path_state != TransactionPathState::FinalOnly {
+                bail!(
+                    "legacy copy_marker_v1 recovery is verification-only and requires one existing final destination"
+                );
+            }
+            self.verify_final_sealed(request, &paths)?;
+            return Ok(self.result(request, &paths, RcloneCommitDisposition::AlreadyCommitted));
+        }
+
+        // Creating a category parent is harmless for a new v2 transaction, but the final task
+        // leaf must not exist until the one server-side directory rename below. Listing the parent
+        // also detects duplicate Google Drive directory names and fails closed.
+        self.ensure_remote_directory_as(RcloneOperation::IncompletePrepare, &paths.final_parent)?;
+        let path_state =
+            self.inspect_transaction_paths(RcloneOperation::IncompletePrepare, &paths)?;
+
+        match path_state {
+            TransactionPathState::FinalOnly => {
+                self.verify_final_sealed(request, &paths)?;
+                self.require_publish_proof_or_attention(request, &paths)?;
+                self.activate_final(&paths)?;
+                return Ok(self.result(request, &paths, RcloneCommitDisposition::AlreadyCommitted));
+            }
+            TransactionPathState::IncompleteOnly => {
+                self.prepare_incomplete(request, &paths, true)?;
+            }
+            TransactionPathState::Absent => {
+                self.prepare_incomplete(request, &paths, false)?;
+            }
+            TransactionPathState::Conflicted => {
+                return Err(needs_attention(
+                    "final and incomplete archive destinations both exist; refusing to merge",
+                ));
+            }
+        }
+
+        self.publish_incomplete(request, &paths)?;
+        self.verify_final_sealed(request, &paths)?;
+        self.require_publish_proof_or_attention(request, &paths)?;
+        self.require_ignore_marker(
+            &paths.final_ignore,
             &paths.final_path,
-            &paths.final_parent,
-        )? {
-            if self
-                .read_optional_marker_as(
-                    &paths.final_marker,
-                    &paths.final_path,
-                    RcloneOperation::CompletionMarker,
-                )?
-                .is_some()
-            {
-                self.verify_committed(request, &paths)?;
-                self.cleanup_staging_best_effort(request, &paths);
-                return Ok(self.result(request, &paths, RcloneCommitDisposition::AlreadyCommitted));
-            }
-            self.require_matching_marker(
-                &paths.final_claim,
-                &paths.final_path,
-                MarkerKind::Claim,
-                request,
-                &paths,
-            )
-            .context("partial final destination has no matching qb-manager claim")?;
-        }
-
-        self.prepare_staging(request, &paths)?;
-
-        match self.ensure_final_claim(request, &paths)? {
-            FinalClaimDisposition::AlreadyCommitted => {
-                self.cleanup_staging_best_effort(request, &paths);
-                return Ok(self.result(request, &paths, RcloneCommitDisposition::AlreadyCommitted));
-            }
-            FinalClaimDisposition::Claimed => {}
-        }
-
-        self.copy_staging_payload(&paths)?;
-        self.check_remote_payload(&paths.staging_path, &paths.final_path)?;
-        self.verify_remote_summary_as(
             RcloneOperation::FinalVerify,
-            &paths.final_path,
-            &request.manifest,
         )?;
-        if request.source_path.exists() {
-            let source = source_description(request)?;
-            self.check_payload_as(RcloneOperation::FinalVerify, &source, &paths.final_path)?;
-        }
-        self.require_matching_marker(
-            &paths.final_claim,
-            &paths.final_path,
-            MarkerKind::Claim,
-            request,
-            &paths,
-        )?;
-        // The completion marker is the final commit mutation. It is never copied from staging,
-        // and is written only after the claimed final payload has passed every verification.
-        self.upload_and_verify_marker(
-            request,
-            &paths,
-            &paths.final_marker,
-            MarkerKind::Completion,
-        )?;
-        self.cleanup_staging_best_effort(request, &paths);
+        self.activate_final(&paths)?;
         Ok(self.result(request, &paths, RcloneCommitDisposition::Committed))
     }
 
-    fn prepare_staging(
+    fn prepare_incomplete(
         &self,
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
+        incomplete_exists: bool,
     ) -> Result<()> {
         let source = match fs::symlink_metadata(&request.source_path) {
             Ok(_) => Some(source_description(request)?),
@@ -524,105 +560,216 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             }
         };
 
-        self.ensure_remote_directory(&paths.staging_root)?;
-        let staging_exists = self.remote_exists_as(
-            RcloneOperation::StagingPrepare,
-            &paths.staging_path,
-            &paths.staging_root,
-        )?;
-        let marker = if staging_exists {
-            self.read_optional_marker_as(
-                &paths.staging_marker,
-                &paths.staging_path,
-                RcloneOperation::StagingVerify,
-            )?
+        if incomplete_exists {
+            self.require_matching_marker_as(
+                &paths.incomplete_claim,
+                &paths.incomplete_path,
+                MarkerKind::Claim,
+                request,
+                paths,
+                RcloneOperation::IncompletePrepare,
+            )
+            .context("incomplete destination has no matching qb-manager claim")?;
         } else {
-            None
-        };
+            if source.is_none() {
+                bail!("local source is missing and remote incomplete destination does not exist");
+            }
+            // The claim is the first ownership mutation. It creates the `.incomplete` directory;
+            // `.ignore` is installed immediately afterwards and before any media payload upload.
+            self.upload_and_verify_marker_as(
+                request,
+                paths,
+                &paths.incomplete_claim,
+                MarkerKind::Claim,
+                RcloneOperation::IncompletePrepare,
+            )?;
+        }
 
-        if let Some(marker) = &marker {
+        self.ensure_ignore_marker(paths)?;
+        let completion = self.read_optional_marker_as(
+            &paths.incomplete_marker,
+            &paths.incomplete_path,
+            RcloneOperation::IncompleteVerify,
+        )?;
+        if let Some(marker) = &completion {
             ensure_marker_matches(marker, MarkerKind::Completion, request, paths)?;
+        }
+
+        // Re-inspect after establishing ownership. A competing final destination or duplicate
+        // incomplete directory must be detected before a byte of media is uploaded.
+        if self.inspect_transaction_paths(RcloneOperation::IncompletePrepare, paths)?
+            != TransactionPathState::IncompleteOnly
+        {
+            bail!("rclone archive destination changed while preparing incomplete upload");
         }
 
         match source.as_ref() {
             Some(source) => {
-                // Re-run the idempotent upload even when a matching marker exists. This repairs a
-                // job-owned staging tree whose payload became incomplete after its prior check.
-                self.upload_payload(source, &paths.staging_path)?;
-                self.check_payload(source, &paths.staging_path)?;
+                // Re-run the idempotent upload even with a matching completion marker. This repairs
+                // an owned incomplete tree whose payload changed after an interrupted verification.
+                self.upload_payload(source, &paths.incomplete_path)?;
+                self.check_payload_as(
+                    RcloneOperation::IncompleteVerify,
+                    source,
+                    &paths.incomplete_path,
+                    request.publish_protocol,
+                )?;
             }
-            None if marker.is_none() => {
-                bail!("local source is missing and remote staging has no completion marker");
+            None if completion.is_none() => {
+                bail!("local source is missing and remote incomplete destination is not sealed");
             }
             None => {}
         }
 
         self.verify_remote_summary_as(
-            RcloneOperation::StagingVerify,
-            &paths.staging_path,
+            RcloneOperation::IncompleteVerify,
+            &paths.incomplete_path,
             &request.manifest,
+            request.publish_protocol,
         )?;
-        if marker.is_none() {
+        if completion.is_none() {
             self.upload_and_verify_marker_as(
                 request,
                 paths,
-                &paths.staging_marker,
+                &paths.incomplete_marker,
                 MarkerKind::Completion,
-                RcloneOperation::StagingVerify,
+                RcloneOperation::IncompleteVerify,
             )?;
         }
+        self.require_matching_marker_as(
+            &paths.incomplete_claim,
+            &paths.incomplete_path,
+            MarkerKind::Claim,
+            request,
+            paths,
+            RcloneOperation::IncompleteVerify,
+        )?;
+        self.require_matching_marker_as(
+            &paths.incomplete_marker,
+            &paths.incomplete_path,
+            MarkerKind::Completion,
+            request,
+            paths,
+            RcloneOperation::IncompleteVerify,
+        )?;
+        self.require_ignore_marker(
+            &paths.incomplete_ignore,
+            &paths.incomplete_path,
+            RcloneOperation::IncompleteVerify,
+        )?;
         Ok(())
     }
 
-    fn ensure_final_claim(
+    fn publish_incomplete(
         &self,
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
-    ) -> Result<FinalClaimDisposition> {
-        if self.remote_exists_as(
-            RcloneOperation::Claim,
-            &paths.final_path,
-            &paths.final_parent,
-        )? {
-            if self
-                .read_optional_marker_as(
-                    &paths.final_marker,
-                    &paths.final_path,
-                    RcloneOperation::CompletionMarker,
-                )?
-                .is_some()
-            {
-                self.verify_committed(request, paths)?;
-                return Ok(FinalClaimDisposition::AlreadyCommitted);
-            }
-            self.require_matching_marker(
-                &paths.final_claim,
-                &paths.final_path,
-                MarkerKind::Claim,
-                request,
-                paths,
-            )
-            .context("final destination appeared without a matching qb-manager claim")?;
-            return Ok(FinalClaimDisposition::Claimed);
+    ) -> Result<()> {
+        if self.inspect_transaction_paths(RcloneOperation::PublishRename, paths)?
+            != TransactionPathState::IncompleteOnly
+        {
+            bail!("rclone archive destination changed before publish rename");
         }
-
-        // `copyto` creates the final parent as needed. Do not `mkdir` first: a crash between an
-        // empty-directory creation and claim upload would leave an unowned final path that must be
-        // rejected forever. `--immutable` makes concurrent different claims fail closed.
-        self.upload_and_verify_marker(request, paths, &paths.final_claim, MarkerKind::Claim)?;
-
-        // If another actor populated the path during the claim race, do not merge into it. A
-        // matching claim with zero payload is the ownership proof for a newly-created final.
-        self.verify_remote_summary_as(
-            RcloneOperation::Claim,
-            &paths.final_path,
-            &RcloneManifestSnapshot {
-                digest_sha256: request.manifest.digest_sha256.clone(),
-                file_count: 0,
-                total_bytes: 0,
-            },
+        self.require_matching_marker_as(
+            &paths.incomplete_claim,
+            &paths.incomplete_path,
+            MarkerKind::Claim,
+            request,
+            paths,
+            RcloneOperation::PublishRename,
         )?;
-        Ok(FinalClaimDisposition::Claimed)
+        self.require_matching_marker_as(
+            &paths.incomplete_marker,
+            &paths.incomplete_path,
+            MarkerKind::Completion,
+            request,
+            paths,
+            RcloneOperation::PublishRename,
+        )?;
+        self.require_ignore_marker(
+            &paths.incomplete_ignore,
+            &paths.incomplete_path,
+            RcloneOperation::PublishRename,
+        )?;
+        self.require_server_side_directory_move(paths)?;
+
+        // No filters are permitted here: `moveto` must rename the sealed directory as one unit,
+        // including claim, completion, and ignore markers. `--immutable` prevents target merging.
+        let output = self.run_as(
+            RcloneOperation::PublishRename,
+            "publish incomplete directory",
+            vec![
+                OsString::from("moveto"),
+                OsString::from(&paths.incomplete_path),
+                OsString::from(&paths.final_path),
+                OsString::from("--immutable"),
+                // INFO is required only here so rclone's explicit DirMove fallback diagnostic can
+                // be detected and treated as a failed, non-activatable publish.
+                OsString::from("--log-level"),
+                OsString::from("INFO"),
+                OsString::from("--use-json-log"),
+                OsString::from("--checkers"),
+                OsString::from("1"),
+            ],
+            false,
+        )?;
+        let evidence = directory_move_evidence(&output);
+        if evidence.fallback {
+            return Err(needs_attention(
+                "rclone reported a directory-move fallback; final and incomplete paths must be inspected",
+            ));
+        }
+        if output.success && !evidence.native_success {
+            return Err(needs_attention(
+                "rclone moveto exited successfully without explicit native server-side directory-move proof",
+            ));
+        }
+        self.require_success("publish incomplete directory", output)?;
+        if !evidence.native_success {
+            return Err(needs_attention(
+                "rclone moveto did not provide native server-side directory-move proof",
+            ));
+        }
+        if self.inspect_transaction_paths(RcloneOperation::PublishRename, paths)?
+            != TransactionPathState::FinalOnly
+        {
+            return Err(needs_attention(
+                "native directory move did not leave exactly one final destination",
+            ));
+        }
+        self.upload_and_verify_marker_as(
+            request,
+            paths,
+            &paths.final_publish,
+            MarkerKind::Publish,
+            RcloneOperation::PublishRename,
+        )
+        .map_err(|error| {
+            needs_attention(format!(
+                "native directory move formed the final destination but publish proof could not be persisted: {error:#}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn require_publish_proof_or_attention(
+        &self,
+        request: &RcloneArchiveRequest,
+        paths: &RemoteTransactionPaths,
+    ) -> Result<()> {
+        self.require_matching_marker_as(
+            &paths.final_publish,
+            &paths.final_path,
+            MarkerKind::Publish,
+            request,
+            paths,
+            RcloneOperation::FinalVerify,
+        )
+        .map_err(|error| {
+            needs_attention(format!(
+                "incomplete_rename_v2 final destination has no matching native publish proof: {error:#}"
+            ))
+        })
     }
 
     fn result(
@@ -642,12 +789,15 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         }
     }
 
-    fn upload_payload(&self, source: &SourceDescription, staging: &str) -> Result<()> {
+    fn upload_payload(&self, source: &SourceDescription, incomplete: &str) -> Result<()> {
         let (verb, destination) = match source {
-            SourceDescription::Directory { .. } => ("copy", staging.to_string()),
-            SourceDescription::File { basename, .. } => ("copyto", remote_child(staging, basename)),
+            SourceDescription::Directory { .. } => ("copy", incomplete.to_string()),
+            SourceDescription::File { basename, .. } => {
+                ("copyto", remote_child(incomplete, basename))
+            }
         };
-        let output = self.run(
+        let output = self.run_as(
+            RcloneOperation::IncompleteUpload,
             "upload payload",
             vec![
                 OsString::from(verb),
@@ -660,8 +810,14 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         self.require_success("upload payload", output)
     }
 
+    #[cfg(test)]
     fn check_payload(&self, source: &SourceDescription, destination: &str) -> Result<()> {
-        self.check_payload_as(RcloneOperation::StagingVerify, source, destination)
+        self.check_payload_as(
+            RcloneOperation::IncompleteVerify,
+            source,
+            destination,
+            RclonePublishProtocol::IncompleteRenameV2,
+        )
     }
 
     fn check_payload_as(
@@ -669,6 +825,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         operation: RcloneOperation,
         source: &SourceDescription,
         destination: &str,
+        publish_protocol: RclonePublishProtocol,
     ) -> Result<()> {
         let mut args = vec![OsString::from("check")];
         let file_list = match source {
@@ -697,50 +854,13 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         };
         args.push(OsString::from("--size-only"));
         args.push(OsString::from("--one-way"));
+        if matches!(source, SourceDescription::Directory { .. }) {
+            push_reserved_marker_excludes(&mut args, publish_protocol);
+        }
         let output = self.run_as(operation, "verify uploaded payload", args, true)?;
         // Keep the exact file list alive until the synchronous child has exited.
         drop(file_list);
         self.require_success("verify uploaded payload", output)
-    }
-
-    fn copy_staging_payload(&self, paths: &RemoteTransactionPaths) -> Result<()> {
-        let mut args = vec![
-            OsString::from("copy"),
-            OsString::from(&paths.staging_path),
-            OsString::from(&paths.final_path),
-        ];
-        push_reserved_marker_excludes(&mut args);
-        args.push(OsString::from("--immutable"));
-        args.push(OsString::from("--size-only"));
-        let output = self.run("copy claimed remote payload", args, true)?;
-        self.require_success("copy claimed remote payload", output)
-    }
-
-    fn check_remote_payload(&self, source: &str, destination: &str) -> Result<()> {
-        let mut args = vec![
-            OsString::from("check"),
-            OsString::from(source),
-            OsString::from(destination),
-        ];
-        push_reserved_marker_excludes(&mut args);
-        args.push(OsString::from("--size-only"));
-        args.push(OsString::from("--one-way"));
-        let output = self.run("verify copied remote payload", args, true)?;
-        self.require_success("verify copied remote payload", output)
-    }
-
-    fn upload_and_verify_marker(
-        &self,
-        request: &RcloneArchiveRequest,
-        paths: &RemoteTransactionPaths,
-        destination: &str,
-        kind: MarkerKind,
-    ) -> Result<()> {
-        let operation = match kind {
-            MarkerKind::Claim => RcloneOperation::Claim,
-            MarkerKind::Completion => RcloneOperation::CompletionMarker,
-        };
-        self.upload_and_verify_marker_as(request, paths, destination, kind, operation)
     }
 
     fn upload_and_verify_marker_as(
@@ -757,6 +877,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         let operation = match kind {
             MarkerKind::Claim => "upload archive claim marker",
             MarkerKind::Completion => "upload archive completion marker",
+            MarkerKind::Publish => "upload archive publish proof",
         };
         let temporary = TemporaryInput::create(kind.file_stem(), &marker_bytes)?;
         let output = self.run_as(
@@ -783,21 +904,6 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         .with_context(|| format!("{} disappeared or changed after upload", kind.label()))
     }
 
-    fn require_matching_marker(
-        &self,
-        marker: &str,
-        parent: &str,
-        kind: MarkerKind,
-        request: &RcloneArchiveRequest,
-        paths: &RemoteTransactionPaths,
-    ) -> Result<()> {
-        let operation = match kind {
-            MarkerKind::Claim => RcloneOperation::Claim,
-            MarkerKind::Completion => RcloneOperation::CompletionMarker,
-        };
-        self.require_matching_marker_as(marker, parent, kind, request, paths, operation)
-    }
-
     fn require_matching_marker_as(
         &self,
         marker: &str,
@@ -813,41 +919,242 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         ensure_marker_matches(&marker, kind, request, paths)
     }
 
-    fn verify_committed(
+    fn verify_final_sealed(
         &self,
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
     ) -> Result<()> {
-        self.require_matching_marker(
+        self.require_matching_marker_as(
             &paths.final_claim,
             &paths.final_path,
             MarkerKind::Claim,
             request,
             paths,
+            RcloneOperation::FinalVerify,
         )
         .context("final destination has no matching qb-manager claim")?;
-        self.require_matching_marker(
+        self.require_matching_marker_as(
             &paths.final_marker,
             &paths.final_path,
             MarkerKind::Completion,
             request,
             paths,
+            RcloneOperation::FinalVerify,
         )
         .context("final destination has no matching qb-manager completion marker")?;
-        self.verify_remote_summary(&paths.final_path, &request.manifest)?;
+        self.verify_remote_summary(
+            &paths.final_path,
+            &request.manifest,
+            request.publish_protocol,
+        )?;
 
         // The source may already be absent when recovering a crash after the caller deleted it
         // but before the caller persisted the committed state. In that case the immutable marker
         // plus independent remote count/size check is the recovery proof.
-        if request.source_path.exists() {
+        if request.source_path.exists()
+            && request.publish_protocol == RclonePublishProtocol::IncompleteRenameV2
+        {
             let source = source_description(request)?;
-            self.check_payload_as(RcloneOperation::FinalVerify, &source, &paths.final_path)?;
+            self.check_payload_as(
+                RcloneOperation::FinalVerify,
+                &source,
+                &paths.final_path,
+                request.publish_protocol,
+            )?;
         }
         Ok(())
     }
 
-    fn verify_remote_summary(&self, remote: &str, expected: &RcloneManifestSnapshot) -> Result<()> {
-        self.verify_remote_summary_as(RcloneOperation::FinalVerify, remote, expected)
+    fn ensure_ignore_marker(&self, paths: &RemoteTransactionPaths) -> Result<()> {
+        if self
+            .read_optional_remote_stat_as(
+                &paths.incomplete_ignore,
+                &paths.incomplete_path,
+                RcloneOperation::IncompletePrepare,
+            )?
+            .is_none()
+        {
+            let temporary = TemporaryInput::create("ignore-marker", b"")?;
+            let output = self.run_as(
+                RcloneOperation::IncompletePrepare,
+                "create incomplete ignore marker",
+                vec![
+                    OsString::from("copyto"),
+                    temporary.path().as_os_str().to_os_string(),
+                    OsString::from(&paths.incomplete_ignore),
+                    OsString::from("--immutable"),
+                ],
+                true,
+            )?;
+            self.require_success("create incomplete ignore marker", output)?;
+        }
+        self.require_ignore_marker(
+            &paths.incomplete_ignore,
+            &paths.incomplete_path,
+            RcloneOperation::IncompletePrepare,
+        )
+    }
+
+    fn require_ignore_marker(
+        &self,
+        marker: &str,
+        parent: &str,
+        operation: RcloneOperation,
+    ) -> Result<()> {
+        let stat = self
+            .read_optional_remote_stat_as(marker, parent, operation)?
+            .context("archive .ignore marker is missing")?;
+        if stat.is_dir || stat.size != 0 {
+            bail!("archive .ignore marker must be a zero-byte regular file");
+        }
+        Ok(())
+    }
+
+    fn activate_final(&self, paths: &RemoteTransactionPaths) -> Result<()> {
+        let Some(stat) = self.read_optional_remote_stat_as(
+            &paths.final_ignore,
+            &paths.final_path,
+            RcloneOperation::Activate,
+        )?
+        else {
+            // A missing marker is either a previously activated v2 transaction or a verified
+            // committed legacy transaction. Both are safe and idempotent.
+            return Ok(());
+        };
+        if stat.is_dir || stat.size != 0 {
+            bail!("archive .ignore marker must be a zero-byte regular file");
+        }
+        let output = self.run_as(
+            RcloneOperation::Activate,
+            "activate published archive",
+            vec![
+                OsString::from("deletefile"),
+                OsString::from(&paths.final_ignore),
+            ],
+            false,
+        )?;
+        self.require_success("activate published archive", output)?;
+        if self
+            .read_optional_remote_stat_as(
+                &paths.final_ignore,
+                &paths.final_path,
+                RcloneOperation::Activate,
+            )?
+            .is_some()
+        {
+            bail!("archive .ignore marker still exists after activation");
+        }
+        Ok(())
+    }
+
+    fn inspect_transaction_paths(
+        &self,
+        operation: RcloneOperation,
+        paths: &RemoteTransactionPaths,
+    ) -> Result<TransactionPathState> {
+        self.inspect_sibling_names(
+            operation,
+            &paths.final_parent,
+            &paths.final_leaf,
+            &paths.incomplete_leaf,
+        )
+    }
+
+    fn inspect_sibling_names(
+        &self,
+        operation: RcloneOperation,
+        final_parent: &str,
+        final_leaf: &str,
+        incomplete_leaf: &str,
+    ) -> Result<TransactionPathState> {
+        let output = self.run_as_with_stdout_limit(
+            operation,
+            "inspect archive destination siblings",
+            vec![
+                OsString::from("lsjson"),
+                OsString::from(final_parent),
+                OsString::from("--max-depth"),
+                OsString::from("1"),
+                OsString::from("--no-mimetype"),
+                OsString::from("--no-modtime"),
+            ],
+            false,
+            MAX_DIRECTORY_LIST_BYTES,
+        )?;
+        let output = self.require_success_output("inspect archive destination siblings", output)?;
+        let entries: Vec<RemoteListEntry> = serde_json::from_slice(&output.stdout)
+            .context("parse rclone archive destination listing")?;
+        let final_entries = entries
+            .iter()
+            .filter(|entry| entry.name.eq_ignore_ascii_case(final_leaf))
+            .collect::<Vec<_>>();
+        let incomplete_entries = entries
+            .iter()
+            .filter(|entry| entry.name.eq_ignore_ascii_case(incomplete_leaf))
+            .collect::<Vec<_>>();
+        if final_entries.len() > 1 || incomplete_entries.len() > 1 {
+            return Err(needs_attention(
+                "duplicate rclone archive destination directories require attention",
+            ));
+        }
+        if final_entries
+            .iter()
+            .chain(&incomplete_entries)
+            .any(|entry| !entry.is_dir)
+        {
+            return Err(needs_attention(
+                "rclone archive destination conflicts with a non-directory object",
+            ));
+        }
+        match (final_entries.is_empty(), incomplete_entries.is_empty()) {
+            (true, true) => Ok(TransactionPathState::Absent),
+            (false, true) => Ok(TransactionPathState::FinalOnly),
+            (true, false) => Ok(TransactionPathState::IncompleteOnly),
+            (false, false) => Ok(TransactionPathState::Conflicted),
+        }
+    }
+
+    fn require_server_side_directory_move(&self, paths: &RemoteTransactionPaths) -> Result<()> {
+        debug_assert_eq!(
+            named_remote_name(&paths.incomplete_path),
+            named_remote_name(&paths.final_path)
+        );
+        let output = self.run_as(
+            RcloneOperation::PublishRename,
+            "verify server-side directory move capability",
+            vec![
+                OsString::from("backend"),
+                OsString::from("features"),
+                OsString::from(&self.target.remote_root),
+            ],
+            false,
+        )?;
+        let output =
+            self.require_success_output("verify server-side directory move capability", output)?;
+        let features: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("parse rclone backend feature response")?;
+        if features
+            .pointer("/Features/DirMove")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            bail!("rclone backend does not advertise native server-side directory move support");
+        }
+        Ok(())
+    }
+
+    fn verify_remote_summary(
+        &self,
+        remote: &str,
+        expected: &RcloneManifestSnapshot,
+        publish_protocol: RclonePublishProtocol,
+    ) -> Result<()> {
+        self.verify_remote_summary_as(
+            RcloneOperation::FinalVerify,
+            remote,
+            expected,
+            publish_protocol,
+        )
     }
 
     fn verify_remote_summary_as(
@@ -855,13 +1162,14 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         operation: RcloneOperation,
         remote: &str,
         expected: &RcloneManifestSnapshot,
+        publish_protocol: RclonePublishProtocol,
     ) -> Result<()> {
         let mut args = vec![
             OsString::from("size"),
             OsString::from(remote),
             OsString::from("--json"),
         ];
-        push_reserved_marker_excludes(&mut args);
+        push_reserved_marker_excludes(&mut args, publish_protocol);
         let output = self.run_as(operation, "verify remote manifest summary", args, false)?;
         let output = self.require_success_output("verify remote manifest summary", output)?;
         let actual: RemoteSize = serde_json::from_slice(&output.stdout)
@@ -888,6 +1196,46 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             return Ok(None);
         }
         self.read_marker_contents_as(marker, operation).map(Some)
+    }
+
+    fn read_optional_remote_stat_as(
+        &self,
+        remote: &str,
+        known_parent: &str,
+        operation: RcloneOperation,
+    ) -> Result<Option<RemoteObjectStat>> {
+        let output = self.run_as(
+            operation,
+            "inspect remote object",
+            vec![
+                OsString::from("lsjson"),
+                OsString::from(remote),
+                OsString::from("--stat"),
+                OsString::from("--no-mimetype"),
+                OsString::from("--no-modtime"),
+            ],
+            false,
+        )?;
+        if output.success {
+            let stat = serde_json::from_slice(&output.stdout)
+                .context("parse rclone remote object stat")?;
+            return Ok(Some(stat));
+        }
+
+        let parent = self.run_as(
+            operation,
+            "probe remote parent",
+            vec![
+                OsString::from("lsjson"),
+                OsString::from(known_parent),
+                OsString::from("--stat"),
+            ],
+            false,
+        )?;
+        if parent.success {
+            return Ok(None);
+        }
+        Err(self.command_failure("inspect remote object", &output))
     }
 
     #[cfg(test)]
@@ -918,76 +1266,6 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         serde_json::from_slice(&output.stdout).context("parse remote archive marker")
     }
 
-    fn cleanup_staging_best_effort(
-        &self,
-        request: &RcloneArchiveRequest,
-        paths: &RemoteTransactionPaths,
-    ) {
-        let exists = match self.remote_exists_as(
-            RcloneOperation::StagingCleanup,
-            &paths.staging_path,
-            &paths.staging_root,
-        ) {
-            Ok(exists) => exists,
-            Err(error) => {
-                warn!(
-                    library = %self.target.library_id,
-                    staging = %paths.staging_path,
-                    error = %self.sanitize(&format!("{error:#}")),
-                    "could not inspect committed rclone staging; leaving it for later cleanup"
-                );
-                return;
-            }
-        };
-        if !exists {
-            return;
-        }
-        if let Err(error) = self.require_matching_marker_as(
-            &paths.staging_marker,
-            &paths.staging_path,
-            MarkerKind::Completion,
-            request,
-            paths,
-            RcloneOperation::StagingCleanup,
-        ) {
-            warn!(
-                library = %self.target.library_id,
-                staging = %paths.staging_path,
-                error = %self.sanitize(&format!("{error:#}")),
-                "committed rclone staging is not owned by this job; refusing cleanup"
-            );
-            return;
-        }
-        let output = match self.run(
-            "remove committed remote staging",
-            vec![OsString::from("purge"), OsString::from(&paths.staging_path)],
-            false,
-        ) {
-            Ok(output) => output,
-            Err(error) => {
-                warn!(
-                    library = %self.target.library_id,
-                    staging = %paths.staging_path,
-                    error = %self.sanitize(&format!("{error:#}")),
-                    "could not remove committed rclone staging; final archive remains valid"
-                );
-                return;
-            }
-        };
-        if let Err(error) = self.require_success("remove committed remote staging", output) {
-            warn!(
-                library = %self.target.library_id,
-                staging = %paths.staging_path,
-                error = %self.sanitize(&format!("{error:#}")),
-                "could not remove committed rclone staging; final archive remains valid"
-            );
-        }
-    }
-
-    fn ensure_remote_directory(&self, remote: &str) -> Result<()> {
-        self.ensure_remote_directory_as(RcloneOperation::StagingPrepare, remote)
-    }
-
     fn ensure_remote_directory_as(&self, operation: RcloneOperation, remote: &str) -> Result<()> {
         // A named remote root already exists conceptually and `mkdir remote:` is not useful.
         if remote == self.target.remote_root.trim_end_matches('/') {
@@ -1004,10 +1282,6 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
 
     /// A failed stat is considered "not found" only when a separate stat of the known parent
     /// succeeds. This prevents network/auth failures from being mistaken for an empty path.
-    fn remote_exists(&self, remote: &str, known_parent: &str) -> Result<bool> {
-        self.remote_exists_as(RcloneOperation::Probe, remote, known_parent)
-    }
-
     fn remote_exists_as(
         &self,
         operation: RcloneOperation,
@@ -1062,13 +1336,37 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         &self,
         stable_operation: RcloneOperation,
         operation: &str,
+        args: Vec<OsString>,
+        include_low_io_limits: bool,
+    ) -> Result<RcloneCommandOutput> {
+        self.run_as_with_stdout_limit(
+            stable_operation,
+            operation,
+            args,
+            include_low_io_limits,
+            MAX_RCLONE_STDOUT_BYTES,
+        )
+    }
+
+    fn run_as_with_stdout_limit(
+        &self,
+        stable_operation: RcloneOperation,
+        operation: &str,
         mut args: Vec<OsString>,
         include_low_io_limits: bool,
+        stdout_limit_bytes: usize,
     ) -> Result<RcloneCommandOutput> {
         args.push(OsString::from("--config"));
         args.push(self.target.rclone_config.as_os_str().to_os_string());
-        args.push(OsString::from("--log-level"));
-        args.push(OsString::from("ERROR"));
+        if !args.iter().any(|argument| {
+            argument == "--log-level"
+                || argument
+                    .to_str()
+                    .is_some_and(|value| value.starts_with("--log-level="))
+        }) {
+            args.push(OsString::from("--log-level"));
+            args.push(OsString::from("ERROR"));
+        }
         args.push(OsString::from("--stats"));
         args.push(OsString::from("0"));
         if include_low_io_limits {
@@ -1087,7 +1385,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             program: self.target.rclone_binary.clone(),
             args,
             timeout: Duration::from_secs(self.options.command_timeout_secs),
-            stdout_limit_bytes: MAX_RCLONE_STDOUT_BYTES,
+            stdout_limit_bytes,
             stderr_limit_bytes: MAX_RCLONE_STDERR_BYTES,
         };
         self.runner.run(&invocation).map_err(|error| {
@@ -1150,18 +1448,45 @@ fn inferred_rclone_operation(description: &str) -> RcloneOperation {
         | "probe remote parent"
         | "create remote write probe"
         | "remove remote write probe" => RcloneOperation::Probe,
-        "create remote directory" => RcloneOperation::StagingPrepare,
-        "upload payload" => RcloneOperation::StagingUpload,
-        "verify uploaded payload" => RcloneOperation::StagingVerify,
-        "upload archive claim marker" => RcloneOperation::Claim,
-        "copy claimed remote payload" => RcloneOperation::FinalCopy,
-        "verify copied remote payload"
-        | "verify remote manifest summary"
-        | "read archive marker" => RcloneOperation::FinalVerify,
-        "upload archive completion marker" => RcloneOperation::CompletionMarker,
-        "remove committed remote staging" => RcloneOperation::StagingCleanup,
+        "create remote directory" => RcloneOperation::IncompletePrepare,
+        "upload payload" => RcloneOperation::IncompleteUpload,
+        "verify uploaded payload" | "verify remote manifest summary" | "read archive marker" => {
+            RcloneOperation::FinalVerify
+        }
         _ => RcloneOperation::Command,
     }
+}
+
+fn needs_attention(detail: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(RcloneArchiveNeedsAttention::new(detail))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DirectoryMoveEvidence {
+    native_success: bool,
+    fallback: bool,
+}
+
+fn directory_move_evidence(output: &RcloneCommandOutput) -> DirectoryMoveEvidence {
+    let mut evidence = DirectoryMoveEvidence::default();
+    for bytes in [&output.stdout, &output.stderr] {
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(message) = value.get("msg").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            evidence.native_success |= message == NATIVE_DIR_MOVE_SUCCESS;
+            let normalized = message.to_ascii_lowercase();
+            evidence.fallback |= normalized
+                .contains(&DIR_MOVE_FALLBACK_FAILED.to_ascii_lowercase())
+                || normalized.contains(&DIR_MOVE_FALLBACK_CANT.to_ascii_lowercase())
+                || normalized.contains("fallback to file moves")
+                || normalized.contains("falling back to file moves");
+        }
+    }
+    evidence
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1169,6 +1494,7 @@ fn inferred_rclone_operation(description: &str) -> RcloneOperation {
 enum MarkerKind {
     Claim,
     Completion,
+    Publish,
 }
 
 impl MarkerKind {
@@ -1176,6 +1502,7 @@ impl MarkerKind {
         match self {
             Self::Claim => "archive claim marker",
             Self::Completion => "archive completion marker",
+            Self::Publish => "archive native publish proof",
         }
     }
 
@@ -1183,14 +1510,9 @@ impl MarkerKind {
         match self {
             Self::Claim => "claim-marker",
             Self::Completion => "completion-marker",
+            Self::Publish => "publish-marker",
         }
     }
-}
-
-#[derive(Debug)]
-enum FinalClaimDisposition {
-    Claimed,
-    AlreadyCommitted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1231,15 +1553,42 @@ struct RemoteSize {
     bytes: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RemoteListEntry {
+    name: String,
+    is_dir: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RemoteObjectStat {
+    size: i64,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransactionPathState {
+    Absent,
+    IncompleteOnly,
+    FinalOnly,
+    Conflicted,
+}
+
 struct RemoteTransactionPaths {
     final_relative: String,
     final_path: String,
     final_parent: String,
+    final_leaf: String,
     final_claim: String,
     final_marker: String,
-    staging_root: String,
-    staging_path: String,
-    staging_marker: String,
+    final_publish: String,
+    final_ignore: String,
+    incomplete_path: String,
+    incomplete_leaf: String,
+    incomplete_claim: String,
+    incomplete_marker: String,
+    incomplete_ignore: String,
 }
 
 impl RemoteTransactionPaths {
@@ -1252,21 +1601,33 @@ impl RemoteTransactionPaths {
         } else {
             remote_child(&target.remote_root, &final_parent_relative)
         };
+        let final_leaf = final_relative
+            .rsplit_once('/')
+            .map_or(final_relative.as_str(), |(_, leaf)| leaf)
+            .to_string();
+        let incomplete_leaf = format!("{final_leaf}{INCOMPLETE_SUFFIX}");
+        let incomplete_path = remote_child(&final_parent, &incomplete_leaf);
         let final_claim = remote_child(&final_path, CLAIM_MARKER);
         let final_marker = remote_child(&final_path, COMPLETION_MARKER);
-        let staging_root = effective_remote_workspace_root(target);
-        let staging_key = staging_key(target, request, &final_relative);
-        let staging_path = remote_child(&staging_root, &staging_key);
-        let staging_marker = remote_child(&staging_path, COMPLETION_MARKER);
+        let final_publish = remote_child(&final_path, PUBLISH_MARKER);
+        let final_ignore = remote_child(&final_path, IGNORE_MARKER);
+        let incomplete_claim = remote_child(&incomplete_path, CLAIM_MARKER);
+        let incomplete_marker = remote_child(&incomplete_path, COMPLETION_MARKER);
+        let incomplete_ignore = remote_child(&incomplete_path, IGNORE_MARKER);
         Ok(Self {
             final_relative,
             final_path,
             final_parent,
+            final_leaf,
             final_claim,
             final_marker,
-            staging_root,
-            staging_path,
-            staging_marker,
+            final_publish,
+            final_ignore,
+            incomplete_path,
+            incomplete_leaf,
+            incomplete_claim,
+            incomplete_marker,
+            incomplete_ignore,
         })
     }
 }
@@ -1306,13 +1667,18 @@ pub fn validate_rclone_archive_source_names(source_path: &Path) -> Result<()> {
         if basename.chars().any(char::is_control) {
             bail!("single-file archive source basename contains a control character");
         }
-        if matches!(basename, CLAIM_MARKER | COMPLETION_MARKER) {
+        if is_reserved_marker_name(basename) {
             bail!("archive source filename conflicts with a reserved archive marker");
         }
         return Ok(());
     }
     if metadata.is_dir() {
-        for marker in [CLAIM_MARKER, COMPLETION_MARKER] {
+        for marker in [
+            IGNORE_MARKER,
+            CLAIM_MARKER,
+            COMPLETION_MARKER,
+            PUBLISH_MARKER,
+        ] {
             match fs::symlink_metadata(source_path.join(marker)) {
                 Ok(_) => bail!("archive source contains a reserved archive marker at its root"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1527,37 +1893,8 @@ fn validate_target(target: &RcloneTargetSnapshot) -> Result<()> {
     if target.rclone_config.as_os_str().is_empty() {
         bail!("rclone config path may not be empty");
     }
-    let (remote_name, remote_path) = validate_named_remote(&target.remote_root, "remote root")?;
-    // Empty is accepted only for recovery of layout-v1 job snapshots. New catalog-v2 libraries
-    // always persist an explicit external remote workspace.
-    if target.remote_workspace_root.is_empty() {
-        return Ok(());
-    }
-    let (workspace_name, workspace_path) =
-        validate_named_remote(&target.remote_workspace_root, "remote workspace root")?;
-    if remote_name != workspace_name {
-        bail!("rclone remote workspace must use the same named remote as the media root");
-    }
-    let remote_path = Path::new(remote_path);
-    let workspace_path = Path::new(workspace_path);
-    if remote_path == workspace_path
-        || remote_path.starts_with(workspace_path)
-        || workspace_path.starts_with(remote_path)
-    {
-        bail!("rclone remote workspace must not overlap the media root");
-    }
+    validate_named_remote(&target.remote_root, "remote root")?;
     Ok(())
-}
-
-fn effective_remote_workspace_root(target: &RcloneTargetSnapshot) -> String {
-    if target.remote_workspace_root.is_empty() {
-        remote_child(&target.remote_root, STAGING_DIRECTORY)
-    } else {
-        target
-            .remote_workspace_root
-            .trim_end_matches('/')
-            .to_string()
-    }
 }
 
 fn validate_named_remote<'a>(value: &'a str, label: &str) -> Result<(&'a str, &'a str)> {
@@ -1585,6 +1922,10 @@ fn validate_named_remote<'a>(value: &'a str, label: &str) -> Result<(&'a str, &'
         bail!("rclone {label} contains an unsafe path");
     }
     Ok((remote_name, path))
+}
+
+fn named_remote_name(value: &str) -> Option<&str> {
+    value.split_once(':').map(|(name, _)| name)
 }
 
 fn validate_options(options: &RcloneArchiveOptions) -> Result<()> {
@@ -1652,8 +1993,11 @@ fn normalize_relative_remote_path(path: &Path) -> Result<String> {
             _ => bail!("final remote path contains an unsafe component"),
         }
     }
-    if parts.is_empty() || parts[0] == STAGING_DIRECTORY {
-        bail!("final remote path conflicts with qb-manager's staging namespace");
+    let leaf = parts
+        .last()
+        .context("final remote path must contain a normal component")?;
+    if leaf.to_ascii_lowercase().ends_with(INCOMPLETE_SUFFIX) || is_reserved_marker_name(leaf) {
+        bail!("final remote path conflicts with qb-manager's incomplete publish protocol");
     }
     Ok(parts.join("/"))
 }
@@ -1672,8 +2016,31 @@ fn remote_child(parent: &str, child: &str) -> String {
     }
 }
 
-fn push_reserved_marker_excludes(args: &mut Vec<OsString>) {
-    for marker in [CLAIM_MARKER, COMPLETION_MARKER] {
+fn is_reserved_marker_name(value: &str) -> bool {
+    [
+        IGNORE_MARKER,
+        CLAIM_MARKER,
+        COMPLETION_MARKER,
+        PUBLISH_MARKER,
+    ]
+    .into_iter()
+    .any(|marker| value.eq_ignore_ascii_case(marker))
+}
+
+fn push_reserved_marker_excludes(
+    args: &mut Vec<OsString>,
+    publish_protocol: RclonePublishProtocol,
+) {
+    let markers: &[&str] = match publish_protocol {
+        RclonePublishProtocol::CopyMarkerV1 => &[CLAIM_MARKER, COMPLETION_MARKER],
+        RclonePublishProtocol::IncompleteRenameV2 => &[
+            IGNORE_MARKER,
+            CLAIM_MARKER,
+            COMPLETION_MARKER,
+            PUBLISH_MARKER,
+        ],
+    };
+    for marker in markers {
         args.push(OsString::from("--exclude"));
         args.push(OsString::from(format!("/{marker}")));
     }
@@ -1686,39 +2053,6 @@ fn remote_parent(remote: &str) -> Option<String> {
         return Some(remote[..=colon].to_string());
     }
     Some(remote[..slash].to_string())
-}
-
-fn staging_key(
-    target: &RcloneTargetSnapshot,
-    request: &RcloneArchiveRequest,
-    final_relative: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(target.library_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(request.job_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(
-        request
-            .manifest
-            .digest_sha256
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update([0]);
-    hasher.update(
-        request
-            .source_cleanup_sha256
-            .to_ascii_lowercase()
-            .as_bytes(),
-    );
-    hasher.update([0]);
-    hasher.update(final_relative.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn sanitize_diagnostic(value: &str, known_values: &[&str]) -> String {
@@ -1775,7 +2109,7 @@ fn url_userinfo_regex() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::Mutex;
 
     use super::*;
@@ -1794,6 +2128,7 @@ mod tests {
 
     fn request(source: PathBuf) -> RcloneArchiveRequest {
         RcloneArchiveRequest {
+            publish_protocol: RclonePublishProtocol::IncompleteRenameV2,
             job_id: "job-123".to_string(),
             source_path: source,
             final_relative_path: PathBuf::from("Movies/Example"),
@@ -1821,6 +2156,21 @@ mod tests {
             exit_code: Some(3),
             stdout: Vec::new(),
             stderr: b"not found".to_vec(),
+        }
+    }
+
+    fn json_log_output(successful: bool, message: Option<&str>) -> RcloneCommandOutput {
+        let mut stderr = message
+            .map(|message| serde_json::to_vec(&serde_json::json!({"msg": message})).unwrap())
+            .unwrap_or_default();
+        if !stderr.is_empty() {
+            stderr.push(b'\n');
+        }
+        RcloneCommandOutput {
+            success: successful,
+            exit_code: Some(if successful { 0 } else { 1 }),
+            stdout: Vec::new(),
+            stderr,
         }
     }
 
@@ -1878,6 +2228,299 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .context("unexpected rclone command in test")
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryRemote {
+        directories: HashSet<String>,
+        files: HashMap<String, Vec<u8>>,
+        dir_move: bool,
+        fail_activation_delete: bool,
+        fail_publish_proof: bool,
+        moveto_log_message: Option<String>,
+        duplicate_listing_name: Option<String>,
+    }
+
+    struct MemoryRunner {
+        remote: Mutex<MemoryRemote>,
+        commands: Mutex<Vec<RcloneCommand>>,
+    }
+
+    impl MemoryRunner {
+        fn new() -> Self {
+            let mut remote = MemoryRemote {
+                dir_move: true,
+                moveto_log_message: Some(NATIVE_DIR_MOVE_SUCCESS.to_string()),
+                ..MemoryRemote::default()
+            };
+            remote.directories.insert("Google:media".to_string());
+            Self {
+                remote: Mutex::new(remote),
+                commands: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn add_directory(&self, path: &str) {
+            let mut remote = self.remote.lock().unwrap();
+            add_remote_parents(&mut remote.directories, path);
+            remote.directories.insert(path.to_string());
+        }
+
+        fn add_file(&self, path: &str, contents: impl Into<Vec<u8>>) {
+            let mut remote = self.remote.lock().unwrap();
+            if let Some(parent) = remote_parent(path) {
+                add_remote_parents(&mut remote.directories, &parent);
+                remote.directories.insert(parent);
+            }
+            remote.files.insert(path.to_string(), contents.into());
+        }
+
+        fn set_dir_move(&self, supported: bool) {
+            self.remote.lock().unwrap().dir_move = supported;
+        }
+
+        fn set_fail_activation_delete(&self, fail: bool) {
+            self.remote.lock().unwrap().fail_activation_delete = fail;
+        }
+
+        fn set_fail_publish_proof(&self, fail: bool) {
+            self.remote.lock().unwrap().fail_publish_proof = fail;
+        }
+
+        fn set_moveto_log_message(&self, message: Option<&str>) {
+            self.remote.lock().unwrap().moveto_log_message = message.map(str::to_string);
+        }
+
+        fn set_duplicate_listing_name(&self, name: &str) {
+            self.remote.lock().unwrap().duplicate_listing_name = Some(name.to_string());
+        }
+
+        fn has_file(&self, path: &str) -> bool {
+            self.remote.lock().unwrap().files.contains_key(path)
+        }
+
+        fn has_directory(&self, path: &str) -> bool {
+            self.remote.lock().unwrap().directories.contains(path)
+        }
+    }
+
+    fn add_remote_parents(directories: &mut HashSet<String>, path: &str) {
+        let Some((remote, suffix)) = path.split_once(':') else {
+            return;
+        };
+        directories.insert(format!("{remote}:"));
+        let mut current = format!("{remote}:");
+        for component in suffix.trim_start_matches('/').split('/') {
+            if component.is_empty() {
+                continue;
+            }
+            current = remote_child(&current, component);
+            directories.insert(current.clone());
+        }
+    }
+
+    fn copy_local_directory(
+        source: &Path,
+        destination: &str,
+        remote: &mut MemoryRemote,
+    ) -> Result<()> {
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow!("test source name is not UTF-8"))?;
+            let remote_path = remote_child(destination, &name);
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                remote.directories.insert(remote_path.clone());
+                copy_local_directory(&entry.path(), &remote_path, remote)?;
+            } else {
+                remote.files.insert(remote_path, fs::read(entry.path())?);
+            }
+        }
+        Ok(())
+    }
+
+    impl RcloneCommandRunner for MemoryRunner {
+        fn run(&self, command: &RcloneCommand) -> Result<RcloneCommandOutput> {
+            self.commands.lock().unwrap().push(command.clone());
+            let args = string_args(command);
+            let verb = args
+                .first()
+                .map(String::as_str)
+                .context("missing rclone verb")?;
+            let mut remote = self.remote.lock().unwrap();
+            match verb {
+                "mkdir" => {
+                    let path = &args[1];
+                    add_remote_parents(&mut remote.directories, path);
+                    remote.directories.insert(path.clone());
+                    Ok(success(Vec::new()))
+                }
+                "lsjson" if args.iter().any(|arg| arg == "--stat") => {
+                    let path = &args[1];
+                    if remote.directories.contains(path) {
+                        return Ok(success(serde_json::to_vec(&serde_json::json!({
+                            "Name": path.rsplit('/').next().unwrap_or(path),
+                            "IsDir": true,
+                            "Size": -1
+                        }))?));
+                    }
+                    if let Some(contents) = remote.files.get(path) {
+                        return Ok(success(serde_json::to_vec(&serde_json::json!({
+                            "Name": path.rsplit('/').next().unwrap_or(path),
+                            "IsDir": false,
+                            "Size": contents.len()
+                        }))?));
+                    }
+                    Ok(missing())
+                }
+                "lsjson" => {
+                    let parent = args[1].trim_end_matches('/');
+                    let prefix = format!("{parent}/");
+                    let mut entries = Vec::new();
+                    for path in &remote.directories {
+                        if let Some(child) = path.strip_prefix(&prefix) {
+                            if !child.is_empty() && !child.contains('/') {
+                                entries.push(serde_json::json!({"Name": child, "IsDir": true}));
+                            }
+                        }
+                    }
+                    for path in remote.files.keys() {
+                        if let Some(child) = path.strip_prefix(&prefix) {
+                            if !child.is_empty() && !child.contains('/') {
+                                entries.push(serde_json::json!({"Name": child, "IsDir": false}));
+                            }
+                        }
+                    }
+                    if let Some(name) = &remote.duplicate_listing_name {
+                        entries.push(serde_json::json!({"Name": name, "IsDir": true}));
+                    }
+                    Ok(success(serde_json::to_vec(&entries)?))
+                }
+                "copyto" => {
+                    let source = Path::new(&args[1]);
+                    let destination = &args[2];
+                    if remote.fail_publish_proof && destination.ends_with(PUBLISH_MARKER) {
+                        return Ok(RcloneCommandOutput {
+                            success: false,
+                            exit_code: Some(1),
+                            stdout: Vec::new(),
+                            stderr: b"synthetic publish proof failure".to_vec(),
+                        });
+                    }
+                    if args.iter().any(|arg| arg == "--immutable")
+                        && remote.files.contains_key(destination)
+                    {
+                        return Ok(RcloneCommandOutput {
+                            success: false,
+                            exit_code: Some(1),
+                            stdout: Vec::new(),
+                            stderr: b"immutable destination exists".to_vec(),
+                        });
+                    }
+                    if let Some(parent) = remote_parent(destination) {
+                        add_remote_parents(&mut remote.directories, &parent);
+                    }
+                    remote.files.insert(destination.clone(), fs::read(source)?);
+                    Ok(success(Vec::new()))
+                }
+                "copy" => {
+                    let source = Path::new(&args[1]);
+                    let destination = &args[2];
+                    add_remote_parents(&mut remote.directories, destination);
+                    remote.directories.insert(destination.clone());
+                    copy_local_directory(source, destination, &mut remote)?;
+                    Ok(success(Vec::new()))
+                }
+                "check" => Ok(success(Vec::new())),
+                "size" => {
+                    let root = args[1].trim_end_matches('/');
+                    let prefix = format!("{root}/");
+                    let excluded = args
+                        .windows(2)
+                        .filter(|pair| pair[0] == "--exclude")
+                        .map(|pair| pair[1].trim_start_matches('/').to_string())
+                        .collect::<HashSet<_>>();
+                    let mut count = 0_u64;
+                    let mut bytes = 0_u64;
+                    for (path, contents) in &remote.files {
+                        if !path.starts_with(&prefix) {
+                            continue;
+                        }
+                        let basename = path.rsplit('/').next().unwrap_or(path);
+                        if excluded.contains(basename) {
+                            continue;
+                        }
+                        count += 1;
+                        bytes += contents.len() as u64;
+                    }
+                    Ok(success(size_bytes(count, bytes)))
+                }
+                "cat" => remote
+                    .files
+                    .get(&args[1])
+                    .cloned()
+                    .map(success)
+                    .map(Ok)
+                    .unwrap_or_else(|| Ok(missing())),
+                "backend" => Ok(success(serde_json::to_vec(&serde_json::json!({
+                    "Features": {"DirMove": remote.dir_move}
+                }))?)),
+                "moveto" => {
+                    let source = args[1].trim_end_matches('/').to_string();
+                    let destination = args[2].trim_end_matches('/').to_string();
+                    if !remote.dir_move || remote.directories.contains(&destination) {
+                        return Ok(RcloneCommandOutput {
+                            success: false,
+                            exit_code: Some(1),
+                            stdout: Vec::new(),
+                            stderr: b"directory move unavailable or destination exists".to_vec(),
+                        });
+                    }
+                    let source_prefix = format!("{source}/");
+                    let moved_directories = remote
+                        .directories
+                        .iter()
+                        .filter(|path| **path == source || path.starts_with(&source_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let moved_files = remote
+                        .files
+                        .keys()
+                        .filter(|path| path.starts_with(&source_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for path in moved_directories {
+                        remote.directories.remove(&path);
+                        remote
+                            .directories
+                            .insert(path.replacen(&source, &destination, 1));
+                    }
+                    for path in moved_files {
+                        let contents = remote.files.remove(&path).unwrap();
+                        remote
+                            .files
+                            .insert(path.replacen(&source, &destination, 1), contents);
+                    }
+                    Ok(json_log_output(true, remote.moveto_log_message.as_deref()))
+                }
+                "deletefile" => {
+                    if remote.fail_activation_delete {
+                        return Ok(RcloneCommandOutput {
+                            success: false,
+                            exit_code: Some(1),
+                            stdout: Vec::new(),
+                            stderr: b"synthetic activation failure".to_vec(),
+                        });
+                    }
+                    remote.files.remove(&args[1]);
+                    Ok(success(Vec::new()))
+                }
+                other => bail!("unsupported memory rclone command: {other} {args:?}"),
+            }
         }
     }
 
@@ -1957,7 +2600,7 @@ mod tests {
         }
 
         let command = RcloneCommand {
-            operation: RcloneOperation::FinalCopy,
+            operation: RcloneOperation::PublishRename,
             description: "copy payload".to_string(),
             program: PathBuf::from("/usr/bin/rclone"),
             args: vec![OsString::from("copy")],
@@ -1997,7 +2640,7 @@ mod tests {
         assert_eq!(events[5].exit_code, None);
         assert!(events
             .iter()
-            .all(|event| event.operation == RcloneOperation::FinalCopy));
+            .all(|event| event.operation == RcloneOperation::PublishRename));
     }
 
     #[test]
@@ -2032,7 +2675,12 @@ mod tests {
     #[test]
     fn planner_validation_rejects_reserved_rclone_marker_names() {
         let root = tempfile::tempdir().unwrap();
-        for marker in [CLAIM_MARKER, COMPLETION_MARKER] {
+        for marker in [
+            IGNORE_MARKER,
+            CLAIM_MARKER,
+            COMPLETION_MARKER,
+            PUBLISH_MARKER,
+        ] {
             let single = root.path().join(marker);
             fs::write(&single, b"media").unwrap();
             let error = validate_rclone_archive_source_names(&single).unwrap_err();
@@ -2086,281 +2734,581 @@ mod tests {
     }
 
     #[test]
-    fn completed_claim_and_marker_recover_even_after_local_source_is_gone() {
-        let request = request(PathBuf::from("/already/deleted"));
+    fn completed_final_recovers_without_local_source_or_remote_mutation() {
+        let mut request = request(PathBuf::from("/already/deleted"));
+        request.publish_protocol = RclonePublishProtocol::CopyMarkerV1;
+        // These names were not reserved by copy_marker_v1 and must remain ordinary manifest
+        // payload during verification.
+        request.manifest.file_count = 4;
+        request.manifest.total_bytes = 1241;
         let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
-        let claim = marker_bytes(MarkerKind::Claim, &request, &paths);
-        let completion = marker_bytes(MarkerKind::Completion, &request, &paths);
-        let size = size_bytes(request.manifest.file_count, request.manifest.total_bytes);
-        let runner = QueueRunner::new(vec![
-            success(Vec::new()), // create final parent
-            success(Vec::new()), // final stat
-            success(Vec::new()), // initial completion marker stat
-            success(completion.clone()),
-            success(Vec::new()), // claim stat during committed verification
-            success(claim),
-            success(Vec::new()), // completion stat during committed verification
-            success(completion),
-            success(size),
-            missing(),           // staging stat during best-effort cleanup
-            success(Vec::new()), // staging parent exists
-        ]);
+        let runner = MemoryRunner::new();
+        runner.add_directory(&paths.final_path);
+        runner.add_file(
+            &paths.final_claim,
+            marker_bytes(MarkerKind::Claim, &request, &paths),
+        );
+        runner.add_file(
+            &paths.final_marker,
+            marker_bytes(MarkerKind::Completion, &request, &paths),
+        );
+        runner.add_file(&remote_child(&paths.final_path, "one.mkv"), vec![0; 600]);
+        runner.add_file(&remote_child(&paths.final_path, "two.srt"), vec![0; 634]);
+        runner.add_file(&paths.final_ignore, vec![0; 3]);
+        runner.add_file(&paths.final_publish, vec![0; 4]);
         let backend =
             RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
                 .unwrap();
 
         let result = backend.archive_after_mount_verified(&request).unwrap();
+
         assert_eq!(
             result.disposition,
             RcloneCommitDisposition::AlreadyCommitted
         );
         assert!(result.source_may_be_deleted);
-        assert!(backend.runner.outputs.lock().unwrap().is_empty());
+        assert!(!backend.runner.has_directory(&paths.incomplete_path));
+        let commands = backend.runner.commands.lock().unwrap();
+        assert!(!commands.iter().any(|command| {
+            matches!(
+                command.args.first().and_then(|arg| arg.to_str()),
+                Some("mkdir" | "copy" | "copyto" | "moveto" | "deletefile")
+            )
+        }));
     }
 
     #[test]
-    fn matching_staging_marker_is_repaired_then_claimed_copied_and_completed_last() {
+    fn new_archive_uses_incomplete_rename_and_activates_last() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("one.mkv"), b"1234").unwrap();
-        fs::write(root.path().join("two.srt"), b"123456").unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        fs::write(root.path().join("two.srt"), vec![0; 6]).unwrap();
         let mut request = request(root.path().to_path_buf());
         request.manifest.file_count = 2;
         request.manifest.total_bytes = 10;
         let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
-        let completion = marker_bytes(MarkerKind::Completion, &request, &paths);
-        let claim = marker_bytes(MarkerKind::Claim, &request, &paths);
-        let size = size_bytes(2, 10);
-        let runner = QueueRunner::new(vec![
-            success(Vec::new()), // create final parent
-            missing(),           // final stat
-            success(Vec::new()), // final parent stat: final is absent
-            success(Vec::new()), // create staging root
-            success(Vec::new()), // staging stat: reusable staging exists
-            success(Vec::new()), // staging marker stat
-            success(completion.clone()),
-            success(Vec::new()), // repair/re-upload source into staging
-            success(Vec::new()), // check source against staging
-            success(size.clone()),
-            missing(),           // second final stat
-            success(Vec::new()), // final parent stat
-            success(Vec::new()), // upload claim marker
-            success(Vec::new()), // claim stat after upload
-            success(claim.clone()),
-            success(size_bytes(0, 0)), // newly claimed final is empty
-            success(Vec::new()),       // remote staging -> final copy
-            success(Vec::new()),       // check staging against final
-            success(size),
-            success(Vec::new()), // check source against final
-            success(Vec::new()), // final claim stat before completion
-            success(claim),
-            success(Vec::new()), // upload final completion marker
-            success(Vec::new()), // final completion marker stat
-            success(completion),
-            success(Vec::new()), // staging exists for best-effort cleanup
-            success(Vec::new()), // staging completion marker still exists
-            success(marker_bytes(MarkerKind::Completion, &request, &paths)),
-            success(Vec::new()), // purge staging
-        ]);
         let events = Mutex::new(Vec::new());
-        let backend =
-            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap()
-                .with_observer(|event: &RcloneEvent| {
-                    events.lock().unwrap().push(event.clone());
-                });
+        let backend = RcloneArchiveBackend::with_runner(
+            target(),
+            RcloneArchiveOptions::default(),
+            MemoryRunner::new(),
+        )
+        .unwrap()
+        .with_observer(|event: &RcloneEvent| events.lock().unwrap().push(event.clone()));
 
         let result = backend.archive_after_mount_verified(&request).unwrap();
+
         assert_eq!(result.disposition, RcloneCommitDisposition::Committed);
-        assert!(backend.runner.inner().outputs.lock().unwrap().is_empty());
+        assert!(result.source_may_be_deleted);
         assert!(root.path().join("one.mkv").is_file());
         assert!(root.path().join("two.srt").is_file());
-        let commands = backend.runner.inner().commands.lock().unwrap();
-        assert!(!commands
-            .iter()
-            .any(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("moveto")));
+        let runner = backend.runner.inner();
+        assert!(runner.has_directory(&paths.final_path));
+        assert!(!runner.has_directory(&paths.incomplete_path));
+        assert!(runner.has_file(&paths.final_claim));
+        assert!(runner.has_file(&paths.final_marker));
+        assert!(runner.has_file(&paths.final_publish));
+        assert!(!runner.has_file(&paths.final_ignore));
 
-        let uploads_to_staging = commands
+        let commands = runner.commands.lock().unwrap();
+        let media_mutations = commands
             .iter()
             .filter(|command| {
-                let args = string_args(command);
-                matches!(args.first().map(String::as_str), Some("copy" | "copyto"))
-                    && args.get(2).is_some_and(|arg| arg == &paths.staging_path)
+                matches!(
+                    command.args.first().and_then(|arg| arg.to_str()),
+                    Some("copy" | "copyto" | "moveto" | "deletefile")
+                )
             })
-            .count();
-        assert_eq!(
-            uploads_to_staging, 1,
-            "matching staging marker must be repaired"
-        );
+            .collect::<Vec<_>>();
+        let first_destination = string_args(media_mutations[0]);
+        let second_destination = string_args(media_mutations[1]);
+        assert_eq!(first_destination[2], paths.incomplete_claim);
+        assert_eq!(second_destination[2], paths.incomplete_ignore);
 
-        let remote_copy = commands
+        let rename = commands
             .iter()
-            .find(|command| {
-                let args = string_args(command);
-                args.first().is_some_and(|arg| arg == "copy")
-                    && args.get(1).is_some_and(|arg| arg == &paths.staging_path)
-                    && args.get(2).is_some_and(|arg| arg == &paths.final_path)
-            })
-            .expect("remote staging payload copy");
-        let remote_copy_args = string_args(remote_copy);
-        assert!(remote_copy_args
+            .find(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("moveto"))
+            .expect("server-side directory rename");
+        let rename_args = string_args(rename);
+        assert_eq!(rename_args[1], paths.incomplete_path);
+        assert_eq!(rename_args[2], paths.final_path);
+        assert!(rename_args.iter().any(|arg| arg == "--immutable"));
+        assert!(rename_args
             .windows(2)
-            .any(|pair| pair == ["--exclude", "/.qb-manager-claim.json"]));
-        assert!(remote_copy_args
+            .any(|pair| pair == ["--log-level", "INFO"]));
+        assert!(rename_args.iter().any(|arg| arg == "--use-json-log"));
+        assert!(!rename_args
             .windows(2)
-            .any(|pair| pair == ["--exclude", "/.qb-manager-complete.json"]));
-
-        let completion_upload = commands
+            .any(|pair| pair == ["--log-level", "ERROR"]));
+        assert!(!rename_args.iter().any(|arg| arg == "--exclude"));
+        assert!(!commands.iter().any(|command| {
+            let args = string_args(command);
+            args.first().is_some_and(|arg| arg == "copy")
+                && args.get(1).is_some_and(|arg| arg.starts_with("Google:"))
+        }));
+        let rename_position = commands
+            .iter()
+            .position(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("moveto"))
+            .unwrap();
+        let proof_position = commands
             .iter()
             .position(|command| {
                 let args = string_args(command);
                 args.first().is_some_and(|arg| arg == "copyto")
-                    && args.get(2).is_some_and(|arg| arg == &paths.final_marker)
+                    && args.get(2) == Some(&paths.final_publish)
             })
-            .expect("final completion marker upload");
-        assert!(commands[..completion_upload].iter().any(|command| {
-            let args = string_args(command);
-            args.first().is_some_and(|arg| arg == "check")
-                && args.get(1).is_some_and(|arg| arg == &paths.staging_path)
-                && args.get(2).is_some_and(|arg| arg == &paths.final_path)
-        }));
-        assert!(!commands[completion_upload + 1..].iter().any(|command| {
+            .unwrap();
+        assert!(proof_position > rename_position);
+        for command in commands.iter().filter(|command| {
             matches!(
                 command.args.first().and_then(|arg| arg.to_str()),
-                Some("copy" | "copyto")
+                Some("check" | "size")
             )
-        }));
-
-        let events = events.lock().unwrap();
-        for command in commands.iter() {
-            let lifecycle = events
-                .iter()
-                .filter(|event| {
-                    event.operation == command.operation && event.description == command.description
-                })
-                .map(|event| event.status)
-                .collect::<Vec<_>>();
-            assert!(lifecycle.contains(&RcloneEventStatus::Running));
-            assert!(lifecycle.contains(&RcloneEventStatus::Completed));
+        }) {
+            let args = string_args(command);
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["--exclude", "/.qb-manager-publish.json"]));
         }
+        let delete_position = commands
+            .iter()
+            .position(|command| {
+                command.args.first().and_then(|arg| arg.to_str()) == Some("deletefile")
+            })
+            .unwrap();
+        assert!(delete_position > proof_position);
+        let final_verify_position = commands
+            .iter()
+            .rposition(|command| command.operation == RcloneOperation::FinalVerify)
+            .unwrap();
+        assert!(delete_position > final_verify_position);
+
         let operations = events
+            .lock()
+            .unwrap()
             .iter()
             .map(|event| event.operation)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         for operation in [
-            RcloneOperation::StagingPrepare,
-            RcloneOperation::StagingUpload,
-            RcloneOperation::StagingVerify,
-            RcloneOperation::Claim,
-            RcloneOperation::FinalCopy,
+            RcloneOperation::IncompletePrepare,
+            RcloneOperation::IncompleteUpload,
+            RcloneOperation::IncompleteVerify,
+            RcloneOperation::PublishRename,
             RcloneOperation::FinalVerify,
-            RcloneOperation::CompletionMarker,
-            RcloneOperation::StagingCleanup,
+            RcloneOperation::Activate,
         ] {
             assert!(operations.contains(&operation), "missing {operation:?}");
         }
     }
 
     #[test]
-    fn partial_final_with_matching_claim_is_retryable() {
-        let request = request(PathBuf::from("/downloads/example"));
+    fn sealed_incomplete_recovers_without_local_source() {
+        let request = request(PathBuf::from("/already/deleted"));
         let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
-        let claim = marker_bytes(MarkerKind::Claim, &request, &paths);
-        let runner = QueueRunner::new(vec![
-            success(Vec::new()), // final exists
-            missing(),           // completion marker is absent
-            success(Vec::new()), // final exists as marker parent
-            success(Vec::new()), // claim exists
-            success(claim),
-        ]);
-        let backend =
-            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap();
-
-        let disposition = backend.ensure_final_claim(&request, &paths).unwrap();
-        assert!(matches!(disposition, FinalClaimDisposition::Claimed));
-        assert!(backend.runner.outputs.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn partial_final_without_claim_fails_closed_before_any_copy() {
-        let request = request(PathBuf::from("/downloads/example"));
-        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
-        let runner = QueueRunner::new(vec![
-            success(Vec::new()), // final exists
-            missing(),           // completion marker is absent
-            success(Vec::new()), // final exists as marker parent
-            missing(),           // claim is absent
-            success(Vec::new()), // final exists as claim parent
-        ]);
-        let backend =
-            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap();
-
-        let error = backend.ensure_final_claim(&request, &paths).unwrap_err();
-        assert!(format!("{error:#}").contains("matching qb-manager claim"));
-        let commands = backend.runner.commands.lock().unwrap();
-        assert!(!commands.iter().any(|command| {
-            matches!(
-                command.args.first().and_then(|arg| arg.to_str()),
-                Some("copy" | "copyto")
-            )
-        }));
-    }
-
-    #[test]
-    fn competing_claim_race_is_detected_before_payload_copy() {
-        let archive_request = request(PathBuf::from("/downloads/example"));
-        let paths = RemoteTransactionPaths::new(&target(), &archive_request).unwrap();
-        let mut competing_request = request(PathBuf::from("/downloads/other"));
-        competing_request.job_id = "other-job".to_string();
-        let competing = marker_bytes(MarkerKind::Claim, &competing_request, &paths);
-        let runner = QueueRunner::new(vec![
-            missing(),           // final is initially absent
-            success(Vec::new()), // final parent exists
-            success(Vec::new()), // claim copy raced with another writer
-            success(Vec::new()), // claim path exists after copy
-            success(competing),
-        ]);
-        let backend =
-            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap();
-
-        let error = backend
-            .ensure_final_claim(&archive_request, &paths)
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("different archive transaction"));
-        let commands = backend.runner.commands.lock().unwrap();
-        assert_eq!(
-            commands
-                .iter()
-                .filter(
-                    |command| command.args.first().and_then(|arg| arg.to_str()) == Some("copyto")
-                )
-                .count(),
-            1
+        let runner = MemoryRunner::new();
+        runner.add_directory(&paths.incomplete_path);
+        runner.add_file(
+            &paths.incomplete_claim,
+            marker_bytes(MarkerKind::Claim, &request, &paths),
         );
-        assert!(!commands
+        runner.add_file(
+            &paths.incomplete_marker,
+            marker_bytes(MarkerKind::Completion, &request, &paths),
+        );
+        runner.add_file(&paths.incomplete_ignore, Vec::new());
+        runner.add_file(
+            &remote_child(&paths.incomplete_path, "one.mkv"),
+            vec![0; 600],
+        );
+        runner.add_file(
+            &remote_child(&paths.incomplete_path, "two.srt"),
+            vec![0; 634],
+        );
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let result = backend.archive_after_mount_verified(&request).unwrap();
+
+        assert_eq!(result.disposition, RcloneCommitDisposition::Committed);
+        assert!(backend.runner.has_directory(&paths.final_path));
+        assert!(!backend.runner.has_directory(&paths.incomplete_path));
+        assert!(!backend.runner.has_file(&paths.final_ignore));
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
             .iter()
-            .any(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("copy")));
+            .any(|command| {
+                matches!(
+                    command.args.first().and_then(|arg| arg.to_str()),
+                    Some("copy")
+                )
+            }));
     }
 
     #[test]
-    fn markers_and_staging_bind_the_captured_source_identity() {
-        let original = request(PathBuf::from("/downloads/example"));
-        let original_paths = RemoteTransactionPaths::new(&target(), &original).unwrap();
-        let claim = CompletionMarker::new(MarkerKind::Claim, &original, &original_paths);
+    fn renamed_but_ignored_final_recovers_activation() {
+        let request = request(PathBuf::from("/already/deleted"));
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.add_directory(&paths.final_path);
+        runner.add_file(
+            &paths.final_claim,
+            marker_bytes(MarkerKind::Claim, &request, &paths),
+        );
+        runner.add_file(
+            &paths.final_marker,
+            marker_bytes(MarkerKind::Completion, &request, &paths),
+        );
+        runner.add_file(
+            &paths.final_publish,
+            marker_bytes(MarkerKind::Publish, &request, &paths),
+        );
+        runner.add_file(&paths.final_ignore, Vec::new());
+        runner.add_file(&remote_child(&paths.final_path, "one.mkv"), vec![0; 600]);
+        runner.add_file(&remote_child(&paths.final_path, "two.srt"), vec![0; 634]);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
 
-        // The payload layout is deliberately identical. Only the stable cleanup capture (root
-        // and per-path identities) differs, so neither a claim nor staging may be reused.
+        let result = backend.archive_after_mount_verified(&request).unwrap();
+
+        assert_eq!(
+            result.disposition,
+            RcloneCommitDisposition::AlreadyCommitted
+        );
+        assert!(!backend.runner.has_file(&paths.final_ignore));
+        assert!(backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                command.operation == RcloneOperation::Activate
+                    && command.args.first().and_then(|arg| arg.to_str()) == Some("deletefile")
+            }));
+    }
+
+    #[test]
+    fn final_and_incomplete_conflict_fails_before_payload_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), b"media").unwrap();
+        let request = request(root.path().to_path_buf());
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.add_directory(&paths.final_path);
+        runner.add_directory(&paths.incomplete_path);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(format!("{error:#}").contains("both exist"));
+        assert!(error
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                matches!(
+                    command.args.first().and_then(|arg| arg.to_str()),
+                    Some("copy" | "copyto" | "moveto" | "deletefile")
+                )
+            }));
+    }
+
+    #[test]
+    fn duplicate_or_non_directory_destination_is_typed_needs_attention() {
+        let request = request(PathBuf::from("/already/deleted"));
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+
+        let duplicate = MemoryRunner::new();
+        duplicate.add_directory(&paths.final_path);
+        duplicate.set_duplicate_listing_name(&paths.final_leaf);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), duplicate)
+                .unwrap();
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+        assert!(error
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(error.to_string().contains("duplicate"));
+
+        let non_directory = MemoryRunner::new();
+        non_directory.add_file(&paths.final_path, b"not a directory".to_vec());
+        let backend = RcloneArchiveBackend::with_runner(
+            target(),
+            RcloneArchiveOptions::default(),
+            non_directory,
+        )
+        .unwrap();
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+        assert!(error
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(error.to_string().contains("non-directory"));
+    }
+
+    #[test]
+    fn competing_incomplete_claim_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), b"media").unwrap();
+        let request = request(root.path().to_path_buf());
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let mut competitor = request.clone();
+        competitor.job_id = "other-job".to_string();
+        let runner = MemoryRunner::new();
+        runner.add_directory(&paths.incomplete_path);
+        runner.add_file(
+            &paths.incomplete_claim,
+            marker_bytes(MarkerKind::Claim, &competitor, &paths),
+        );
+        runner.add_file(&paths.incomplete_ignore, Vec::new());
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(format!("{error:#}").contains("different archive transaction"));
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                matches!(
+                    command.args.first().and_then(|arg| arg.to_str()),
+                    Some("copy" | "moveto" | "deletefile")
+                )
+            }));
+    }
+
+    #[test]
+    fn missing_native_dir_move_keeps_sealed_incomplete_hidden() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.set_dir_move(false);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(format!("{error:#}").contains("does not advertise"));
+        assert!(backend.runner.has_directory(&paths.incomplete_path));
+        assert!(backend.runner.has_file(&paths.incomplete_ignore));
+        assert!(!backend.runner.has_directory(&paths.final_path));
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                command.args.first().and_then(|arg| arg.to_str()) == Some("moveto")
+            }));
+    }
+
+    #[test]
+    fn directory_move_evidence_uses_only_json_msg_and_recognizes_stock_rclone_messages() {
+        for message in [
+            format!("{DIR_MOVE_FALLBACK_FAILED}: directory not found"),
+            format!("{DIR_MOVE_FALLBACK_CANT}: directory already exists"),
+            "backend-specific fallback to file moves after native rename refusal".to_string(),
+        ] {
+            let evidence = directory_move_evidence(&json_log_output(true, Some(&message)));
+            assert!(evidence.fallback, "missed {message:?}");
+            assert!(!evidence.native_success);
+        }
+        let evidence =
+            directory_move_evidence(&json_log_output(true, Some(NATIVE_DIR_MOVE_SUCCESS)));
+        assert!(evidence.native_success);
+        assert!(!evidence.fallback);
+
+        let spoof = serde_json::to_vec(&serde_json::json!({
+            "msg": "unrelated",
+            "object": DIR_MOVE_FALLBACK_FAILED,
+            "path": NATIVE_DIR_MOVE_SUCCESS,
+        }))
+        .unwrap();
+        let evidence = directory_move_evidence(&RcloneCommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: spoof,
+            stderr: DIR_MOVE_FALLBACK_CANT.as_bytes().to_vec(),
+        });
+        assert_eq!(evidence, DirectoryMoveEvidence::default());
+    }
+
+    #[test]
+    fn successful_moveto_without_native_success_evidence_requires_attention() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.set_moveto_log_message(None);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(error
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(backend.runner.has_directory(&paths.final_path));
+        assert!(backend.runner.has_file(&paths.final_ignore));
+        assert!(!backend.runner.has_file(&paths.final_publish));
+    }
+
+    #[test]
+    fn fallback_that_forms_final_stays_needs_attention_on_every_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.set_moveto_log_message(Some(DIR_MOVE_FALLBACK_FAILED));
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let first = backend.archive_after_mount_verified(&request).unwrap_err();
+        assert!(first
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(backend.runner.has_directory(&paths.final_path));
+        assert!(backend.runner.has_file(&paths.final_ignore));
+        assert!(!backend.runner.has_file(&paths.final_publish));
+
+        let second = backend.archive_after_mount_verified(&request).unwrap_err();
+        assert!(second
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(backend.runner.has_file(&paths.final_ignore));
+        assert!(!backend.runner.has_file(&paths.final_publish));
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                command.operation == RcloneOperation::Activate
+                    && command.args.first().and_then(|arg| arg.to_str()) == Some("deletefile")
+            }));
+    }
+
+    #[test]
+    fn native_move_with_publish_proof_failure_requires_attention_before_activation() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.set_fail_publish_proof(true);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(error
+            .downcast_ref::<RcloneArchiveNeedsAttention>()
+            .is_some());
+        assert!(backend.runner.has_directory(&paths.final_path));
+        assert!(backend.runner.has_file(&paths.final_ignore));
+        assert!(!backend.runner.has_file(&paths.final_publish));
+    }
+
+    #[test]
+    fn legacy_protocol_never_starts_a_new_upload() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.publish_protocol = RclonePublishProtocol::CopyMarkerV1;
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let backend = RcloneArchiveBackend::with_runner(
+            target(),
+            RcloneArchiveOptions::default(),
+            MemoryRunner::new(),
+        )
+        .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(error.to_string().contains("verification-only"));
+        assert!(!backend.runner.has_directory(&paths.incomplete_path));
+        assert!(!backend
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| {
+                matches!(
+                    command.args.first().and_then(|arg| arg.to_str()),
+                    Some("copy" | "copyto" | "moveto")
+                )
+            }));
+    }
+
+    #[test]
+    fn activation_failure_never_authorizes_source_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("one.mkv"), vec![0; 4]).unwrap();
+        let mut request = request(root.path().to_path_buf());
+        request.manifest.file_count = 1;
+        request.manifest.total_bytes = 4;
+        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
+        let runner = MemoryRunner::new();
+        runner.set_fail_activation_delete(true);
+        let backend =
+            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
+                .unwrap();
+
+        let error = backend.archive_after_mount_verified(&request).unwrap_err();
+
+        assert!(format!("{error:#}").contains("activate published archive"));
+        assert!(root.path().join("one.mkv").is_file());
+        assert!(backend.runner.has_directory(&paths.final_path));
+        assert!(backend.runner.has_file(&paths.final_ignore));
+    }
+
+    #[test]
+    fn markers_bind_the_captured_source_identity() {
+        let original = request(PathBuf::from("/downloads/example"));
+        let paths = RemoteTransactionPaths::new(&target(), &original).unwrap();
+        let claim = CompletionMarker::new(MarkerKind::Claim, &original, &paths);
         let mut replaced_source = original.clone();
         replaced_source.source_cleanup_sha256 = "c".repeat(64);
-        let replaced_paths = RemoteTransactionPaths::new(&target(), &replaced_source).unwrap();
 
-        assert_eq!(original.manifest, replaced_source.manifest);
-        assert_ne!(original_paths.staging_path, replaced_paths.staging_path);
         let error =
-            ensure_marker_matches(&claim, MarkerKind::Claim, &replaced_source, &original_paths)
-                .unwrap_err();
+            ensure_marker_matches(&claim, MarkerKind::Claim, &replaced_source, &paths).unwrap_err();
+
         assert!(error.to_string().contains("different archive transaction"));
     }
 
@@ -2387,44 +3335,24 @@ mod tests {
     }
 
     #[test]
-    fn best_effort_cleanup_never_purges_unclaimed_staging() {
-        let request = request(PathBuf::from("/already/deleted"));
-        let paths = RemoteTransactionPaths::new(&target(), &request).unwrap();
-        let runner = QueueRunner::new(vec![
-            success(Vec::new()), // staging exists
-            missing(),           // staging marker is missing
-            success(Vec::new()), // staging is the marker parent
-        ]);
-        let backend =
-            RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap();
-
-        backend.cleanup_staging_best_effort(&request, &paths);
-
-        assert!(backend.runner.outputs.lock().unwrap().is_empty());
-        assert!(!backend
-            .runner
-            .commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("purge")));
-    }
-
-    #[test]
-    fn destination_path_and_staging_key_are_stable_and_safe() {
+    fn destination_and_incomplete_paths_are_stable_and_safe() {
         let base_request = request(PathBuf::from("/downloads/example"));
         let first = RemoteTransactionPaths::new(&target(), &base_request).unwrap();
         let second = RemoteTransactionPaths::new(&target(), &base_request).unwrap();
-        assert_eq!(first.staging_path, second.staging_path);
-        assert!(first
-            .staging_path
-            .starts_with("Google:qb-manager-archive/cloud-google/"));
+        assert_eq!(first.incomplete_path, second.incomplete_path);
         assert_eq!(first.final_path, "Google:media/Movies/Example");
+        assert_eq!(
+            first.incomplete_path,
+            "Google:media/Movies/Example.incomplete"
+        );
 
         let mut unsafe_request = request(PathBuf::from("/downloads/example"));
         unsafe_request.final_relative_path = PathBuf::from("../escape");
         assert!(validate_request(&unsafe_request).is_err());
+
+        let mut reserved_request = request(PathBuf::from("/downloads/example"));
+        reserved_request.final_relative_path = PathBuf::from("Movies/Example.INCOMPLETE");
+        assert!(validate_request(&reserved_request).is_err());
     }
 
     #[test]
@@ -2454,13 +3382,25 @@ mod tests {
     }
 
     #[test]
-    fn target_requires_external_workspace_on_the_same_named_remote() {
-        let mut different_remote = target();
-        different_remote.remote_workspace_root = "Other:qb-manager-archive".to_string();
-        assert!(validate_target(&different_remote).is_err());
-
-        let mut nested = target();
-        nested.remote_workspace_root = "Google:media/.workspace".to_string();
-        assert!(validate_target(&nested).is_err());
+    fn legacy_remote_workspace_is_ignored_by_new_transactions() {
+        for compatibility_value in [
+            "",
+            "Other:old-workspace",
+            "Google:media/.old-workspace",
+            "legacy value no longer interpreted",
+        ] {
+            let mut snapshot = target();
+            snapshot.remote_workspace_root = compatibility_value.to_string();
+            assert!(validate_target(&snapshot).is_ok());
+            let paths = RemoteTransactionPaths::new(
+                &snapshot,
+                &request(PathBuf::from("/downloads/example")),
+            )
+            .unwrap();
+            assert_eq!(
+                paths.incomplete_path,
+                "Google:media/Movies/Example.incomplete"
+            );
+        }
     }
 }

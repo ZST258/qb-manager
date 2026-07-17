@@ -395,7 +395,17 @@ impl Library {
                     if paths_overlap(mount_path, workspace_root) {
                         bail!("library {} workspace_root overlaps its mount_path", self.id);
                     }
-                    validate_remote_workspace_root(remote_root, remote_workspace_root, &self.id)?;
+                    // `remote_workspace_root` belonged to the legacy copy-and-marker publish
+                    // protocol. Keep validating it when present so historical catalogs remain
+                    // safe to load and edit, but new incomplete-rename archives do not require a
+                    // second remote workspace.
+                    if !remote_workspace_root.is_empty() {
+                        validate_remote_workspace_root(
+                            remote_root,
+                            remote_workspace_root,
+                            &self.id,
+                        )?;
+                    }
                 }
                 if *transfers == 0 || *checkers == 0 || *multi_thread_streams == 0 {
                     bail!(
@@ -699,6 +709,113 @@ fn path_buf_is_empty(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
 
+/// Return true for an unpublished archive directory name.
+///
+/// The suffix is protocol-reserved and case-insensitive so a stale cache, a case-insensitive
+/// mount, or a manually-created spelling variant cannot expose a partially uploaded payload.
+pub fn is_incomplete_archive_name(name: &str) -> bool {
+    const SUFFIX: &[u8] = b".incomplete";
+    let bytes = name.as_bytes();
+    bytes.len() >= SUFFIX.len() && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+}
+
+pub fn path_has_incomplete_archive_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(_))
+            && is_incomplete_archive_name(&component.as_os_str().to_string_lossy())
+    })
+}
+
+/// Ensure rclone can persist an OAuth token refresh without weakening credential permissions.
+pub fn require_rclone_config_writable(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect rclone OAuth config {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "rclone OAuth config must be a non-symlink regular file: {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = metadata.permissions().mode() & 0o777;
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid || mode != 0o600 {
+            bail!(
+                "rclone OAuth config {} must be owned by the running qb-manager identity with mode 0600; refreshed Google Drive tokens cannot otherwise be persisted safely",
+                path.display()
+            );
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_metadata = fs::symlink_metadata(parent).with_context(|| {
+            format!("inspect rclone OAuth config directory {}", parent.display())
+        })?;
+        let parent_mode = parent_metadata.permissions().mode() & 0o777;
+        if parent_metadata.file_type().is_symlink()
+            || !parent_metadata.is_dir()
+            || parent_metadata.uid() != uid
+            || parent_mode != 0o700
+        {
+            bail!(
+                "rclone OAuth config directory {} must be a real directory owned by the running qb-manager identity with mode 0700; rclone cannot otherwise atomically persist refreshed tokens; use a dedicated private service-owned directory",
+                parent.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_metadata = fs::symlink_metadata(parent)?;
+        if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+            bail!("rclone OAuth config parent must be a real directory");
+        }
+    }
+    probe_rclone_config_atomic_replace(path)?;
+    Ok(())
+}
+
+fn probe_rclone_config_atomic_replace(path: &Path) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let id = Uuid::new_v4().simple();
+    let created = parent.join(format!(".qb-manager-rclone-write-probe-{id}"));
+    let renamed = parent.join(format!(".qb-manager-rclone-rename-probe-{id}"));
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&created)
+            .with_context(|| format!("create OAuth persistence probe in {}", parent.display()))?;
+        file.write_all(b"qb-manager rclone OAuth persistence probe\n")?;
+        file.sync_all()?;
+        fs::rename(&created, &renamed).with_context(|| {
+            format!(
+                "atomically rename OAuth persistence probe in {}",
+                parent.display()
+            )
+        })?;
+        fs::remove_file(&renamed)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&created);
+        let _ = fs::remove_file(&renamed);
+    }
+    result.with_context(|| {
+        format!(
+            "rclone OAuth config directory {} cannot perform create+rename; refreshed Google Drive tokens cannot be persisted",
+            parent.display()
+        )
+    })
+}
+
 fn legacy_workspace_root(root: &Path, id: &str) -> PathBuf {
     root.parent()
         .unwrap_or_else(|| Path::new("/"))
@@ -980,6 +1097,48 @@ libraries:
             *remote_workspace_root = unsafe_workspace.to_string();
             assert!(catalog.validate(Path::new("/downloads")).is_err());
         }
+
+        let mut catalog = valid_catalog();
+        let LibraryBackend::RcloneMount {
+            remote_workspace_root,
+            ..
+        } = &mut catalog.libraries[1].backend
+        else {
+            panic!("expected rclone backend");
+        };
+        remote_workspace_root.clear();
+        catalog.validate(Path::new("/downloads")).unwrap();
+    }
+
+    #[test]
+    fn incomplete_archive_suffix_is_case_insensitive_and_terminal() {
+        assert!(is_incomplete_archive_name("ABC-123.incomplete"));
+        assert!(is_incomplete_archive_name("ABC-123.InCoMpLeTe"));
+        assert!(!is_incomplete_archive_name("ABC-123.incomplete.extra"));
+        assert!(!is_incomplete_archive_name("ABC-123"));
+        assert!(path_has_incomplete_archive_component(Path::new(
+            "ABC-123.Incomplete/video.mp4"
+        )));
+        assert!(!path_has_incomplete_archive_component(Path::new(
+            "ABC-123/video.mp4"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rclone_oauth_config_requires_private_writable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("rclone.conf");
+        fs::write(&config, "[Google]\ntype = drive\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        require_rclone_config_writable(&config).unwrap();
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = require_rclone_config_writable(&config).unwrap_err();
+        assert!(error.to_string().contains("mode 0600"));
     }
 
     #[test]

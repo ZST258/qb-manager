@@ -8,7 +8,8 @@ production dependency baseline, or missed soak target blocks promotion to stable
 ## Repository and source gate
 
 - [ ] `Cargo.toml`, the qb-manager entry in `Cargo.lock`, the tag, CLI first version line, and the
-      Changelog heading are identical. Run `scripts/check-release.sh v2.0.0-rc.1`.
+      Changelog heading are identical. Run `scripts/check-release.sh v2.0.0-rc.2` for the soak
+      candidate and `scripts/check-release.sh v2.0.0` for stable promotion.
 - [ ] The tag points at the reviewed `main` commit and cannot be moved or deleted.
 - [ ] `cargo fmt --all --check`, Clippy with `-D warnings`, all target/doc/integration tests, MSRV
       1.88.0, stable forward-compatibility, and the benchmark job pass.
@@ -58,9 +59,13 @@ production dependency baseline, or missed soak target blocks promotion to stable
       ingress marker. At commit/rollback, close allow before stopping and preserve the documented
       data → links → marker → inhibitor ordering.
 - [ ] For 1.x → 2.x, dry-run then apply `qb lib migrate-catalog` as `qb-manager`, providing an
-      external local workspace for every archive-enabled library and a non-overlapping remote
-      workspace for every archive-enabled rclone library. Disable archive for browse-only roots
-      that cannot satisfy the boundary. Then open SQLite through the supported v3 → v4 migration.
+      external local workspace for every archive-enabled library. Rclone libraries publish through
+      a guarded `.incomplete` sibling and do not require a remote workspace. Then open SQLite
+      through the supported v3 → v4 migration.
+- [ ] In an isolated remote prefix, prove that the installed rclone emits structured
+      `Server side directory move succeeded` for native rename. Also force its real fallback
+      message and verify qb-manager parks the job, retains `.ignore` and the reservation, writes no
+      publish proof, and never activates final on restart.
 - [ ] Still offline and as `qb-manager`, run staged `jobs list --json`, doctor, library check,
       strict dry-run, and one-shot JSON status; require observe and `quiescent=true`.
 - [ ] Run as the `qb-manager` user. State/log directories are `0700`; config/credentials are
@@ -71,8 +76,9 @@ production dependency baseline, or missed soak target blocks promotion to stable
       not restart Docker, qBittorrent, Jellyfin, or rclone; do not unmount FUSE or prune Docker.
 - [ ] As the service user, run doctor, library check, status, and strict dry-run. Observe two full
       300-second maintenance cycles before switching active.
-- [ ] RC active soak is continuous for 24 hours. Any code change or qb-manager abnormal restart
-      restarts the clock. Stable deployment repeats the two-cycle observe gate.
+- [ ] RC active soak is continuous for 24 hours. Any runtime-code/config change or qb-manager
+      abnormal restart restarts the clock. Stable promotion may change only version/release
+      metadata after an allow-list diff review; stable deployment repeats the two-cycle observe gate.
 
 ## Acceptance and cleanup
 

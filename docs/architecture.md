@@ -43,7 +43,7 @@ while outbox delivery is a separate task. Archive I/O therefore does not block u
 | `hooks` | Atomic inbox watcher, validation, SQLite import, retry, and quarantine |
 | `state` | SQLite migrations, instance lock, archive telemetry, Telegram update queue, retries, outbox, actions, assignments, and jobs |
 | `archive` | Eligibility, source/workspace identity freeze, detach, workspace transforms, publish, and cleanup |
-| `archive_backend` | Local no-replace publish, rclone remote workspace, claim/completion markers, verification, and bounded subprocess execution |
+| `archive_backend` | Local no-replace publish, rclone incomplete-directory publish, claim/completion/native-publish markers, verification, and bounded subprocess execution |
 | `notify` / `telegram_actions` | Localized escaped HTML, transport, authorization, confirmation, and live destructive checks |
 | `telegram_management` / `torrent_control` | Single-Admin group approval, modern control cards, required-tag task commands, and final live revalidation |
 | `codec` / `faststart` | Bounded media probes and optional stream-copy remux |
@@ -186,23 +186,23 @@ proof.
 
 Cloud data is written with rclone CLI directly to the captured remote. The configured mount is used
 only for mount health and media access; search and duplicate indexing also use rclone CLI against
-the library's current configured `remote_root`. The backend uploads the optimized local workspace
-to a job-unique tree below the non-overlapping `remote_workspace_root`, compares workspace and
-staging with `rclone check --size-only`, verifies aggregate file count/bytes, creates an
-immutable final claim, copies staging to the final remote path, verifies staging/final (and the
-local workspace again when available), then writes the completion marker last. The provider's
-remote-to-remote final copy is not assumed atomic; claim/completion markers distinguish partial
-publish from commit. Remote and local workspace cleanup after commit is best effort.
+the library's current configured `remote_root`. The backend writes `.ignore` and a job-bound claim
+inside a sibling `<media-code>.incomplete` directory, uploads the optimized local workspace there,
+compares it with `rclone check --size-only`, verifies aggregate file count/bytes, and seals it with
+a completion marker. A same-remote directory rename is accepted only when rclone's structured log
+explicitly proves native `DirMove` success and contains no file-move fallback. qb-manager then writes
+the job-bound `.qb-manager-publish.json` proof inside final. The final payload and all three markers
+are rechecked before `.ignore` is removed. No new transaction copies a partial payload into the
+final media name; an uncertain outcome is durably parked as `needs_attention`.
 
 The verification strength changes when recovery evidence has disappeared:
 
-- While the local source exists, source-to-staging and source-to-final size-only checks compare the
+- While the local source exists, source-to-incomplete and source-to-final size-only checks compare the
   original relative paths and lengths, plus an independent aggregate file-count/byte check.
 - Once the local source is missing, proof against the original manifest is limited to matching
-  job-bound markers and aggregate remote count/bytes, even if staging remains. A surviving staging
-  tree can still be compared path-for-path with final during remote copy, but the compact marker
-  carries only the planner's manifest digest—not the original path list—so that is not
-  original-manifest per-path verification.
+  job-bound markers and aggregate remote count/bytes. A surviving incomplete tree can still be
+  published after revalidation, but the compact marker carries only the planner's manifest
+  digest—not the original path list—so that is not original-manifest per-path verification.
 
 No cloud proof hashes media contents. A same-length content change can pass size-only checks, empty
 directories and filesystem metadata are not preserved, and a single rclone command timeout is not

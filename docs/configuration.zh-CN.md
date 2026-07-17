@@ -177,7 +177,6 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     enabled: false
@@ -191,8 +190,9 @@ libraries:
 媒体库 ID 是稳定的小写 slug。每个根必须是非根绝对路径；不能与 `download_dir` 或其它
 媒体库重叠。每个允许归档的条目还必须配置已存在、canonical 的本地 `workspace_root`，
 且它位于所有下载/媒体库根和其它 workspace 之外。本地库的 workspace 必须与 `root`
-在同一文件系统，因为最终发布使用原子、不覆盖 rename。允许归档的 rclone 条目还需
-配置同一命名 remote 上、与 `remote_root` 不重叠的 `remote_workspace_root`。
+在同一文件系统，因为最终发布使用原子、不覆盖 rename。允许归档的 rclone 条目只在
+本地处理完成后上传到 `remote_root` 下同级的 `<番号>.incomplete` 目录；旧的
+`remote_workspace_root` 字段可选，新任务会忽略它。
 `enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。只用于浏览/索引的
 条目可以设为 `archive_enabled: false` 并省略两个 workspace。活动库必须同时启用两项。
 每次 CLI 修改都会递增 `revision`；`use --all` 还会递增 `assignment_epoch`。
@@ -236,13 +236,13 @@ qb lib check [<id>] [--write-test] [--json]
 qb lib refresh [<id>]
 qb lib migrate [--dry-run]
 qb lib migrate-catalog [--dry-run] --workspace <id=/绝对路径>... \
-  [--remote-workspace <id=remote:path>...] [--disable-archive <id>...]
+  [--disable-archive <id>...]
 ```
 
 `qb lib migrate` 仍用于把旧 `config_version: 1` 单文件配置转为 v2。独立的
 `migrate-catalog` 是 1.x 升级到 2.x 的必需 catalog 迁移：每个允许归档的库都需一条
-workspace 映射，每个允许归档的 rclone 库还需 remote workspace。无法提供安全、不重叠
-workspace 时，用 `--disable-archive` 保留该库的浏览/索引能力。迁移要求 SQLite quiescent、
+本地 workspace 映射。`--remote-workspace` 仅为旧迁移自动化保留兼容，新任务不会使用。
+需要只浏览时可用 `--disable-archive`。迁移要求 SQLite quiescent、
 没有待复核旧 journal，真实写入时 daemon 必须停止。`--dry-run` 会输出完整 catalog v2
 且无副作用；真实迁移会创建 `libraries.yaml.v1.bak` 并原子替换 catalog。
 
@@ -493,22 +493,22 @@ active 部署前用代表性媒体测试。
 不会绕过 torrent 级串行。因此多文件云任务在 `transfers: 1` 下每次只上传一个文件，最多
 两个元数据检查可以重叠，单个大文件只使用一个流。
 
-云提交会先把优化后的本地 workspace payload 上传到配置的 `remote_workspace_root`
-下任务唯一树并验证，在 `remote_root` 下的空最终路径建立任务绑定 claim，将暂存内容
-remote-to-remote 复制到最终位置，验证最终内容，最后才写 completion marker。远端 workspace
-必须使用同一命名 remote，且不能包含、等于或被包含于最终媒资根。最终复制期间，暂存和
-最终位置在远端可能占用接近**两整份载荷**，同时本地源仍会
-保留；远端配额必须按这个峰值规划。提交后的暂存 purge 属于 best effort；清理失败时，
-隐藏副本会一直保留，直到管理员删除日志报告的任务自有路径。
+云提交会在 `remote_root` 下创建任务绑定的 `<番号>.incomplete` 目录，先写 `.ignore`
+与 claim，再上传已优化的本地 workspace payload。校验通过并写入 completion marker 后，
+通过同一 remote 的服务端目录改名去掉后缀。qb-manager 只接受明确的原生 DirMove 成功事件、
+没有 fallback 事件且远端只留下 final 的结果，随后持久化绑定 job 的
+`.qb-manager-publish.json`。最终 payload 与发布证明再次通过验证后才删除 `.ignore` 并允许
+清理源文件；结果不确定时进入人工复核。这消除了旧流程的 remote-to-remote 副本和远端双份
+空间峰值。
 
-上传、暂存到最终复制和验证都会有意使用 `--size-only`，但证明强度取决于剩余证据：
+上传与验证会有意使用 `--size-only`，但证明强度取决于剩余证据：
 
-- 本地源仍存在时，源到暂存、源到最终位置的检查会比较原始相对路径/大小，并独立核对
+- 本地源仍存在时，源到 incomplete、源到最终位置的检查会比较原始相对路径/大小，并独立核对
   文件数/总字节；
-- 源缺失但暂存仍存在时，匹配标记与聚合文件数/字节会绑定该事务，暂存也能与最终位置逐路径
-  比较，但不能把暂存当前路径列表重新与原始清单对照；
-- 源和暂存都缺失时，恢复只剩 job 绑定的最终 claim/completion marker 与最终聚合文件数/
-  字节。
+- 源缺失但 incomplete 仍存在时，匹配标记与聚合文件数/字节会绑定该事务，但不能把其当前
+  路径列表重新与原始清单对照；
+- 源和 incomplete 都缺失时，恢复只剩 job 绑定的最终 claim/completion/publish-proof marker
+  与最终聚合文件数/字节；当前协议缺少发布证明的 final 绝不会被自动激活。
 
 marker 中的清单 SHA-256 是规划器记录的规范化路径/长度元数据摘要；qb-manager 不会根据
 远端内容重新计算。云端检查都不哈希媒体字节，因此无法发现长度不变的内容损坏。空目录和

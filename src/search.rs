@@ -5,7 +5,9 @@ use tracing::warn;
 
 use crate::code::{extract_normalized_code_with_strip, normalize_code};
 use crate::config::Config;
-use crate::library::{LibraryCatalog, LibraryKind};
+use crate::library::{
+    is_incomplete_archive_name, path_has_incomplete_archive_component, LibraryCatalog, LibraryKind,
+};
 use crate::qb::Torrent;
 use crate::state::StateStore;
 
@@ -241,7 +243,7 @@ pub fn search_library(cfg: &Config, query: &str) -> Result<Vec<SearchHit>> {
 
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || is_incomplete_archive_name(&name) {
             continue;
         }
         let code = extract_normalized_code_with_strip(&name, strip);
@@ -288,6 +290,11 @@ pub fn search_cached_libraries(
             .get(&library.id)
             .is_none_or(|status| status.index_state != "fresh" || status.health_state == "offline");
         for entry in state.list_library_index(&library.id)? {
+            if is_incomplete_archive_name(&entry.name)
+                || path_has_incomplete_archive_component(Path::new(&entry.relative_path))
+            {
+                continue;
+            }
             let code = (!entry.normalized_code.is_empty())
                 .then(|| entry.normalized_code.to_ascii_uppercase());
             if !name_matches(&plan, &entry.name, code.as_deref()) {
@@ -462,6 +469,9 @@ pub fn search_paths(paths: &[PathBuf], query: &str, strip: &[String]) -> Vec<Sea
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if is_incomplete_archive_name(&name) {
+            continue;
+        }
         let code = extract_normalized_code_with_strip(&name, strip);
         if name_matches(&plan, &name, code.as_deref()) {
             hits.push(SearchHit {
@@ -575,5 +585,17 @@ rules: {}
             hits[0].hash.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn path_search_excludes_unpublished_archive_names() {
+        let paths = vec![
+            PathBuf::from("/media/ABC-123.incomplete"),
+            PathBuf::from("/media/ABC-123.InCoMpLeTe"),
+            PathBuf::from("/media/ABC-123"),
+        ];
+        let hits = search_paths(&paths, "ABC-123", &[]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "ABC-123");
     }
 }

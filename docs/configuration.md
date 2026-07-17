@@ -189,7 +189,6 @@ libraries:
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
     workspace_root: /var/lib/qb-manager/archive/cloud-main
-    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     enabled: false
@@ -204,8 +203,9 @@ Library IDs are stable lowercase slugs. Every root must be an absolute, non-root
 not overlap `download_dir` or each other. Every archive-enabled entry also requires an existing,
 canonical local `workspace_root` outside all download/media roots and other workspaces. A local
 library's workspace must be on the same filesystem as its `root`, because final publish is an
-atomic no-replace rename. An archive-enabled rclone entry additionally requires a
-`remote_workspace_root` on the same named remote that does not overlap `remote_root`.
+atomic no-replace rename. An archive-enabled rclone entry uploads only after local processing is
+complete, using a sibling `<media-code>.incomplete` directory below `remote_root`; the legacy
+`remote_workspace_root` key is optional and ignored by new jobs.
 `enabled` permits indexing and routing participation, while `archive_enabled` permits new archive
 jobs. A browse/index-only entry may set `archive_enabled: false` and omit both workspace fields.
 The active library must have both flags enabled. Each CLI mutation increments `revision`; `use
@@ -251,14 +251,14 @@ qb lib check [<id>] [--write-test] [--json]
 qb lib refresh [<id>]
 qb lib migrate [--dry-run]
 qb lib migrate-catalog [--dry-run] --workspace <id=/absolute/path>... \
-  [--remote-workspace <id=remote:path>...] [--disable-archive <id>...]
+  [--disable-archive <id>...]
 ```
 
 `qb lib migrate` still converts a legacy `config_version: 1` monolithic configuration. The
 separate `migrate-catalog` command is the required 1.x-to-2.x catalog migration. It accepts a
-workspace mapping for every archive-enabled library, plus a remote workspace for each
-archive-enabled rclone library. Use `--disable-archive` to retain a library for browsing/indexing
-when no safe non-overlapping workspace exists. Migration requires quiescent SQLite state, no
+local workspace mapping for every archive-enabled library. `--remote-workspace` remains accepted
+only for compatibility with older migration automation and is not used by new jobs. Use
+`--disable-archive` to retain a library for browsing/indexing. Migration requires quiescent SQLite state, no
 legacy journal needing review, and the daemon stopped for the real write. `--dry-run` prints the
 complete catalog v2 and has no side effects; the real migration creates `libraries.yaml.v1.bak`
 and atomically replaces the catalog.
@@ -541,25 +541,26 @@ torrent only; they do not bypass torrent-level serialization. A multi-file cloud
 uploads one file at a time with `transfers: 1`, while up to two metadata checks may overlap, and a
 single large file uses one stream.
 
-Cloud commit uploads the optimized local workspace payload to a job-unique tree below the configured
-`remote_workspace_root`, verifies it, creates a job-bound claim in an empty final path below
-`remote_root`, copies staging to final remote-to-remote, verifies final, and writes the completion
-marker last. The remote workspace must use the same named remote but must not contain, equal, or be
-contained by the final media root. During final copy, staging and final can consume nearly
-**two complete copies of the payload on the remote**, while the local source is still retained.
-Plan remote quota for that peak. Staging purge is best effort after commit; a cleanup failure can
-leave the hidden duplicate until an operator removes the reported, job-owned path.
+Cloud commit creates a job-bound `<media-code>.incomplete` directory below `remote_root`, writes a
+`.ignore` guard and claim first, uploads the optimized local workspace payload, then verifies the
+payload and writes its completion marker. A same-remote server-side directory rename removes the
+suffix in one publish operation. qb-manager requires an explicit native-DirMove success event, no
+fallback event, and exactly one final directory, then persists the job-bound
+`.qb-manager-publish.json` proof. The final payload and proof are verified before `.ignore` is
+removed and source cleanup is authorized. An uncertain outcome is parked for manual inspection.
+This avoids the prior remote-to-remote duplicate and its temporary two-copy quota requirement.
 
-Upload, staging-to-final copy, and verification deliberately use `--size-only`, but proof strength
+Upload and verification deliberately use `--size-only`, but proof strength
 depends on which evidence remains:
 
-- while the local source exists, source-to-staging and source-to-final checks compare original
+- while the local source exists, source-to-incomplete and source-to-final checks compare original
   relative paths/sizes and independently verify file count/total bytes;
-- if source is missing but staging remains, matching markers and aggregate count/bytes bind the
-  transaction, and staging can be compared path-for-path with final, but its current path list
+- if source is missing but the incomplete directory remains, matching markers and aggregate
+  count/bytes bind the transaction, but its current path list
   cannot be compared back to the original manifest;
-- if both source and staging are missing, recovery has only the job-bound final claim/completion
-  markers and final aggregate count/bytes.
+- if both source and incomplete paths are missing, recovery has only the job-bound final
+  claim/completion/publish-proof markers and final aggregate count/bytes. Current-protocol final
+  directories without publish proof are never activated automatically.
 
 The marker's manifest SHA-256 is the planner-recorded digest of canonical path/length metadata;
 qb-manager does not recompute it from remote contents. No cloud check hashes media bytes, so

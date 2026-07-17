@@ -15,7 +15,7 @@ use crate::faststart::{
     faststart_tree_with_observer, FaststartAction, FaststartEvent, FaststartEventKind,
     FaststartSummary,
 };
-use crate::library::{CatalogStore, Library, LibraryBackend};
+use crate::library::{require_rclone_config_writable, CatalogStore, Library, LibraryBackend};
 use crate::qb::{is_eligible, QbClient, Torrent, TorrentFile};
 use crate::state::{
     ArchiveActivity, ArchiveEvent, ArchiveJobCreateOutcome, ArchiveJobRecord,
@@ -23,9 +23,9 @@ use crate::state::{
 };
 use crate::{
     archive_backend::{
-        validate_rclone_archive_source_names, RcloneArchiveBackend, RcloneArchiveOptions,
-        RcloneArchiveRequest, RcloneEvent, RcloneEventStatus, RcloneManifestSnapshot,
-        RcloneOperation, RcloneTargetSnapshot,
+        validate_rclone_archive_source_names, RcloneArchiveBackend, RcloneArchiveNeedsAttention,
+        RcloneArchiveOptions, RcloneArchiveRequest, RcloneEvent, RcloneEventStatus,
+        RcloneManifestSnapshot, RcloneOperation, RclonePublishProtocol, RcloneTargetSnapshot,
     },
     library::{LibraryKind, DEFAULT_LOCAL_INDEX_INTERVAL_SECS},
 };
@@ -40,6 +40,10 @@ pub struct ArchiveManifest {
 #[serde(deny_unknown_fields)]
 struct ArchiveTargetSnapshot {
     library: Library,
+    /// Missing in pre-2.0 snapshots. Those jobs are treated as legacy and may never resume the
+    /// old copy-into-final publish path.
+    #[serde(default)]
+    publish_protocol: ArchivePublishProtocol,
     #[serde(default)]
     rclone_manifest: Option<RcloneManifestSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +52,14 @@ struct ArchiveTargetSnapshot {
     local_root_identity: Option<LocalRootIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_root_identity: Option<LocalRootIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ArchivePublishProtocol {
+    #[default]
+    CopyMarkerV1,
+    IncompleteRenameV2,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,10 +288,14 @@ pub async fn enqueue_archive_to_library(
         bail!("library {} is not enabled for archives", target.id);
     }
     if let Some(mut existing) = state.archive_job(&torrent.hash)? {
+        let legacy_rclone_plan = existing.state == ArchiveJobState::Planned.as_str()
+            && existing.library_kind == "rclone_mount"
+            && archive_publish_protocol(&existing)? == ArchivePublishProtocol::CopyMarkerV1;
         if existing.state == ArchiveJobState::Planned.as_str()
             && (existing.library_id != target.id
                 || existing.catalog_digest != catalog_digest
-                || existing.route_source != route_source)
+                || existing.route_source != route_source
+                || legacy_rclone_plan)
         {
             replan_attached_job(
                 cfg,
@@ -317,6 +333,7 @@ pub async fn enqueue_archive_to_library(
     let cleanup = capture_source_cleanup_for_target(target, &source, &destination_root)?;
     let target_snapshot = ArchiveTargetSnapshot {
         library: library_with_canonical_root(target, &destination_root),
+        publish_protocol: ArchivePublishProtocol::IncompleteRenameV2,
         rclone_manifest: None,
         source_cleanup_manifest: Some(cleanup),
         local_root_identity: local_root_identity_for_target(target, &destination_root)?,
@@ -472,6 +489,12 @@ async fn resume_archive_job(
             .context("archive job disappeared after optimization")?;
     }
     reconcile_job_async(cfg, state, client, job).await
+}
+
+fn archive_publish_protocol(job: &ArchiveJobRecord) -> Result<ArchivePublishProtocol> {
+    let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
+        .context("parse archive target snapshot publish protocol")?;
+    Ok(snapshot.publish_protocol)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,6 +703,7 @@ fn replan_attached_job(
     let staging = archive_workspace_payload(target, &job.id)?;
     let target_snapshot = ArchiveTargetSnapshot {
         library: library_with_canonical_root(target, &destination_root),
+        publish_protocol: ArchivePublishProtocol::IncompleteRenameV2,
         rclone_manifest: None,
         source_cleanup_manifest: Some(capture_source_cleanup_for_target(
             target,
@@ -916,6 +940,8 @@ async fn recover_detaching_job(
 }
 
 fn optimize_detached_job(cfg: &Config, state: &StateStore, job: &ArchiveJobRecord) -> Result<()> {
+    let upgraded = upgrade_detached_rclone_publish_protocol(state, job)?;
+    let job = upgraded.as_ref().unwrap_or(job);
     require_archive_destination_reservation(state, job)?;
     if job.layout_version >= 2 {
         return optimize_workspace_job(cfg, state, job);
@@ -979,7 +1005,7 @@ fn optimize_detached_job(cfg: &Config, state: &StateStore, job: &ArchiveJobRecor
     let operation = if job.library_kind == "local" {
         "local_publish"
     } else {
-        "rclone_publish"
+        "rclone_incomplete_prepare"
     };
     report_archive_activity(
         state,
@@ -991,6 +1017,49 @@ fn optimize_detached_job(cfg: &Config, state: &StateStore, job: &ArchiveJobRecor
         Some(&source),
     );
     Ok(())
+}
+
+fn upgrade_detached_rclone_publish_protocol(
+    state: &StateStore,
+    job: &ArchiveJobRecord,
+) -> Result<Option<ArchiveJobRecord>> {
+    if job.library_kind != "rclone_mount"
+        || archive_publish_protocol(job)? != ArchivePublishProtocol::CopyMarkerV1
+    {
+        return Ok(None);
+    }
+    if ArchiveJobState::parse(&job.state)? != ArchiveJobState::Detached {
+        return Ok(None);
+    }
+    let mut replacement: serde_json::Value = serde_json::from_str(&job.target_snapshot_json)
+        .context("parse detached legacy rclone snapshot for protocol upgrade")?;
+    replacement
+        .as_object_mut()
+        .context("detached legacy rclone snapshot must be a JSON object")?
+        .insert(
+            "publish_protocol".to_string(),
+            serde_json::Value::String("incomplete_rename_v2".to_string()),
+        );
+    let replacement = serde_json::to_string(&replacement)
+        .context("serialize upgraded detached rclone snapshot")?;
+    if !state.upgrade_detached_legacy_rclone_publish_protocol(
+        &job.hash,
+        &job.target_snapshot_json,
+        &replacement,
+    )? {
+        bail!("detached legacy rclone protocol upgrade lost its state/snapshot CAS");
+    }
+    let upgraded = state
+        .archive_job(&job.hash)?
+        .context("detached rclone job disappeared after protocol upgrade")?;
+    record_archive_event(
+        state,
+        &upgraded,
+        "publish_protocol_upgrade",
+        "info",
+        "detached legacy rclone job safely rebuilt under incomplete_rename_v2",
+    );
+    Ok(Some(upgraded))
 }
 
 /// Layout-v2 never mutates the qBittorrent download tree while preparing an archive. The source
@@ -1173,7 +1242,7 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
     let operation = if job.library_kind == "local" {
         "local_publish"
     } else {
-        "rclone_publish"
+        "rclone_incomplete_prepare"
     };
     report_archive_activity(
         state,
@@ -1576,6 +1645,7 @@ pub async fn process_next_archive_job(
         if snapshot.library.id != job.library_id {
             bail!("archive worker target snapshot does not match durable library id");
         }
+        let publish_protocol = snapshot.publish_protocol;
         let library = snapshot.library;
         let mut client = QbClient::new(cfg)?;
         let name = Path::new(&job.destination)
@@ -1590,6 +1660,25 @@ pub async fn process_next_archive_job(
                         job.hash
                     )
                 })?;
+                if job.library_kind == "rclone_mount"
+                    && publish_protocol == ArchivePublishProtocol::CopyMarkerV1
+                {
+                    let catalog_digest = job.catalog_digest.clone();
+                    let route_source = job.route_source.clone();
+                    replan_attached_job(
+                        cfg,
+                        &state,
+                        &live,
+                        &library,
+                        job.catalog_revision,
+                        &catalog_digest,
+                        &route_source,
+                        &mut job,
+                    )?;
+                    job = state
+                        .archive_job(&job.hash)?
+                        .context("legacy rclone plan disappeared after protocol upgrade")?;
+                }
                 job = detach_planned_job(
                     cfg,
                     &state,
@@ -1699,6 +1788,17 @@ fn schedule_reconciliation_retry(
             );
         }
         Ok(false) => {
+            if retry_job.state == ArchiveJobState::NeedsAttention.as_str() {
+                // The phase itself deliberately parked the job and already recorded the precise
+                // blocking operation. Do not replace that status with a generic retry label.
+                warn!(
+                    hash = %job.hash,
+                    error = %message,
+                    operation,
+                    "archive phase parked for operator attention"
+                );
+                return;
+            }
             let detail = format!("{operation} failed after the job became terminal: {message}");
             report_archive_activity(
                 state,
@@ -2613,6 +2713,31 @@ fn reconcile_rclone_job(
             phase.as_str()
         );
     }
+    if phase == ArchiveJobState::Optimized
+        && snapshot.publish_protocol == ArchivePublishProtocol::CopyMarkerV1
+    {
+        let detail = "legacy copy_marker_v1 rclone job was not committed; automatic final-copy recovery is disabled and the remote paths require operator inspection";
+        if !state.park_legacy_rclone_archive_needs_attention(
+            &job.hash,
+            ArchiveJobState::Optimized,
+            detail,
+        )? {
+            bail!("legacy rclone job changed state before it could be parked safely");
+        }
+        let mut parked = job.clone();
+        parked.state = ArchiveJobState::NeedsAttention.as_str().to_string();
+        report_archive_activity(
+            state,
+            &parked,
+            "legacy_publish_protocol",
+            "blocked",
+            Some(detail),
+            None,
+            None,
+        );
+        record_archive_event(state, &parked, "legacy_publish_protocol", "error", detail);
+        bail!("{detail}");
+    }
 
     if phase == ArchiveJobState::Optimized
         && (snapshot.rclone_manifest.is_none() || snapshot.source_cleanup_manifest.is_none())
@@ -2766,14 +2891,14 @@ fn reconcile_rclone_job(
         source.clone()
     };
     let operation = if phase == ArchiveJobState::Optimized {
-        "rclone_publish"
+        "rclone_incomplete_prepare"
     } else {
-        "rclone_verify"
+        "rclone_final_verify"
     };
     let operation_detail = if phase == ArchiveJobState::Optimized {
-        "uploading to remote workspace, publishing, and verifying completion marker"
+        "preparing the final-name .incomplete upload before atomic remote publish"
     } else {
-        "re-verifying remote payload and completion marker"
+        "re-verifying the published remote payload, ownership markers, and activation state"
     };
     report_archive_activity(
         state,
@@ -2789,13 +2914,58 @@ fn reconcile_rclone_job(
         RcloneArchiveBackend::new(target, options)?.with_observer(|event: &RcloneEvent| {
             report_rclone_event(state, job, &backend_source, manifest_total_bytes, event);
         });
-    let result = backend.archive(&RcloneArchiveRequest {
+    let backend_publish_protocol = match snapshot.publish_protocol {
+        ArchivePublishProtocol::CopyMarkerV1 => RclonePublishProtocol::CopyMarkerV1,
+        ArchivePublishProtocol::IncompleteRenameV2 => RclonePublishProtocol::IncompleteRenameV2,
+    };
+    let result = match backend.archive(&RcloneArchiveRequest {
         job_id: job.id.clone(),
         source_path: backend_source.clone(),
         final_relative_path: final_relative_path.to_path_buf(),
         manifest,
         source_cleanup_sha256,
-    })?;
+        publish_protocol: backend_publish_protocol,
+    }) {
+        Ok(result) => result,
+        Err(error)
+            if error
+                .downcast_ref::<RcloneArchiveNeedsAttention>()
+                .is_some()
+                && snapshot.publish_protocol == ArchivePublishProtocol::IncompleteRenameV2
+                && matches!(
+                    phase,
+                    ArchiveJobState::Optimized
+                        | ArchiveJobState::Committed
+                        | ArchiveJobState::Cleaning
+                ) =>
+        {
+            let reason = error
+                .downcast_ref::<RcloneArchiveNeedsAttention>()
+                .expect("guarded needs-attention error")
+                .to_string();
+            let detail = format!(
+                "rclone publish cannot be proven atomic and requires operator inspection: {reason}"
+            );
+            if !state.park_rclone_publish_needs_attention(&job.hash, phase, &detail)? {
+                bail!("rclone archive changed state before its unsafe publish could be parked");
+            }
+            let mut parked = job.clone();
+            parked.state = ArchiveJobState::NeedsAttention.as_str().to_string();
+            parked.last_error = Some(detail.clone());
+            report_archive_activity(
+                state,
+                &parked,
+                "rclone_publish_safety",
+                "blocked",
+                Some(&detail),
+                None,
+                None,
+            );
+            record_archive_event(state, &parked, "rclone_publish_safety", "error", &detail);
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     if !result.source_may_be_deleted {
         bail!("rclone backend did not authorize source cleanup");
     }
@@ -2806,7 +2976,7 @@ fn reconcile_rclone_job(
     report_archive_activity(
         state,
         job,
-        "rclone_verify",
+        "rclone_final_verify",
         "running",
         Some(&verify_detail),
         Some((manifest_total_bytes, manifest_total_bytes, "bytes")),
@@ -2816,12 +2986,12 @@ fn reconcile_rclone_job(
         record_archive_event(
             state,
             job,
-            "rclone_publish",
+            "rclone_activate",
             "info",
-            "remote workspace payload published with a completion marker",
+            "remote incomplete payload was atomically renamed and activated",
         );
     }
-    record_archive_event(state, job, "rclone_verify", "info", &verify_detail);
+    record_archive_event(state, job, "rclone_final_verify", "info", &verify_detail);
 
     if phase == ArchiveJobState::Completed {
         clear_archive_activity_best_effort(state, job);
@@ -4698,9 +4868,8 @@ fn report_rclone_event(
 ) {
     let (total, unit) = if matches!(
         event.operation,
-        RcloneOperation::StagingUpload
-            | RcloneOperation::StagingVerify
-            | RcloneOperation::FinalCopy
+        RcloneOperation::IncompleteUpload
+            | RcloneOperation::IncompleteVerify
             | RcloneOperation::FinalVerify
     ) {
         (total_bytes, "bytes")
@@ -4902,8 +5071,13 @@ fn verify_target_writable(target: &Library, catalog_revision: u64, probe_id: &st
         LibraryBackend::Local { workspace_root, .. } => {
             probe_local_workspace_writable(workspace_root, probe_id)
         }
-        LibraryBackend::RcloneMount { workspace_root, .. } => {
+        LibraryBackend::RcloneMount {
+            workspace_root,
+            rclone_config,
+            ..
+        } => {
             probe_local_workspace_writable(workspace_root, probe_id)?;
+            require_rclone_config_writable(rclone_config)?;
             rclone_backend_for_target(target, catalog_revision)?.check_writable(probe_id)
         }
     }
@@ -6807,6 +6981,7 @@ mod tests {
         };
         let snapshot = ArchiveTargetSnapshot {
             library,
+            publish_protocol: ArchivePublishProtocol::CopyMarkerV1,
             rclone_manifest: None,
             source_cleanup_manifest: Some(capture_source_cleanup_manifest(&source).unwrap()),
             local_root_identity: None,
@@ -6826,9 +7001,51 @@ mod tests {
         optimize_detached_job(&config, &state, &job).unwrap();
         let optimized = state.archive_job(&job.hash).unwrap().unwrap();
         assert_eq!(optimized.state, ArchiveJobState::Optimized.as_str());
+        assert_eq!(
+            archive_publish_protocol(&optimized).unwrap(),
+            ArchivePublishProtocol::IncompleteRenameV2
+        );
         assert!(source.join("video.mkv").is_file());
         assert!(Path::new(&optimized.staging).join("video.mkv").is_file());
         assert_eq!(std::fs::read_dir(&mount_path).unwrap().count(), 0);
+
+        let mut legacy_snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&optimized.target_snapshot_json).unwrap();
+        legacy_snapshot.publish_protocol = ArchivePublishProtocol::CopyMarkerV1;
+        assert!(state
+            .update_archive_target_snapshot_if_state(
+                &optimized.hash,
+                ArchiveJobState::Optimized,
+                &serde_json::to_string(&legacy_snapshot).unwrap(),
+            )
+            .unwrap());
+        let legacy = state.archive_job(&optimized.hash).unwrap().unwrap();
+        let error = reconcile_job_phase(
+            &config,
+            &state,
+            &legacy,
+            FilesystemPhaseMode::AdvanceOrVerify,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("copy_marker_v1"));
+        assert_eq!(
+            state.archive_job(&legacy.hash).unwrap().unwrap().state,
+            ArchiveJobState::NeedsAttention.as_str()
+        );
+        assert_eq!(std::fs::read_dir(&mount_path).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_snapshot_protocol_deserializes_as_legacy_copy_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, _, job, _, _, _) = local_test_job(&root, "planned");
+        let mut value: serde_json::Value = serde_json::from_str(&job.target_snapshot_json).unwrap();
+        value.as_object_mut().unwrap().remove("publish_protocol");
+        let snapshot: ArchiveTargetSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            snapshot.publish_protocol,
+            ArchivePublishProtocol::CopyMarkerV1
+        );
     }
 
     #[test]
@@ -7848,6 +8065,7 @@ mod tests {
         };
         let snapshot = ArchiveTargetSnapshot {
             library,
+            publish_protocol: ArchivePublishProtocol::CopyMarkerV1,
             rclone_manifest: None,
             source_cleanup_manifest: None,
             local_root_identity: Some(current_local_root_identity(&library_root).unwrap()),

@@ -9,7 +9,7 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
-The current source is `2.0.0-rc.1`. Version 2 makes the archive workspace boundary explicit and
+The current source is `2.0.0-rc.2`. Version 2 makes the archive workspace boundary explicit and
 requires a catalog v1 to v2 migration before an existing installation is started with this binary.
 
 ## System overview
@@ -57,9 +57,12 @@ validate/freeze source → detach from qB (deleteFiles=false) → copy to extern
 ```
 
 Local publish is a Linux atomic no-replace rename and requires the workspace and library root to be
-on the same filesystem. Rclone archives upload from the local workspace to a separate
-`remote_workspace_root`, verify it, then publish and write the final completion marker. The cloud
-provider's final copy is not claimed to be atomic, so recovery relies on job-bound markers.
+on the same filesystem. Rclone archives upload the verified local payload directly to a sibling
+`<media-code>.incomplete` directory. A `.ignore` guard keeps media scanners out until verification,
+then a positively authenticated same-remote server-side directory rename publishes the complete
+directory. qb-manager persists a native-publish proof before activation removes the guard. Recovery
+remains bound to the job claim, completion marker, and publish proof; an uncertain rename is parked
+for operator inspection and is never activated by an automatic retry.
 
 Important destructive settings:
 

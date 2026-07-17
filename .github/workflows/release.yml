@@ -212,8 +212,23 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Move 1.0, 1, and latest only after stable Release publication
+      - name: Move stable major, minor, and latest aliases after Release publication
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY}"
           source="$image@${{ needs.container.outputs.digest }}"
-          docker buildx imagetools create --tag "$image:1.0" --tag "$image:1" --tag "$image:latest" "$source"
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in
+            *[!0-9.]*|*.*.*.*|.*|*.) echo "invalid stable semver: $version" >&2; exit 1 ;;
+          esac
+          major=${version%%.*}
+          remainder=${version#*.}
+          minor=${remainder%%.*}
+          [ -n "$major" ] && [ -n "$minor" ] && [ "$remainder" != "$version" ] || {
+            echo "stable tag has no major/minor components: $version" >&2
+            exit 1
+          }
+          docker buildx imagetools create \
+            --tag "$image:$major.$minor" \
+            --tag "$image:$major" \
+            --tag "$image:latest" \
+            "$source"

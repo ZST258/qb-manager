@@ -31,7 +31,8 @@ use qb_manager::dup::{
 };
 use qb_manager::faststart::{faststart_tree, FaststartAction};
 use qb_manager::library::{
-    CatalogStore, Library, LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
+    is_incomplete_archive_name, require_rclone_config_writable, CatalogStore, Library,
+    LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
     DEFAULT_LOCAL_INDEX_INTERVAL_SECS, DEFAULT_RCLONE_CHECKERS, DEFAULT_RCLONE_INDEX_INTERVAL_SECS,
     DEFAULT_RCLONE_MULTI_THREAD_STREAMS, DEFAULT_RCLONE_TRANSFERS,
 };
@@ -375,7 +376,7 @@ enum LibCommand {
         /// Rclone archive destination in `remote:path` form.
         #[arg(long)]
         remote: Option<String>,
-        /// External rclone workspace in `remote:path` form.
+        /// Legacy remote workspace retained for compatibility with existing catalogs.
         #[arg(long = "remote-workspace")]
         remote_workspace: Option<String>,
         /// Rclone configuration file readable by qb-manager.
@@ -466,7 +467,7 @@ enum LibCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Upgrade a catalog v1 file to v2 external archive workspaces.
+    /// Upgrade a catalog v1 file to v2 external local archive workspaces.
     MigrateCatalog {
         /// Print the complete v2 catalog without changing files.
         #[arg(long)]
@@ -474,7 +475,7 @@ enum LibCommand {
         /// Per-library local workspace mapping in `id=/absolute/path` form.
         #[arg(long = "workspace", value_name = "ID=PATH")]
         workspaces: Vec<String>,
-        /// Per-rclone-library remote workspace mapping in `id=remote:path` form.
+        /// Optional legacy remote workspace mapping in `id=remote:path` form.
         #[arg(long = "remote-workspace", value_name = "ID=REMOTE:PATH")]
         remote_workspaces: Vec<String>,
         /// Disable archive writes for a browse/index-only library during migration.
@@ -515,9 +516,9 @@ enum LibAddCommand {
         /// External local workspace used for cleanup and Faststart.
         #[arg(long)]
         workspace: PathBuf,
-        /// External rclone workspace outside the media remote root.
+        /// Legacy remote workspace retained in the catalog but unused by new archives.
         #[arg(long = "remote-workspace")]
-        remote_workspace: String,
+        remote_workspace: Option<String>,
         /// Rclone configuration file readable by qb-manager.
         #[arg(long = "rclone-config")]
         rclone_config: PathBuf,
@@ -3794,7 +3795,7 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                             mount_path: mount,
                             remote_root: remote,
                             workspace_root: workspace,
-                            remote_workspace_root: remote_workspace,
+                            remote_workspace_root: remote_workspace.unwrap_or_default(),
                             rclone_config,
                             rclone_binary: binary,
                             transfers: DEFAULT_RCLONE_TRANSFERS,
@@ -4295,11 +4296,9 @@ fn build_migrated_catalog_v2(
                     .get(&library.id)
                     .cloned()
                     .unwrap_or_default();
-                if library.archive_enabled
-                    && (workspace.as_os_str().is_empty() || remote.is_empty())
-                {
+                if library.archive_enabled && workspace.as_os_str().is_empty() {
                     bail!(
-                        "archive-enabled rclone library {} requires --workspace and --remote-workspace",
+                        "archive-enabled rclone library {} requires --workspace",
                         library.id
                     );
                 }
@@ -4811,7 +4810,6 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
             mount_path,
             remote_root,
             workspace_root,
-            remote_workspace_root,
             rclone_config,
             rclone_binary,
             ..
@@ -4828,6 +4826,12 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
                     "rclone binary is not a regular file: {}",
                     rclone_binary.display()
                 );
+            }
+            if library.archive_enabled {
+                // Google Drive may refresh its OAuth token during even a read-side probe. Fail
+                // with a precise ownership diagnosis before invoking rclone so the warning is
+                // not buried in generic remote output.
+                require_rclone_config_writable(rclone_config)?;
             }
             require_rclone_success(
                 library,
@@ -4847,7 +4851,7 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
             }
             if write_test && library.archive_enabled {
                 let probe = remote_child(
-                    remote_workspace_root,
+                    remote_root,
                     &format!(".qb-manager-write-test-{}", uuid::Uuid::new_v4().simple()),
                 );
                 require_rclone_success(library, &["touch", &probe], "create rclone write probe")?;
@@ -5085,7 +5089,11 @@ fn scan_library_index(
                     .or_else(|| value.get("Path"))
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default();
-                if name.is_empty() || name.starts_with('.') || name.contains('/') {
+                if name.is_empty()
+                    || name.starts_with('.')
+                    || name.contains('/')
+                    || is_incomplete_archive_name(name)
+                {
                     continue;
                 }
                 entries.push(make_library_index_entry(
@@ -5121,7 +5129,7 @@ fn scan_local_library_index(
     {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || is_incomplete_archive_name(&name) {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -8296,6 +8304,33 @@ mod cli_tests {
             cli.command,
             Some(Commands::Lib {
                 command: LibCommand::Use { all: true, .. }
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "qb",
+            "lib",
+            "add",
+            "rclone",
+            "cloud-main",
+            "--mount",
+            "/media/cloud",
+            "--remote",
+            "Google:Media",
+            "--workspace",
+            "/archive/cloud-main",
+            "--rclone-config",
+            "/etc/qb-manager/credentials/rclone.conf",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Lib {
+                command: LibCommand::Add {
+                    command: LibAddCommand::Rclone {
+                        remote_workspace: None,
+                        ..
+                    }
+                }
             })
         ));
         let cli = Cli::try_parse_from([

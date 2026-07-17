@@ -8,7 +8,8 @@
 ## 仓库与源码门禁
 
 - [ ] `Cargo.toml`、`Cargo.lock` 中 qb-manager 条目、tag、CLI 版本首行和 Changelog 标题
-      完全一致。运行 `scripts/check-release.sh v2.0.0-rc.1`。
+      完全一致。soak 候选运行 `scripts/check-release.sh v2.0.0-rc.2`，正式提升运行
+      `scripts/check-release.sh v2.0.0`。
 - [ ] tag 指向已复核的 `main` commit，并禁止移动和删除。
 - [ ] fmt、Clippy `-D warnings`、全部 target/doc/integration tests、MSRV 1.88.0、stable
       前向兼容和 benchmark 全部通过。
@@ -53,9 +54,13 @@
       匹配的持久 ingress marker 后才创建 allow；commit/rollback 都先关闭 allow，再严格保持
       数据 → links → marker → inhibitor 顺序。
 - [ ] 1.x → 2.x 时，以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`；
-      为每个允许归档的库提供外部本地 workspace，为每个允许归档的 rclone 库提供
-      不重叠 remote workspace。无法满足边界的只浏览库应禁用归档。随后用受支持流程打开
-      SQLite，执行 v3 → v4。
+      为每个允许归档的库提供外部本地 workspace。rclone 库通过受 `.ignore` 保护的
+      `.incomplete` 同级目录发布，不再要求远端 workspace。随后用受支持流程打开 SQLite，
+      执行 v3 → v4。
+- [ ] 在隔离的 remote 前缀中证明已安装 rclone 的原生改名会输出结构化
+      `Server side directory move succeeded`；同时强制触发真实 fallback 文案，确认
+      qb-manager 会保留 `.ignore` 和目标 reservation、不写发布证明、把任务置为人工复核，
+      且重启后绝不会激活 final。
 - [ ] 仍保持离线并以 `qb-manager` 用户运行 staged `jobs list --json`、doctor、library
       check、严格 dry-run 和单次 JSON status；要求 observe 且 `quiescent=true`。
 - [ ] 服务以 `qb-manager` 用户运行；state/log 为 `0700`；配置/凭据为
@@ -65,8 +70,9 @@
       Docker、qBittorrent、Jellyfin、rclone，不卸载 FUSE，不执行 Docker prune。
 - [ ] 以服务用户运行 doctor、library check、status 和严格 dry-run；observe 两个完整的
       300 秒维护周期后才切 active。
-- [ ] RC active soak 必须连续 24 小时；代码变化或 qb-manager 异常重启都重新计时。
-      稳定版部署再次执行两个 observe 周期。
+- [ ] RC active soak 必须连续 24 小时；运行代码/配置变化或 qb-manager 异常重启都重新
+      计时。正式提升只允许在 allow-list diff 复核后修改版本/发布元数据；稳定版部署再次
+      执行两个 observe 周期。
 
 ## 验收与清理
 
