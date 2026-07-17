@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -10,11 +11,14 @@ use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use qb_manager::cli_ui::{
+    Alignment, ColorPolicy, OutputTarget, Table, TableCell, TerminalStyle, Tone,
+};
 use qb_manager::codec::{
     bad_summary, check_path, format_report, format_telegram_alert, log_report, torrent_check_key,
     CheckReport, CheckStatus, CodecState,
 };
-use qb_manager::config::{Config, DeadTorrentAction};
+use qb_manager::config::{Config, DeadTorrentAction, TelegramUpdateMode};
 use qb_manager::dead::{
     append_audit, authorize_live_dead_delete, build_record, classify_dead_signal,
     max_observation_gap_secs, now_unix, path_ok_for_dead,
@@ -25,9 +29,7 @@ use qb_manager::dup::{
     format_telegram_alert_localized as format_dup_telegram, log_report as log_dup_report,
     match_summary, DupState, DupStatus, LibraryIndex, LibraryIndexCache,
 };
-use qb_manager::faststart::{
-    faststart_tree, format_summary as format_faststart_summary, FaststartAction,
-};
+use qb_manager::faststart::{faststart_tree, FaststartAction};
 use qb_manager::library::{
     CatalogStore, Library, LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
     DEFAULT_LOCAL_INDEX_INTERVAL_SECS, DEFAULT_RCLONE_CHECKERS, DEFAULT_RCLONE_INDEX_INTERVAL_SECS,
@@ -37,6 +39,11 @@ use qb_manager::notify::{CallbackAction, Notifier};
 use qb_manager::qb::{is_archive_state, is_download_complete, is_eligible, QbClient};
 use qb_manager::search::{format_hit, search_cached_libraries, search_library, search_qb};
 use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
+use qb_manager::status_tui::{
+    ActivityState, ArchiveActivityView, ArchivePipelineView, ConnectionView, HealthState,
+    IssueLevel, IssueView, JobSummaryView, LibraryView, ProgressView, StatusTuiConfig,
+    StatusViewModel, TorrentSummaryView, TransportView,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +64,10 @@ struct Cli {
     /// Path to config.yaml (default: $QB_MANAGER_CONFIG, else /etc/qb-manager/config.yaml, else ./config.yaml)
     #[arg(short, long, global = true, default_value_os_t = default_config_path())]
     config: PathBuf,
+
+    /// ANSI color policy for human-readable output.
+    #[arg(long, global = true, value_enum, default_value_t = ColorPolicy::Auto)]
+    color: ColorPolicy,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -90,6 +101,12 @@ enum Commands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Render one human-readable snapshot even on an interactive terminal.
+        #[arg(long)]
+        once: bool,
+        /// Interactive refresh interval in seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60), default_value_t = 1)]
+        interval: u64,
     },
     /// Find torrents or library entries.
     Find {
@@ -144,6 +161,21 @@ enum Commands {
     Torrent {
         #[command(subcommand)]
         command: TorrentCliCommand,
+    },
+    /// Uninstall qb-manager from a Linux/systemd host without touching media.
+    Uninstall {
+        /// Preview every action without stopping services or deleting files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit one machine-readable report without ANSI styling.
+        #[arg(long)]
+        json: bool,
+        /// Also remove fixed internal config, state, log, and backup roots.
+        #[arg(long)]
+        purge: bool,
+        /// Required confirmation for --purge.
+        #[arg(long, requires = "purge")]
+        yes: bool,
     },
     /// Run archive / dead / codec / dup daemon (default)
     #[command(hide = true)]
@@ -337,9 +369,15 @@ enum LibCommand {
         /// Local archive root or host-managed rclone mount path.
         #[arg(long)]
         path: Option<PathBuf>,
+        /// External local workspace used before the final media-library publish.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Rclone archive destination in `remote:path` form.
         #[arg(long)]
         remote: Option<String>,
+        /// External rclone workspace in `remote:path` form.
+        #[arg(long = "remote-workspace")]
+        remote_workspace: Option<String>,
         /// Rclone configuration file readable by qb-manager.
         #[arg(long = "rclone-config")]
         rclone_config: Option<PathBuf>,
@@ -428,6 +466,21 @@ enum LibCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Upgrade a catalog v1 file to v2 external archive workspaces.
+    MigrateCatalog {
+        /// Print the complete v2 catalog without changing files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Per-library local workspace mapping in `id=/absolute/path` form.
+        #[arg(long = "workspace", value_name = "ID=PATH")]
+        workspaces: Vec<String>,
+        /// Per-rclone-library remote workspace mapping in `id=remote:path` form.
+        #[arg(long = "remote-workspace", value_name = "ID=REMOTE:PATH")]
+        remote_workspaces: Vec<String>,
+        /// Disable archive writes for a browse/index-only library during migration.
+        #[arg(long = "disable-archive", value_name = "ID")]
+        disable_archive: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -439,6 +492,9 @@ enum LibAddCommand {
         /// Absolute local archive root.
         #[arg(long)]
         path: PathBuf,
+        /// External workspace on the same filesystem as the media root.
+        #[arg(long)]
+        workspace: PathBuf,
         /// Human-readable display name; defaults to the ID.
         #[arg(long)]
         name: Option<String>,
@@ -456,6 +512,12 @@ enum LibAddCommand {
         /// Rclone archive destination in `remote:path` form.
         #[arg(long)]
         remote: String,
+        /// External local workspace used for cleanup and Faststart.
+        #[arg(long)]
+        workspace: PathBuf,
+        /// External rclone workspace outside the media remote root.
+        #[arg(long = "remote-workspace")]
+        remote_workspace: String,
         /// Rclone configuration file readable by qb-manager.
         #[arg(long = "rclone-config")]
         rclone_config: PathBuf,
@@ -505,6 +567,12 @@ fn load_library_catalog(cfg: &Config) -> Result<LibraryCatalog> {
                 index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
                 backend: LibraryBackend::Local {
                     root: cfg.paths.dest_dir.clone(),
+                    workspace_root: cfg
+                        .paths
+                        .dest_dir
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(".qb-manager-archive/legacy-local"),
                 },
             }],
         }
@@ -539,6 +607,12 @@ fn load_library_catalog_read_only(cfg: &Config) -> Result<LibraryCatalog> {
                 index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
                 backend: LibraryBackend::Local {
                     root: cfg.paths.dest_dir.clone(),
+                    workspace_root: cfg
+                        .paths
+                        .dest_dir
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .join(".qb-manager-archive/legacy-local"),
                 },
             }],
         }
@@ -549,6 +623,243 @@ fn load_library_catalog_read_only(cfg: &Config) -> Result<LibraryCatalog> {
 
 static CATALOG_CACHE: OnceLock<RwLock<std::collections::HashMap<PathBuf, LibraryCatalog>>> =
     OnceLock::new();
+static CLI_COLOR_POLICY: OnceLock<ColorPolicy> = OnceLock::new();
+static CLI_MACHINE_OUTPUT: OnceLock<bool> = OnceLock::new();
+
+fn command_uses_machine_output(command: &Option<Commands>) -> bool {
+    match command {
+        Some(Commands::Status { json, .. } | Commands::Doctor { json }) => *json,
+        Some(Commands::Uninstall { json, .. }) => *json,
+        Some(Commands::Find { quiet, .. } | Commands::Grep { quiet, .. }) => *quiet,
+        Some(Commands::Set { args, json }) => {
+            *json && args.first().is_some_and(|command| command == "ls")
+        }
+        Some(Commands::Torrent { command }) => matches!(
+            command,
+            TorrentCliCommand::List { json: true, .. } | TorrentCliCommand::Show { json: true, .. }
+        ),
+        Some(Commands::Jobs { command }) => {
+            matches!(command, JobsCommand::List { json: true })
+        }
+        Some(Commands::Lib { command }) => matches!(
+            command,
+            LibCommand::List { json: true }
+                | LibCommand::Show { json: true, .. }
+                | LibCommand::Assignments { json: true }
+                | LibCommand::Check { json: true, .. }
+        ),
+        _ => false,
+    }
+}
+
+fn cli_style(target: OutputTarget) -> TerminalStyle {
+    TerminalStyle::detect(
+        CLI_COLOR_POLICY.get().copied().unwrap_or(ColorPolicy::Auto),
+        target,
+    )
+}
+
+fn cli_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|width| width.clamp(48, 200))
+        .unwrap_or(100)
+}
+
+fn print_cli_heading(title: &str) {
+    println!(
+        "{}",
+        cli_style(OutputTarget::Stdout).heading(title, cli_width())
+    );
+}
+
+fn print_cli_table(table: &Table) {
+    let rendered = table.render(cli_style(OutputTarget::Stdout), cli_width());
+    if !rendered.is_empty() {
+        println!("{rendered}");
+    }
+}
+
+fn print_cli_result(tone: Tone, label: &str, detail: impl std::fmt::Display) {
+    let style = cli_style(OutputTarget::Stdout);
+    let detail = cli_field(&detail.to_string());
+    println!("{}  {detail}", style.badge(tone, label));
+}
+
+fn print_cli_key_value(label: &str, value: impl std::fmt::Display, value_tone: Tone) {
+    println!(
+        "{}",
+        cli_style(OutputTarget::Stdout).key_value(label, value, 20, value_tone)
+    );
+}
+
+fn print_cli_warning(detail: impl std::fmt::Display) {
+    let style = cli_style(OutputTarget::Stderr);
+    let detail = cli_field(&detail.to_string());
+    eprintln!("{}  {detail}", style.badge(Tone::Warning, "warning"));
+}
+
+fn print_cli_error(detail: impl std::fmt::Display) {
+    let style = cli_style(OutputTarget::Stderr);
+    let detail = cli_field(&detail.to_string());
+    eprintln!("{}  {detail}", style.badge(Tone::Error, "failed"));
+}
+
+fn tone_for_state(state: &str) -> Tone {
+    let state = state.to_ascii_lowercase();
+    if state.contains("error")
+        || state.contains("fail")
+        || state.contains("missing")
+        || state.contains("dead_letter")
+        || state.contains("blocked")
+        || state.contains("offline")
+        || state.contains("needs_attention")
+    {
+        Tone::Error
+    } else if state.contains("retry")
+        || state.contains("warn")
+        || state.contains("stale")
+        || state.contains("observe")
+        || state.contains("waiting")
+        || state.contains("paused")
+    {
+        Tone::Warning
+    } else if state.contains("archive")
+        || state.contains("copy")
+        || state.contains("publish")
+        || state.contains("faststart")
+        || state.contains("optim")
+    {
+        Tone::Archive
+    } else if state.contains("queue")
+        || state.contains("check")
+        || state.contains("announce")
+        || state.contains("start")
+    {
+        Tone::Queue
+    } else if state.contains("download") || state.contains("upload") || state.contains("transfer") {
+        Tone::Transfer
+    } else if state.contains("complete")
+        || state.contains("healthy")
+        || state.contains("success")
+        || state.contains("active")
+        || state.contains("seed")
+        || state == "ok"
+        || state == "pass"
+    {
+        Tone::Success
+    } else {
+        Tone::Plain
+    }
+}
+
+fn run_uninstall_cli(
+    config_path: &Path,
+    dry_run: bool,
+    json: bool,
+    purge: bool,
+    yes: bool,
+) -> Result<i32> {
+    use qb_manager::uninstall::{ActionStatus, UninstallOptions};
+
+    let report = qb_manager::uninstall::uninstall(&UninstallOptions {
+        dry_run,
+        purge,
+        yes,
+        config_path: config_path.to_path_buf(),
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(report.exit_code());
+    }
+
+    print_cli_heading(if dry_run {
+        "QB-MANAGER UNINSTALL PLAN"
+    } else {
+        "QB-MANAGER UNINSTALL"
+    });
+    let mut actions = Table::new(["STATUS", "ACTION", "TARGET", "DETAIL"]);
+    for action in &report.actions {
+        let (status, tone) = match action.status {
+            ActionStatus::Planned => ("PLANNED", Tone::Queue),
+            ActionStatus::Completed => ("DONE", Tone::Success),
+            ActionStatus::Skipped => ("SKIP", Tone::Muted),
+            ActionStatus::Failed => ("FAILED", Tone::Error),
+        };
+        actions.push_row([
+            TableCell::new(status).tone(tone),
+            TableCell::new(action.operation.clone()).tone(Tone::Primary),
+            TableCell::new(
+                action
+                    .path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+            )
+            .tone(Tone::Muted),
+            TableCell::new(action.detail.clone()),
+        ]);
+    }
+    print_cli_table(&actions);
+
+    println!();
+    print_cli_heading("PRESERVED");
+    let mut preserved = Table::new(["ITEM", "PATH", "WHY"]);
+    for item in &report.preserved {
+        preserved.push_row([
+            TableCell::new(item.item.clone()).tone(Tone::Success),
+            TableCell::new(
+                item.path
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+            )
+            .tone(Tone::Muted),
+            TableCell::new(item.reason.clone()),
+        ]);
+    }
+    print_cli_table(&preserved);
+    println!();
+    print_cli_result(
+        Tone::Warning,
+        "identity",
+        "The qb-manager user/group were preserved. Only after confirming they own no remaining files and run no processes:",
+    );
+    print_cli_result(Tone::Muted, "manual", "sudo userdel qb-manager");
+    print_cli_result(Tone::Muted, "manual", "sudo groupdel qb-manager");
+
+    if !report.manual_cleanup.is_empty() {
+        println!();
+        print_cli_heading("MANUAL REVIEW REQUIRED");
+        for command in &report.manual_cleanup {
+            print_cli_result(Tone::Warning, "review", command);
+        }
+    }
+
+    println!();
+    print_cli_result(
+        if report.ok {
+            Tone::Success
+        } else {
+            Tone::Error
+        },
+        if report.ok { "complete" } else { "incomplete" },
+        if report.ok {
+            if dry_run {
+                "Dry run completed; no system state was changed".to_string()
+            } else {
+                "Owned program files were removed; preserved data is listed above".to_string()
+            }
+        } else {
+            format!(
+                "{} item(s) require attention; preserved paths were not forced",
+                report.failures
+            )
+        },
+    );
+    Ok(report.exit_code())
+}
 
 fn load_runtime_library_catalog(cfg: &Config) -> Result<LibraryCatalog> {
     match load_library_catalog(cfg) {
@@ -652,13 +963,20 @@ fn resolve_archive_route(
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        eprintln!("error: {e:#}");
+        if CLI_MACHINE_OUTPUT.get().copied().unwrap_or(false) {
+            eprintln!("error: {e:#}");
+        } else {
+            print_cli_error(format!("{e:#}"));
+        }
         std::process::exit(1);
     }
 }
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    let _ = CLI_COLOR_POLICY.set(cli.color);
+    let machine_output = command_uses_machine_output(&cli.command);
+    let _ = CLI_MACHINE_OUTPUT.set(machine_output);
     let is_daemon = matches!(
         &cli.command,
         Some(Commands::Run { once: false, .. } | Commands::Daemon)
@@ -668,6 +986,10 @@ async fn run() -> Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
         )
+        .with_ansi(
+            !machine_output
+                && TerminalStyle::detect(cli.color, OutputTarget::Stderr).color_enabled(),
+        )
         .with_target(false)
         .init();
 
@@ -676,6 +998,19 @@ async fn run() -> Result<()> {
         println!();
         return Ok(());
     };
+    if let Commands::Uninstall {
+        dry_run,
+        json,
+        purge,
+        yes,
+    } = &command
+    {
+        let code = run_uninstall_cli(&cli.config, *dry_run, *json, *purge, *yes)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if let Commands::Init {
         output,
         catalog_output,
@@ -723,7 +1058,11 @@ async fn run() -> Result<()> {
                 run_daemon(cfg).await
             }
         }
-        Commands::Status { json } => run_status(&cfg, json).await,
+        Commands::Status {
+            json,
+            once,
+            interval,
+        } => run_status(&cfg, json, once, interval, cli.color).await,
         Commands::Find {
             query,
             source,
@@ -756,8 +1095,9 @@ async fn run() -> Result<()> {
         Commands::Lib { command } => run_lib(&cli.config, &cfg, command).await,
         Commands::Set { .. } => unreachable!("handled before effective config loading"),
         Commands::Torrent { command } => run_torrent_cli(&cfg, command).await,
+        Commands::Uninstall { .. } => unreachable!("handled before config loading"),
         Commands::Daemon => {
-            eprintln!("warning: `daemon` is deprecated; use `run`");
+            print_cli_warning("`daemon` is deprecated; use `run`");
             run_daemon(cfg).await
         }
         Commands::Grep {
@@ -766,7 +1106,11 @@ async fn run() -> Result<()> {
             qb_only,
             quiet,
         } => {
-            eprintln!("warning: `grep` is deprecated; use `find`");
+            if quiet {
+                eprintln!("warning: `grep` is deprecated; use `find`");
+            } else {
+                print_cli_warning("`grep` is deprecated; use `find`");
+            }
             let code = run_grep(&cfg, &query, lib_only, qb_only, quiet).await?;
             std::process::exit(code);
         }
@@ -774,7 +1118,7 @@ async fn run() -> Result<()> {
             query,
             force_notify,
         } => {
-            eprintln!("warning: `dup` is deprecated; use `check`");
+            print_cli_warning("`dup` is deprecated; use `check`");
             let code = run_check_dup(&cfg, None, Some(query), force_notify).await?;
             std::process::exit(code);
         }
@@ -784,7 +1128,7 @@ async fn run() -> Result<()> {
             name,
             force_notify,
         } => {
-            eprintln!("warning: `check-format` is deprecated; use `check --only format`");
+            print_cli_warning("`check-format` is deprecated; use `check --only format`");
             let code = run_check_format(&cfg, hash, path, name, force_notify).await?;
             std::process::exit(code);
         }
@@ -793,12 +1137,12 @@ async fn run() -> Result<()> {
             name,
             force_notify,
         } => {
-            eprintln!("warning: `check-dup` is deprecated; use `check --only duplicate`");
+            print_cli_warning("`check-dup` is deprecated; use `check --only duplicate`");
             let code = run_check_dup(&cfg, hash, name, force_notify).await?;
             std::process::exit(code);
         }
         Commands::Faststart { path, dry_run } => {
-            eprintln!("warning: `faststart` is deprecated; use `optimize`");
+            print_cli_warning("`faststart` is deprecated; use `optimize`");
             let code = run_faststart(&cfg, &path, dry_run)?;
             std::process::exit(code);
         }
@@ -825,14 +1169,24 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
             if json {
                 println!("{}", serde_json::to_string_pretty(&torrents)?);
             } else {
-                for torrent in torrents {
-                    println!(
-                        "{}\t{:.1}%\t{}\t{}",
-                        qb_manager::qb::short_hash(&torrent.hash),
-                        torrent.progress * 100.0,
-                        torrent.state,
-                        torrent.name
-                    );
+                print_cli_heading("MANAGED TORRENTS");
+                if torrents.is_empty() {
+                    print_cli_result(Tone::Muted, "empty", "No torrents match the filters");
+                } else {
+                    let mut table = Table::new(["HASH", "PROGRESS", "STATE", "NAME"]);
+                    for torrent in torrents {
+                        table.push_row([
+                            TableCell::new(qb_manager::qb::short_hash(&torrent.hash))
+                                .tone(Tone::Muted),
+                            TableCell::new(format!("{:.1}%", torrent.progress * 100.0))
+                                .tone(Tone::Transfer)
+                                .align(Alignment::Right),
+                            TableCell::new(torrent.state.clone())
+                                .tone(tone_for_state(&torrent.state)),
+                            TableCell::new(torrent.name),
+                        ]);
+                    }
+                    print_cli_table(&table);
                 }
             }
         }
@@ -842,15 +1196,17 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
             if json {
                 println!("{}", serde_json::to_string_pretty(&torrent)?);
             } else {
-                println!(
-                    "{}\n{}\nstate={} progress={:.2}% ratio={:.2} tags={}",
-                    torrent.hash,
-                    torrent.name,
-                    torrent.state,
-                    torrent.progress * 100.0,
-                    torrent.ratio,
-                    torrent.tags
+                print_cli_heading("TORRENT");
+                print_cli_key_value("Name", &torrent.name, Tone::Primary);
+                print_cli_key_value("Hash", &torrent.hash, Tone::Muted);
+                print_cli_key_value("State", &torrent.state, tone_for_state(&torrent.state));
+                print_cli_key_value(
+                    "Progress",
+                    format!("{:.2}%", torrent.progress * 100.0),
+                    Tone::Transfer,
                 );
+                print_cli_key_value("Ratio", format!("{:.2}", torrent.ratio), Tone::Plain);
+                print_cli_key_value("Tags", &torrent.tags, Tone::Queue);
             }
         }
         mutation => {
@@ -882,7 +1238,15 @@ async fn run_torrent_mutation(
                 client
                     .add_magnet(&magnet, &cfg.safety.required_tags, paused)
                     .await?;
-                println!("added magnet with required tags");
+                print_cli_result(
+                    Tone::Queue,
+                    "queued",
+                    if paused {
+                        "Magnet added with required tags (paused)"
+                    } else {
+                        "Magnet added with required tags"
+                    },
+                );
             }
         }
         TorrentCliCommand::Delete {
@@ -901,7 +1265,15 @@ async fn run_torrent_mutation(
                 TorrentCommand::Delete { delete_files },
             )
             .await?;
-            println!("{}\t{}", result.action, result.name);
+            print_cli_result(
+                tone_for_state(&result.action),
+                &result.action,
+                format!(
+                    "{}  {}",
+                    qb_manager::qb::short_hash(&result.hash),
+                    result.name
+                ),
+            );
         }
         other => {
             let (selectors, action) = match other {
@@ -928,11 +1300,14 @@ async fn run_torrent_mutation(
             }
             for selector in selectors {
                 let result = execute(cfg, client, state, &selector, action.clone()).await?;
-                println!(
-                    "{}\t{}\t{}",
-                    result.action,
-                    qb_manager::qb::short_hash(&result.hash),
-                    result.name
+                print_cli_result(
+                    tone_for_state(&result.action),
+                    &result.action,
+                    format!(
+                        "{}  {}",
+                        qb_manager::qb::short_hash(&result.hash),
+                        result.name
+                    ),
                 );
             }
         }
@@ -957,40 +1332,62 @@ fn run_set(config_path: &Path, base: &Config, args: &[String], json: bool) -> Re
                     }))?
                 );
             } else {
-                println!("REVISION\t{}", settings.revision);
-                println!("KEY\tVALUE\tSOURCE\tTYPE\tAPPLY");
+                print_cli_heading("RUNTIME SETTINGS");
+                print_cli_key_value("Revision", settings.revision, Tone::Primary);
+                print_cli_key_value("Overrides", path.display(), Tone::Muted);
+                println!();
+                let mut table = Table::new(["KEY", "VALUE", "SOURCE", "TYPE", "APPLY"]);
                 for row in rows {
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        row.key, row.value, row.source, row.value_type, row.apply
-                    );
+                    let source_tone = if row.source == "runtime" {
+                        Tone::Queue
+                    } else {
+                        Tone::Muted
+                    };
+                    table.push_row([
+                        TableCell::new(row.key).tone(Tone::Primary),
+                        TableCell::new(row.value),
+                        TableCell::new(row.source).tone(source_tone),
+                        TableCell::new(row.value_type).tone(Tone::Muted),
+                        TableCell::new(row.apply).tone(Tone::Archive),
+                    ]);
                 }
+                print_cli_table(&table);
             }
             Ok(())
         }
         [command, key] if command == "reset" => {
+            require_deployment_gate_setting(base, key, None)?;
             let settings = qb_manager::runtime_settings::update(base, key, None)?;
             let (effective, _) = qb_manager::runtime_settings::load_effective(base)?;
-            println!(
-                "reset {}={} revision={} (daemon applies at the next safe boundary)",
-                key,
-                effective.runtime_setting_value(key).unwrap_or_default(),
-                settings.revision
+            print_cli_result(
+                Tone::Success,
+                "reset",
+                format!(
+                    "{}={}  ·  revision {}  ·  applies at the next safe boundary",
+                    key,
+                    effective.runtime_setting_value(key).unwrap_or_default(),
+                    settings.revision
+                ),
             );
             Ok(())
         }
         [key, value] => {
+            require_deployment_gate_setting(base, key, Some(value))?;
             let settings = qb_manager::runtime_settings::update(base, key, Some(value))?;
             let (effective, _) = qb_manager::runtime_settings::load_effective(base)?;
-            println!(
-                "set {}={} revision={} (daemon applies at the next safe boundary)",
-                key,
-                effective.runtime_setting_value(key).unwrap_or_default(),
-                settings.revision
+            print_cli_result(
+                Tone::Success,
+                "updated",
+                format!(
+                    "{}={}  ·  revision {}  ·  applies at the next safe boundary",
+                    key,
+                    effective.runtime_setting_value(key).unwrap_or_default(),
+                    settings.revision
+                ),
             );
             if key == "skip_small_files.enabled" && value == "false" {
-                eprintln!(
-                    "warning: files previously assigned priority 0 are not automatically restored"
+                print_cli_warning(
+                    "Files previously assigned priority 0 are not automatically restored",
                 );
             }
             Ok(())
@@ -999,6 +1396,21 @@ fn run_set(config_path: &Path, base: &Config, args: &[String], json: bool) -> Re
             bail!("usage: qb set ls [--json] | qb set <property> <value> | qb set reset <property>")
         }
     }
+}
+
+fn require_deployment_gate_setting(base: &Config, key: &str, value: Option<&str>) -> Result<()> {
+    if key != "safety.mode" {
+        return Ok(());
+    }
+    let proposed_observe = match value {
+        Some("observe") => true,
+        Some("active") => false,
+        // Let the normal runtime-settings validator report unknown values.
+        Some(_) => return Ok(()),
+        None => base.is_observe(),
+    };
+    qb_manager::deployment_gate::DeploymentIngressGate::load(proposed_observe)?;
+    Ok(())
 }
 
 /// Exit: 0 = all ok/skip, 2 = some failures, 1 = hard error (via Result)
@@ -1011,25 +1423,44 @@ fn run_faststart(cfg: &Config, path: &Path, dry_run: bool) -> Result<i32> {
         info!(path = %path.display(), "faststart dry_run");
     }
     let summary = faststart_tree(cfg, path, dry)?;
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
+    print_cli_heading(if dry {
+        "FASTSTART PLAN"
+    } else {
+        "FASTSTART RESULTS"
+    });
+    let mut table = Table::new(["RESULT", "FILE", "DETAIL"]);
     for r in &summary.results {
-        let tag = match r.action {
-            FaststartAction::Skipped => "skip",
+        let (tag, tone) = match r.action {
+            FaststartAction::Skipped => ("SKIP", Tone::Muted),
             FaststartAction::Remuxed => {
                 if dry {
-                    "would"
+                    ("WOULD REMUX", Tone::Archive)
                 } else {
-                    "ok"
+                    ("REMUXED", Tone::Success)
                 }
             }
-            FaststartAction::Failed => "fail",
+            FaststartAction::Failed => ("FAILED", Tone::Error),
         };
-        let _ = writeln!(out, "{tag}\t{}\t{}", r.path.display(), r.detail);
-        let _ = out.flush();
+        table.push_row([
+            TableCell::new(tag).tone(tone),
+            TableCell::new(r.path.display().to_string()).tone(Tone::Muted),
+            TableCell::new(cli_field(&r.detail)),
+        ]);
     }
-    let _ = writeln!(out, "{}", format_faststart_summary(&summary));
-    let _ = out.flush();
+    print_cli_table(&table);
+    println!();
+    print_cli_result(
+        if summary.failed == 0 {
+            Tone::Success
+        } else {
+            Tone::Error
+        },
+        if dry { "planned" } else { "complete" },
+        format!(
+            "{} file(s)  ·  {} remuxed  ·  {} skipped  ·  {} failed",
+            summary.total, summary.remuxed, summary.skipped, summary.failed
+        ),
+    );
     Ok(summary.exit_code())
 }
 
@@ -1152,13 +1583,31 @@ fn run_init(output: &Path, catalog_output: Option<&Path>, language: UiLanguage) 
     }
     file.write_all(template.as_bytes())?;
     file.sync_all()?;
-    println!("created {}", output.display());
-    println!("created {}", catalog_path.display());
-    println!(
-        "next: edit paths and credentials, then run `qb-manager --config {} doctor`",
-        output.display()
+    print_cli_heading("QB-MANAGER INITIALIZED");
+    print_cli_result(
+        Tone::Success,
+        "created",
+        format!("Configuration  {}", output.display()),
     );
-    println!("safety: observe mode is enabled; no destructive action can run");
+    print_cli_result(
+        Tone::Success,
+        "created",
+        format!("Library catalog  {}", catalog_path.display()),
+    );
+    println!();
+    print_cli_key_value(
+        "Safety",
+        "Observe mode; mutations are disabled",
+        Tone::Warning,
+    );
+    print_cli_key_value(
+        "Next",
+        format!(
+            "Edit paths and credentials, then run `qb-manager --config {} doctor`",
+            output.display()
+        ),
+        Tone::Queue,
+    );
     Ok(())
 }
 
@@ -1182,9 +1631,8 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
     let mut codec = 0usize;
     let mut duplicate = 0usize;
     let mut small_files = 0usize;
+    let mut plan = Table::new(["ACTION", "HASH", "ROUTE / DETAIL", "NAME"]);
 
-    println!("mode\tread_only");
-    println!("qbittorrent\t{}", cli_field(&version));
     for torrent in &torrents {
         if !cfg.tags_are_managed(&torrent.tags) {
             continue;
@@ -1210,19 +1658,22 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
             } else {
                 (catalog.active_library.clone(), "global")
             };
-            println!(
-                "plan\tarchive\t{short_hash}\tlibrary={}\troute={}\t{name}",
-                cli_field(&library_id),
-                route
-            );
+            plan.push_row([
+                TableCell::new("ARCHIVE").tone(Tone::Archive),
+                TableCell::new(short_hash).tone(Tone::Muted),
+                TableCell::new(format!("{} · {route}", cli_field(&library_id))).tone(Tone::Queue),
+                TableCell::new(name),
+            ]);
             continue;
         }
         if let Some(signal) = classify_dead_signal(torrent, &cfg.dead_torrent) {
             dead += 1;
-            println!(
-                "plan\tobserve_dead:{}\t{short_hash}\t{name}",
-                signal.reason.as_str()
-            );
+            plan.push_row([
+                TableCell::new("OBSERVE DEAD").tone(Tone::Warning),
+                TableCell::new(short_hash).tone(Tone::Muted),
+                TableCell::new(signal.reason.as_str()).tone(Tone::Warning),
+                TableCell::new(name.clone()),
+            ]);
         }
         if cfg.codec_check.enabled
             && cfg.codec_check.scan_completed_in_daemon
@@ -1230,36 +1681,65 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
             && !torrent.content_path.is_empty()
         {
             codec += 1;
-            println!("plan\tcheck_codec\t{short_hash}\t{name}");
+            plan.push_row([
+                TableCell::new("CHECK CODEC").tone(Tone::Queue),
+                TableCell::new(short_hash).tone(Tone::Muted),
+                TableCell::new("Direct Play compatibility").tone(Tone::Muted),
+                TableCell::new(name.clone()),
+            ]);
         }
         if cfg.dup_check.enabled && cfg.dup_check.scan_new_in_daemon {
             duplicate += 1;
-            println!("plan\tcheck_duplicate\t{short_hash}\t{name}");
+            plan.push_row([
+                TableCell::new("CHECK DUPLICATE").tone(Tone::Queue),
+                TableCell::new(short_hash).tone(Tone::Muted),
+                TableCell::new("Library and qB index").tone(Tone::Muted),
+                TableCell::new(name.clone()),
+            ]);
         }
         if cfg.skip_small_files.enabled && torrent.progress < 1.0 {
             small_files += 1;
-            println!("plan\tinspect_small_files\t{short_hash}\t{name}");
+            plan.push_row([
+                TableCell::new("INSPECT SMALL FILES").tone(Tone::Queue),
+                TableCell::new(short_hash).tone(Tone::Muted),
+                TableCell::new("Priority policy").tone(Tone::Muted),
+                TableCell::new(name),
+            ]);
         }
     }
-    println!(
-        "summary\ttorrents={} managed={} archive={} dead_signals={} codec={} duplicate={} small_files={}",
-        torrents.len(), managed, archive, dead, codec, duplicate, small_files
+    print_cli_heading("READ-ONLY RECONCILIATION PLAN");
+    print_cli_key_value("qBittorrent", cli_field(&version), Tone::Success);
+    print_cli_key_value("Mode", "Read-only", Tone::Warning);
+    println!();
+    if archive + dead + codec + duplicate + small_files == 0 {
+        print_cli_result(
+            Tone::Muted,
+            "empty",
+            "No managed work is currently eligible",
+        );
+    } else {
+        print_cli_table(&plan);
+    }
+    println!();
+    print_cli_key_value(
+        "Summary",
+        format!(
+            "{} torrents · {managed} managed · {archive} archive · {dead} dead signals · {codec} codec · {duplicate} duplicate · {small_files} small files",
+            torrents.len()
+        ),
+        Tone::Primary,
     );
-    println!("side_effects\tnone");
+    print_cli_result(Tone::Success, "safe", "Side effects: none");
     Ok(())
 }
 
 async fn run_once(cfg: &Config) -> Result<()> {
+    let deployment_gate =
+        qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())?;
+    let ingress_policy = deployment_gate.policy();
     let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
     let state = Arc::new(qb_manager::state::StateStore::open(&cfg.runtime.state_db)?);
-    let (interrupted, expired) = state.recover_actions()?;
-    if interrupted > 0 || expired > 0 {
-        warn!(interrupted, expired, "recovered Telegram action state");
-    }
-    let pruned = state.prune_history()?;
-    if pruned > 0 {
-        info!(pruned, "pruned old durable history");
-    }
+    recover_runtime_state(&state, ingress_policy.stateful_maintenance)?;
     if cfg.actions_enabled() {
         qb_manager::archive::reconcile_pending_async(cfg, &cfg.runtime.state_db).await?;
     }
@@ -1293,14 +1773,20 @@ async fn run_once(cfg: &Config) -> Result<()> {
                     error = %format!("{error:#}"),
                     "automation state is invalid; creating a fail-closed baseline"
                 );
-                let state = qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
-                    &snapshot.to_vec(),
-                );
-                state.save(&automation_state_path)?;
-                state
+                if ingress_policy.stateful_maintenance {
+                    let state =
+                        qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
+                            &snapshot.to_vec(),
+                        );
+                    state.save(&automation_state_path)?;
+                    state
+                } else {
+                    qb_manager::automation::TorrentAutomationState::uninitialized()
+                }
             }
         };
-    if cfg.safety.auto_tag_new_torrents
+    if ingress_policy.stateful_maintenance
+        && cfg.safety.auto_tag_new_torrents
         && automation_state.prepare_enabled_baseline(&snapshot.to_vec(), &automation_state_path)?
     {
         info!("automatic tagging startup baseline created");
@@ -1322,11 +1808,47 @@ async fn run_once(cfg: &Config) -> Result<()> {
         None,
         &mut library_cache,
         None,
+        ingress_policy.stateful_maintenance,
         true,
     )
     .await?;
-    notifier.flush_outbox().await;
-    println!("completed one reconciliation pass");
+    if ingress_policy.notification_delivery {
+        notifier.flush_outbox().await;
+    }
+    print_cli_result(
+        Tone::Success,
+        "complete",
+        "One reconciliation pass finished",
+    );
+    Ok(())
+}
+
+fn recover_runtime_state(
+    state: &qb_manager::state::StateStore,
+    stateful_maintenance_allowed: bool,
+) -> Result<()> {
+    if !stateful_maintenance_allowed {
+        info!(
+            "deployment ingress gate active; Telegram recovery and durable history pruning skipped"
+        );
+        return Ok(());
+    }
+
+    let (interrupted, expired) = state.recover_actions()?;
+    if interrupted > 0 || expired > 0 {
+        warn!(interrupted, expired, "recovered Telegram action state");
+    }
+    let (replayed_updates, review_updates) = state.recover_telegram_updates()?;
+    if replayed_updates > 0 || review_updates > 0 {
+        warn!(
+            replayed_updates,
+            review_updates, "recovered Telegram update queue"
+        );
+    }
+    let pruned = state.prune_history()?;
+    if pruned > 0 {
+        info!(pruned, "pruned old durable history");
+    }
     Ok(())
 }
 
@@ -1347,7 +1869,109 @@ fn torrent_lifecycle(progress: f64, amount_left: i64, state: &str) -> TorrentLif
     }
 }
 
-async fn run_status(cfg: &Config, json: bool) -> Result<()> {
+fn archive_activity_state(status: &str) -> ActivityState {
+    match status {
+        "queued" => ActivityState::Queued,
+        "waiting" => ActivityState::Waiting,
+        "retry_wait" => ActivityState::Retrying,
+        "blocked" | "needs_attention" | "failed" => ActivityState::Failed,
+        "complete" | "completed" => ActivityState::Completed,
+        _ => ActivityState::Running,
+    }
+}
+
+fn increment_archive_pipeline(pipeline: &mut ArchivePipelineView, state: ActivityState) {
+    match state {
+        ActivityState::Queued => pipeline.queued += 1,
+        ActivityState::Running => pipeline.running += 1,
+        ActivityState::Waiting => pipeline.waiting += 1,
+        ActivityState::Retrying => pipeline.retrying += 1,
+        ActivityState::Failed => pipeline.failed += 1,
+        // The durable completion-event aggregate is the authoritative 24-hour count.
+        ActivityState::Completed => {}
+    }
+}
+
+async fn run_status(
+    cfg: &Config,
+    json: bool,
+    once: bool,
+    interval: u64,
+    color: ColorPolicy,
+) -> Result<()> {
+    if json || once || !qb_manager::status_tui::interactive_status_available() {
+        return run_status_once(cfg, json, color).await;
+    }
+    let initial = match collect_status_view(cfg).await {
+        Ok(view) => view,
+        Err(error) => disconnected_status_view(cfg, status_error_detail(cfg, &error)),
+    };
+    let color_enabled = TerminalStyle::detect(color, OutputTarget::Stdout).color_enabled();
+    qb_manager::status_tui::run_status_tui(
+        initial,
+        StatusTuiConfig {
+            refresh_interval: Duration::from_secs(interval),
+            color: color_enabled,
+            ..StatusTuiConfig::default()
+        },
+        || collect_status_view(cfg),
+    )
+    .await?;
+    Ok(())
+}
+
+fn status_error_detail(cfg: &Config, error: &anyhow::Error) -> String {
+    qb_manager::security::redact_diagnostic(
+        &format!("{error:#}"),
+        &[
+            &cfg.qbittorrent.api_key,
+            &cfg.qbittorrent.password,
+            &cfg.notify.telegram.bot_token,
+            &cfg.notify.telegram.webhook.secret_token,
+        ],
+    )
+}
+
+fn disconnected_status_view(cfg: &Config, detail: String) -> StatusViewModel {
+    let deployment_gated =
+        qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())
+            .is_ok_and(|gate| gate.is_active());
+    StatusViewModel {
+        instance: cfg.instance.name.clone(),
+        mode: if deployment_gated {
+            "OBSERVE · INGRESS GATED"
+        } else if cfg.is_observe() {
+            "OBSERVE"
+        } else {
+            "ACTIVE"
+        }
+        .to_string(),
+        generated_at: now_unix().to_string(),
+        qbittorrent: ConnectionView {
+            connected: false,
+            version: None,
+            detail: Some(detail.clone()),
+        },
+        telegram: TransportView {
+            mode: if cfg.notify.enabled {
+                cfg.notify.telegram.update_mode.as_str().to_string()
+            } else {
+                "disabled".to_string()
+            },
+            state: "unknown".to_string(),
+            registration_state: "unknown".to_string(),
+            ..TransportView::default()
+        },
+        database_ready: cfg.runtime.state_db.is_file(),
+        stale: true,
+        stale_detail: Some(detail),
+        ..StatusViewModel::default()
+    }
+}
+
+async fn run_status_once(cfg: &Config, json: bool, color: ColorPolicy) -> Result<()> {
+    let deployment_gate =
+        qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())?;
     let mut client = QbClient::new(cfg)?;
     let version = client.version().await?;
     let torrents = client.list_torrents().await?;
@@ -1455,12 +2079,176 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             })
         })
         .collect::<Vec<_>>();
+    let archive_activities = state
+        .as_ref()
+        .map(|state| state.archive_activities(100))
+        .transpose()?
+        .unwrap_or_default();
+    let archive_candidates = state
+        .as_ref()
+        .map(|state| state.archive_candidates(100))
+        .transpose()?
+        .unwrap_or_default();
+    let pending_archive_items = state
+        .as_ref()
+        .map(|state| state.pending_archive_jobs())
+        .transpose()?
+        .unwrap_or_default();
+    let mut archive_summary = std::collections::BTreeMap::<String, u64>::new();
+    let mut seen_hashes = std::collections::HashSet::<String>::new();
+    let mut archive_pipeline_items = Vec::new();
+    for activity in &archive_activities {
+        if !seen_hashes.insert(activity.hash.clone()) {
+            continue;
+        }
+        *archive_summary.entry(activity.status.clone()).or_default() += 1;
+        archive_pipeline_items.push(serde_json::to_value(activity)?);
+    }
+    for job in &pending_archive_items {
+        if !seen_hashes.insert(job.hash.clone()) {
+            continue;
+        }
+        let status = if job.state == "needs_attention" {
+            "blocked"
+        } else if job.last_error.is_some() || job.next_attempt > now_unix() {
+            "retry_wait"
+        } else {
+            "queued"
+        };
+        *archive_summary.entry(status.to_string()).or_default() += 1;
+        archive_pipeline_items.push(serde_json::json!({
+            "hash": job.hash,
+            "job_id": job.id,
+            "name": job.display_name,
+            "library_id": job.library_id,
+            "phase": job.state,
+            "operation": status,
+            "status": status,
+            "detail": job.last_error,
+            "progress": null,
+            "current_item": null,
+            "started_at": job.created_at,
+            "updated_at": job.updated_at,
+            "attempts": job.attempts,
+            "next_attempt": job.next_attempt
+        }));
+    }
+    for candidate in &archive_candidates {
+        if !seen_hashes.insert(candidate.hash.clone()) {
+            continue;
+        }
+        *archive_summary.entry(candidate.status.clone()).or_default() += 1;
+        archive_pipeline_items.push(serde_json::to_value(candidate)?);
+    }
+    let archive_pipeline_total = archive_pipeline_items.len();
+    archive_pipeline_items.truncate(100);
+
+    let telegram_updates = state
+        .as_ref()
+        .map(|state| state.unresolved_telegram_updates(100))
+        .transpose()?
+        .unwrap_or_default();
+    let telegram_counts = state
+        .as_ref()
+        .map(|state| state.telegram_update_counts())
+        .transpose()?
+        .unwrap_or_default();
+    let telegram_transport = state
+        .as_ref()
+        .map(|state| state.telegram_transport_status())
+        .transpose()?
+        .flatten();
+    let mut issues = Vec::new();
+    let mut archive_issue_hashes = std::collections::HashSet::new();
+    if let Some(state) = &state {
+        for event in state.unresolved_hook_events(100)? {
+            if event.last_error.is_some() || event.state == "dead_letter" {
+                issues.push(serde_json::json!({
+                    "source":"hook", "id":event.id, "state":event.state,
+                    "message":event.last_error, "attempts":event.attempts,
+                    "next_attempt":event.next_attempt, "created_at":event.created_at
+                }));
+            }
+        }
+        for activity in &archive_activities {
+            if matches!(activity.status.as_str(), "blocked" | "retry_wait")
+                && archive_issue_hashes.insert(activity.hash.clone())
+            {
+                issues.push(serde_json::json!({
+                    "source":"archive", "id":activity.job_id, "hash":activity.hash,
+                    "state":activity.status, "operation":activity.operation,
+                    "message":activity.detail.as_deref().unwrap_or("archive activity requires attention"),
+                    "updated_at":activity.updated_at
+                }));
+            }
+        }
+        for job in &pending_archive_items {
+            if (job.last_error.is_some() || job.state == "needs_attention")
+                && archive_issue_hashes.insert(job.hash.clone())
+            {
+                issues.push(serde_json::json!({
+                    "source":"archive", "id":job.id, "hash":job.hash,
+                    "state":job.state,
+                    "message":job.last_error.as_deref().unwrap_or("archive job requires manual attention"),
+                    "attempts":job.attempts, "next_attempt":job.next_attempt,
+                    "updated_at":job.updated_at
+                }));
+            }
+        }
+        for candidate in &archive_candidates {
+            if matches!(candidate.status.as_str(), "blocked" | "retry_wait")
+                && archive_issue_hashes.insert(candidate.hash.clone())
+            {
+                issues.push(serde_json::json!({
+                    "source":"archive_candidate", "hash":candidate.hash,
+                    "library_id":candidate.library_id, "state":candidate.status,
+                    "operation":candidate.operation,
+                    "message":candidate.detail.as_deref().unwrap_or("archive candidate requires attention"),
+                    "updated_at":candidate.updated_at
+                }));
+            }
+        }
+        for item in state.unresolved_notifications(100)? {
+            if item.last_error.is_some() || item.state == "dead_letter" {
+                issues.push(serde_json::json!({
+                    "source":"notification", "id":item.id, "state":item.state,
+                    "kind":item.kind, "message":item.last_error,
+                    "attempts":item.attempts, "next_attempt":item.next_attempt
+                }));
+            }
+        }
+    }
+    for update in &telegram_updates {
+        if matches!(
+            update.state.as_str(),
+            "needs_review" | "interrupted" | "dead_letter"
+        ) {
+            issues.push(serde_json::json!({
+                "source":"telegram", "id":update.update_id, "state":update.state,
+                "message":update.last_error, "attempts":update.attempts,
+                "next_attempt":update.next_attempt, "updated_at":update.updated_at
+            }));
+        }
+    }
+    if legacy_needs_attention > 0 {
+        issues.push(serde_json::json!({
+            "source":"legacy_archive", "state":"needs_attention",
+            "message":format!("{legacy_needs_attention} legacy archive journal(s) require review")
+        }));
+    }
+    let issue_total = issues.len();
+    issues.truncate(100);
+    let terminal_style = TerminalStyle::detect(color, OutputTarget::Stdout);
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "status_version": 2,
+                "generated_at": now_unix(),
                 "instance": cfg.instance.name,
                 "mode": if cfg.is_observe() { "observe" } else { "active" },
+                "deployment_ingress_gated": deployment_gate.is_active(),
+                "deployment_ingress_gate": deployment_gate.status(),
                 "qbittorrent": { "version": version, "connected": true },
                 "torrents": {
                     "total": torrents.len(),
@@ -1483,6 +2271,31 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                     "legacy_needs_attention": legacy_needs_attention
                 },
                 "quiescent": quiescent,
+                "archive_pipeline": {
+                    "summary": archive_summary,
+                    "total": archive_pipeline_total,
+                    "truncated": archive_pipeline_total > archive_pipeline_items.len(),
+                    "items": archive_pipeline_items
+                },
+                "issues": {
+                    "total": issue_total,
+                    "truncated": issue_total > issues.len(),
+                    "items": issues
+                },
+                "telegram": {
+                    "transport": telegram_transport.unwrap_or_else(|| qb_manager::state::TelegramTransportStatus {
+                        mode: if cfg.notify.enabled { cfg.notify.telegram.update_mode.as_str() } else { "disabled" }.to_string(),
+                        receiver_state: if cfg.notify.enabled { "unknown" } else { "disabled" }.to_string(),
+                        registration_state: "unknown".to_string(),
+                        ..Default::default()
+                    }),
+                    "queue": { "counts": telegram_counts, "items": telegram_updates.iter().map(|item| serde_json::json!({
+                        "update_id":item.update_id, "kind":item.kind, "state":item.state,
+                        "attempts":item.attempts, "next_attempt":item.next_attempt,
+                        "last_error":item.last_error, "created_at":item.created_at,
+                        "updated_at":item.updated_at
+                    })).collect::<Vec<_>>() }
+                },
                 "libraries": {
                     "active": catalog.active_library,
                     "revision": catalog.revision,
@@ -1497,14 +2310,22 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             }))?
         );
     } else {
-        status_heading("QB-MANAGER");
+        status_heading("QB-MANAGER", terminal_style);
         println!("  Instance       {}", cfg.instance.name);
         println!(
             "  Mode           {}",
             if cfg.is_observe() {
-                "OBSERVE"
+                terminal_style.badge(Tone::Warning, "OBSERVE")
             } else {
-                "ACTIVE"
+                terminal_style.badge(Tone::Success, "ACTIVE")
+            }
+        );
+        println!(
+            "  Ingress gate   {}",
+            if deployment_gate.is_active() {
+                terminal_style.badge(Tone::Warning, "DEPLOYMENT GATED")
+            } else {
+                terminal_style.badge(Tone::Success, "OPEN")
             }
         );
         println!(
@@ -1512,7 +2333,7 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             cfg.safety.auto_tag_new_torrents, cfg.safety.clear_force_start_on_download_complete
         );
         println!();
-        status_heading("QBITTORRENT");
+        status_heading("QBITTORRENT", terminal_style);
         println!("  Version        {version}");
         println!("  Tasks          {managed} managed / {} total  ·  {completed} complete  ·  {errors} error", torrents.len());
         println!("  Lifecycle      {downloading} downloading  ·  {seeding} seeding  ·  {archive_ready} archive ready");
@@ -1523,7 +2344,7 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         );
         println!("  Force Start    {force_started}");
         println!();
-        status_heading("JOBS");
+        status_heading("JOBS", terminal_style);
         println!("  Hooks          {hooks}");
         println!("  Archives       {archives}");
         println!("  Phases         {archive_phases:?}");
@@ -1531,8 +2352,96 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         println!("  Legacy review  {legacy_needs_attention}");
         println!("  Notifications  {notifications}");
         println!("  Quiescent      {quiescent}");
+        for item in archive_pipeline_items.iter().take(8) {
+            println!(
+                "  {:12}  {:18}  {}",
+                item.get("phase")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("candidate"),
+                item.get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("waiting"),
+                item.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("—")
+            );
+        }
+        if issue_total > 0 {
+            println!();
+            status_heading("ATTENTION", terminal_style);
+            for issue in issues.iter().take(8) {
+                println!(
+                    "  {}  {}  {}",
+                    terminal_style.badge(
+                        Tone::Error,
+                        issue
+                            .get("source")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("issue")
+                    ),
+                    issue
+                        .get("state")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown"),
+                    issue
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("needs attention")
+                );
+            }
+        }
         println!();
-        status_heading("LIBRARIES");
+        status_heading("TELEGRAM", terminal_style);
+        let local_queued = telegram_counts
+            .iter()
+            .filter(|(state, _)| state.as_str() != "completed")
+            .map(|(_, count)| *count)
+            .sum::<u64>();
+        if let Some(transport) = &telegram_transport {
+            let transport_tone = if transport.receiver_state == "healthy"
+                && matches!(
+                    transport.registration_state.as_str(),
+                    "registered" | "disabled"
+                ) {
+                Tone::Success
+            } else if transport.receiver_state == "disabled" {
+                Tone::Muted
+            } else {
+                Tone::Warning
+            };
+            println!(
+                "  Transport      {}  mode={}  registration={}",
+                terminal_style.badge(transport_tone, &transport.receiver_state),
+                transport.mode,
+                transport.registration_state
+            );
+            println!(
+                "  Queue          {local_queued} local  ·  {} remote",
+                transport.remote_pending
+            );
+            if let Some(detail) = &transport.last_error {
+                println!("  Detail         {}", cli_field(detail));
+            }
+        } else {
+            println!(
+                "  Transport      {}",
+                terminal_style.badge(
+                    if cfg.notify.enabled {
+                        Tone::Warning
+                    } else {
+                        Tone::Muted
+                    },
+                    if cfg.notify.enabled {
+                        "unknown"
+                    } else {
+                        "disabled"
+                    }
+                )
+            );
+            println!("  Queue          {local_queued} local");
+        }
+        println!();
+        status_heading("LIBRARIES", terminal_style);
         println!(
             "  Route          {}  ·  revision {}  ·  {} assignment(s)",
             catalog.active_library, catalog.revision, assignment_count
@@ -1586,7 +2495,7 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
             }
         }
         println!();
-        status_heading("DATABASE");
+        status_heading("DATABASE", terminal_style);
         println!(
             "  State          {}",
             if state_initialized {
@@ -1600,11 +2509,511 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn status_heading(title: &str) {
-    println!(
-        "{title} {}",
-        "─".repeat(58_usize.saturating_sub(title.len()))
+async fn collect_status_view(cfg: &Config) -> Result<StatusViewModel> {
+    use std::collections::HashSet;
+
+    let deployment_gate =
+        qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())?;
+
+    let qb_snapshot = async {
+        let mut client = QbClient::new(cfg)?;
+        let version = client.version().await?;
+        let torrents = client.list_torrents().await?;
+        Ok::<_, anyhow::Error>((version, torrents))
+    }
+    .await;
+    let (version, torrents, qb_error) = match qb_snapshot {
+        Ok((version, torrents)) => (Some(version), torrents, None),
+        Err(error) => (None, Vec::new(), Some(status_error_detail(cfg, &error))),
+    };
+    let managed = torrents
+        .iter()
+        .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+        .count();
+    let download_speed = torrents
+        .iter()
+        .map(|torrent| torrent.dlspeed.max(0) as u64)
+        .sum();
+    let upload_speed = torrents
+        .iter()
+        .map(|torrent| torrent.upspeed.max(0) as u64)
+        .sum();
+    let errors = torrents
+        .iter()
+        .filter(|torrent| torrent.state.contains("error") || torrent.state.contains("missing"))
+        .count();
+    let (downloading, seeding, archive_ready) = torrents.iter().fold(
+        (0_usize, 0_usize, 0_usize),
+        |(downloading, seeding, archive_ready), torrent| match torrent_lifecycle(
+            torrent.progress,
+            torrent.amount_left,
+            &torrent.state,
+        ) {
+            TorrentLifecycle::Downloading => (downloading + 1, seeding, archive_ready),
+            TorrentLifecycle::Seeding => (downloading, seeding + 1, archive_ready),
+            TorrentLifecycle::ArchiveReady => (downloading, seeding, archive_ready + 1),
+        },
     );
+
+    let state_initialized = cfg.runtime.state_db.is_file();
+    let state = state_initialized
+        .then(|| qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db))
+        .transpose()?;
+    let (hooks, archives, notifications) = state
+        .as_ref()
+        .map(|state| state.counts())
+        .transpose()?
+        .unwrap_or_default();
+    let executing_actions = state
+        .as_ref()
+        .map(|state| state.executing_action_count())
+        .transpose()?
+        .unwrap_or_default();
+    let legacy_needs_attention =
+        qb_manager::jobs::count_legacy_archive_journals(&cfg.runtime.job_dir)?;
+    let quiescent =
+        hooks == 0 && archives == 0 && executing_actions == 0 && legacy_needs_attention == 0;
+
+    let catalog = load_library_catalog_read_only(cfg)?;
+    let snapshot_statuses = state
+        .as_ref()
+        .map(|state| state.list_library_snapshot_statuses())
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<HashMap<_, _>>();
+    let libraries = catalog
+        .libraries
+        .iter()
+        .map(|library| {
+            let status = snapshot_statuses.get(&library.id);
+            let total_bytes = fs2::total_space(library.root()).ok();
+            let available_bytes = fs2::available_space(library.root()).ok();
+            let used_bytes = total_bytes
+                .zip(available_bytes)
+                .map(|(total, available)| total.saturating_sub(available));
+            let health = match status.map(|status| status.health_state.as_str()) {
+                Some("healthy") => HealthState::Healthy,
+                Some("degraded") => HealthState::Degraded,
+                Some("offline") => HealthState::Offline,
+                _ => HealthState::Unknown,
+            };
+            LibraryView {
+                id: library.id.clone(),
+                name: library.name.clone(),
+                kind: library_kind_name(library.kind()).to_string(),
+                active: library.id == catalog.active_library,
+                enabled: library.enabled,
+                archive_enabled: library.archive_enabled,
+                health,
+                health_detail: status.and_then(|status| status.health_message.clone()),
+                index_state: status
+                    .map_or("never", |status| status.index_state.as_str())
+                    .to_string(),
+                entries: status.map_or(0, |status| status.entry_count),
+                used_bytes,
+                total_bytes,
+                available_bytes,
+                stale: status.is_none_or(|status| status.index_state != "fresh"),
+            }
+        })
+        .collect();
+
+    let archive_activities = state
+        .as_ref()
+        .map(|state| state.archive_activities(100))
+        .transpose()?
+        .unwrap_or_default();
+    let pending_archive_items = state
+        .as_ref()
+        .map(|state| state.pending_archive_jobs())
+        .transpose()?
+        .unwrap_or_default();
+    let archive_candidates = state
+        .as_ref()
+        .map(|state| state.archive_candidates(100))
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut pipeline = ArchivePipelineView::default();
+    let mut seen = HashSet::new();
+    if let Some(state) = &state {
+        let completed_cutoff = now_unix().saturating_sub(24 * 60 * 60);
+        pipeline.completed_recently = state.recent_archive_completion_count(completed_cutoff)?;
+    }
+    for activity in &archive_activities {
+        seen.insert(activity.hash.clone());
+        let state_view = archive_activity_state(&activity.status);
+        increment_archive_pipeline(&mut pipeline, state_view);
+        let mut progress = ProgressView::default();
+        if let Some(value) = &activity.progress {
+            if value.unit == "bytes" {
+                progress.bytes_done = value.current;
+                progress.bytes_total = Some(value.total);
+            } else {
+                progress.files_done = value.current;
+                progress.files_total = Some(value.total);
+            }
+        }
+        pipeline.items.push(ArchiveActivityView {
+            job_id: activity.job_id.clone().unwrap_or_default(),
+            name: activity.name.clone(),
+            library: activity
+                .library_id
+                .clone()
+                .unwrap_or_else(|| "—".to_string()),
+            phase: activity
+                .phase
+                .clone()
+                .unwrap_or_else(|| "candidate".to_string()),
+            operation: activity.operation.clone(),
+            state: state_view,
+            progress,
+            current_file: activity.current_item.clone(),
+            detail: activity.detail.clone(),
+            updated_at: Some(activity.updated_at.to_string()),
+        });
+    }
+    for job in &pending_archive_items {
+        if !seen.insert(job.hash.clone()) {
+            continue;
+        }
+        let state_view = if job.state == "needs_attention" {
+            ActivityState::Failed
+        } else if job.last_error.is_some() || job.next_attempt > now_unix() {
+            ActivityState::Retrying
+        } else {
+            ActivityState::Queued
+        };
+        increment_archive_pipeline(&mut pipeline, state_view);
+        pipeline.items.push(ArchiveActivityView {
+            job_id: job.id.clone(),
+            name: if job.display_name.is_empty() {
+                Path::new(&job.destination)
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| job.hash.clone())
+            } else {
+                job.display_name.clone()
+            },
+            library: job.library_id.clone(),
+            phase: job.state.clone(),
+            operation: match state_view {
+                ActivityState::Failed => "blocked",
+                ActivityState::Retrying => "retry_wait",
+                _ => "queued",
+            }
+            .to_string(),
+            state: state_view,
+            progress: ProgressView::default(),
+            current_file: None,
+            detail: job.last_error.clone(),
+            updated_at: Some(job.updated_at.to_string()),
+        });
+    }
+    for candidate in &archive_candidates {
+        if !seen.insert(candidate.hash.clone()) {
+            continue;
+        }
+        let state_view = archive_activity_state(&candidate.status);
+        increment_archive_pipeline(&mut pipeline, state_view);
+        pipeline.items.push(ArchiveActivityView {
+            job_id: String::new(),
+            name: candidate.name.clone(),
+            library: candidate
+                .library_id
+                .clone()
+                .unwrap_or_else(|| "—".to_string()),
+            phase: "candidate".to_string(),
+            operation: candidate.operation.clone(),
+            state: state_view,
+            progress: ProgressView::default(),
+            current_file: None,
+            detail: candidate.detail.clone(),
+            updated_at: Some(candidate.updated_at.to_string()),
+        });
+    }
+    pipeline.total_items = pipeline.items.len();
+    pipeline.items.truncate(100);
+
+    let telegram_status = state
+        .as_ref()
+        .map(|state| state.telegram_transport_status())
+        .transpose()?
+        .flatten();
+    let telegram_counts = state
+        .as_ref()
+        .map(|state| state.telegram_update_counts())
+        .transpose()?
+        .unwrap_or_default();
+    let queued_updates = telegram_counts
+        .iter()
+        .filter(|(state, _)| state.as_str() != "completed")
+        .map(|(_, count)| *count as usize)
+        .sum();
+    let telegram = telegram_status.as_ref().map_or_else(
+        || TransportView {
+            mode: if cfg.notify.enabled {
+                cfg.notify.telegram.update_mode.as_str().to_string()
+            } else {
+                "disabled".to_string()
+            },
+            state: if cfg.notify.enabled {
+                "unknown"
+            } else {
+                "disabled"
+            }
+            .to_string(),
+            registration_state: if cfg.notify.enabled {
+                "unknown"
+            } else {
+                "disabled"
+            }
+            .to_string(),
+            queued_updates,
+            remote_pending: 0,
+            detail: None,
+        },
+        |transport| TransportView {
+            mode: transport.mode.clone(),
+            state: transport.receiver_state.clone(),
+            registration_state: transport.registration_state.clone(),
+            queued_updates,
+            remote_pending: usize::try_from(transport.remote_pending).unwrap_or(usize::MAX),
+            detail: transport.last_error.clone(),
+        },
+    );
+
+    let mut issues = Vec::new();
+    let mut archive_issue_hashes = HashSet::new();
+    if let Some(state) = &state {
+        for event in state.unresolved_hook_events(100)? {
+            if event.last_error.is_some() || event.state == "dead_letter" {
+                issues.push(IssueView {
+                    source: "hook".to_string(),
+                    summary: event.last_error.unwrap_or_else(|| event.event_type.clone()),
+                    level: if event.state == "dead_letter" {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    },
+                    state: event.state,
+                    retry_at: (event.next_attempt > 0).then(|| event.next_attempt.to_string()),
+                    occurred_at: Some(event.created_at.to_string()),
+                });
+            }
+        }
+        for activity in &archive_activities {
+            if matches!(activity.status.as_str(), "blocked" | "retry_wait")
+                && archive_issue_hashes.insert(activity.hash.clone())
+            {
+                issues.push(IssueView {
+                    source: "archive".to_string(),
+                    summary: activity
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "archive activity requires attention".to_string()),
+                    level: if activity.status == "blocked" {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    },
+                    state: activity.status.clone(),
+                    retry_at: None,
+                    occurred_at: Some(activity.updated_at.to_string()),
+                });
+            }
+        }
+        for job in &pending_archive_items {
+            if (job.last_error.is_some() || job.state == "needs_attention")
+                && archive_issue_hashes.insert(job.hash.clone())
+            {
+                issues.push(IssueView {
+                    source: "archive".to_string(),
+                    summary: job
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "archive job requires manual attention".to_string()),
+                    level: if job.state == "needs_attention" {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    },
+                    state: job.state.clone(),
+                    retry_at: (job.next_attempt > 0).then(|| job.next_attempt.to_string()),
+                    occurred_at: Some(job.updated_at.to_string()),
+                });
+            }
+        }
+        for candidate in &archive_candidates {
+            if matches!(candidate.status.as_str(), "blocked" | "retry_wait")
+                && archive_issue_hashes.insert(candidate.hash.clone())
+            {
+                issues.push(IssueView {
+                    source: "archive_candidate".to_string(),
+                    summary: candidate
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "archive candidate requires attention".to_string()),
+                    level: if candidate.status == "blocked" {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    },
+                    state: candidate.status.clone(),
+                    retry_at: None,
+                    occurred_at: Some(candidate.updated_at.to_string()),
+                });
+            }
+        }
+        for item in state.unresolved_notifications(100)? {
+            if let Some(error) = item.last_error {
+                issues.push(IssueView {
+                    source: "notification".to_string(),
+                    summary: error,
+                    level: if item.state == "dead_letter" {
+                        IssueLevel::Error
+                    } else {
+                        IssueLevel::Warning
+                    },
+                    state: item.state,
+                    retry_at: (item.next_attempt > 0).then(|| item.next_attempt.to_string()),
+                    occurred_at: None,
+                });
+            }
+        }
+        for update in state.unresolved_telegram_updates(100)? {
+            if matches!(
+                update.state.as_str(),
+                "needs_review" | "dead_letter" | "interrupted"
+            ) {
+                issues.push(IssueView {
+                    source: "telegram".to_string(),
+                    summary: update
+                        .last_error
+                        .unwrap_or_else(|| "Telegram update needs attention".to_string()),
+                    level: IssueLevel::Error,
+                    state: update.state,
+                    retry_at: (update.next_attempt > 0).then(|| update.next_attempt.to_string()),
+                    occurred_at: Some(update.updated_at.to_string()),
+                });
+            }
+        }
+    }
+    if let Some(transport) = &telegram_status {
+        let degraded = !matches!(transport.receiver_state.as_str(), "healthy" | "disabled")
+            || !matches!(
+                transport.registration_state.as_str(),
+                "registered" | "disabled" | "unknown"
+            )
+            || transport.last_error.is_some();
+        if degraded {
+            issues.push(IssueView {
+                source: "telegram_transport".to_string(),
+                summary: transport.last_error.clone().unwrap_or_else(|| {
+                    format!(
+                        "receiver={} registration={}",
+                        transport.receiver_state, transport.registration_state
+                    )
+                }),
+                level: if matches!(
+                    transport.registration_state.as_str(),
+                    "mismatch" | "remote_error" | "inspection_failed"
+                ) {
+                    IssueLevel::Error
+                } else {
+                    IssueLevel::Warning
+                },
+                state: transport.registration_state.clone(),
+                retry_at: None,
+                occurred_at: transport.last_error_at.map(|value| value.to_string()),
+            });
+        }
+    }
+    if let Some(detail) = &qb_error {
+        issues.push(IssueView {
+            source: "qbittorrent".to_string(),
+            summary: detail.clone(),
+            level: IssueLevel::Error,
+            state: "disconnected".to_string(),
+            retry_at: None,
+            occurred_at: Some(now_unix().to_string()),
+        });
+    }
+    if legacy_needs_attention > 0 {
+        issues.push(IssueView {
+            source: "legacy_archive".to_string(),
+            summary: format!("{legacy_needs_attention} legacy archive journal(s) need review"),
+            level: IssueLevel::Error,
+            state: "needs_attention".to_string(),
+            retry_at: None,
+            occurred_at: None,
+        });
+    }
+    if deployment_gate.is_active() {
+        issues.push(IssueView {
+            source: "deployment_gate".to_string(),
+            summary: "atomic deployment validation is blocking all external input and notification delivery"
+                .to_string(),
+            level: IssueLevel::Warning,
+            state: "ingress_gated".to_string(),
+            retry_at: None,
+            occurred_at: deployment_gate
+                .marker()
+                .map(|marker| marker.created_at.to_string()),
+        });
+    }
+    let issue_total = issues.len();
+    issues.truncate(100);
+
+    Ok(StatusViewModel {
+        instance: cfg.instance.name.clone(),
+        mode: if deployment_gate.is_active() {
+            "OBSERVE · INGRESS GATED"
+        } else if cfg.is_observe() {
+            "OBSERVE"
+        } else {
+            "ACTIVE"
+        }
+        .to_string(),
+        generated_at: now_unix().to_string(),
+        qbittorrent: ConnectionView {
+            connected: qb_error.is_none(),
+            version,
+            detail: qb_error.clone(),
+        },
+        torrents: TorrentSummaryView {
+            total: torrents.len(),
+            managed,
+            downloading,
+            seeding,
+            archive_ready,
+            errors,
+            download_speed_bytes_sec: download_speed,
+            upload_speed_bytes_sec: upload_speed,
+        },
+        jobs: JobSummaryView {
+            hooks: hooks as usize,
+            archives: archives as usize,
+            notifications: notifications as usize,
+            executing_actions: executing_actions as usize,
+            legacy_needs_attention: legacy_needs_attention as usize,
+        },
+        archive: pipeline,
+        libraries,
+        issues,
+        issue_total,
+        telegram,
+        database_ready: state_initialized,
+        quiescent,
+        stale: qb_error.is_some(),
+        stale_detail: qb_error,
+    })
+}
+
+fn status_heading(title: &str, style: TerminalStyle) {
+    println!("{}", style.heading(title, 60));
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -1996,17 +3405,46 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
             }))?
         );
     } else {
+        print_cli_heading("SYSTEM DOCTOR");
+        let mut table = Table::new(["STATUS", "CHECK", "DETAIL", "NEXT STEP"]);
         for check in &checks {
-            let level = match check.level {
-                DoctorLevel::Pass => "PASS",
-                DoctorLevel::Warn => "WARN",
-                DoctorLevel::Fail => "FAIL",
+            let (level, tone) = match check.level {
+                DoctorLevel::Pass => ("PASS", Tone::Success),
+                DoctorLevel::Warn => ("WARN", Tone::Warning),
+                DoctorLevel::Fail => ("FAIL", Tone::Error),
             };
-            println!("{level}\t{}\t{}", check.name, check.detail);
-            if let Some(fix) = &check.fix {
-                println!("FIX\t{}\t{fix}", check.name);
-            }
+            table.push_row([
+                TableCell::new(level).tone(tone),
+                TableCell::new(check.name.clone()).tone(Tone::Primary),
+                TableCell::new(cli_field(&check.detail)),
+                TableCell::new(
+                    check
+                        .fix
+                        .as_deref()
+                        .map(cli_field)
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .tone(if check.fix.is_some() {
+                    Tone::Queue
+                } else {
+                    Tone::Muted
+                }),
+            ]);
         }
+        print_cli_table(&table);
+        println!();
+        let passed = checks
+            .iter()
+            .filter(|check| check.level == DoctorLevel::Pass)
+            .count();
+        print_cli_result(
+            if failed { Tone::Error } else { Tone::Success },
+            if failed { "attention" } else { "ready" },
+            format!(
+                "{passed} passed  ·  {warnings} warning(s)  ·  {} failed",
+                checks.len().saturating_sub(passed + warnings)
+            ),
+        );
     }
     if failed {
         bail!("doctor found one or more problems")
@@ -2068,50 +3506,67 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
                 && notifications.is_empty()
                 && legacy_needs_attention == 0
             {
-                println!("no pending jobs");
+                print_cli_heading("DURABLE JOBS");
+                print_cli_result(Tone::Success, "clear", "No pending or failed jobs");
             } else {
+                print_cli_heading("DURABLE JOBS");
+                let mut table = Table::new(["TYPE", "ID / HASH", "STATE", "ATTEMPTS", "DETAIL"]);
                 if legacy_needs_attention > 0 {
-                    println!(
-                        "legacy_archive\tneeds_attention\tcount={legacy_needs_attention}\t{}",
-                        cfg.runtime.job_dir.display()
-                    );
+                    table.push_row([
+                        TableCell::new("legacy archive").tone(Tone::Archive),
+                        TableCell::new(format!("{legacy_needs_attention} journal(s)"))
+                            .tone(Tone::Muted),
+                        TableCell::new("needs_attention").tone(Tone::Error),
+                        TableCell::new("—").tone(Tone::Muted),
+                        TableCell::new(cfg.runtime.job_dir.display().to_string()).tone(Tone::Muted),
+                    ]);
                 }
                 for event in hooks {
-                    println!(
-                        "hook\t{}\t{}\t{}\tattempts={}\t{}",
-                        event.id,
-                        event.state,
-                        event.hash,
-                        event.attempts,
-                        event.last_error.as_deref().unwrap_or("")
-                    );
+                    table.push_row([
+                        TableCell::new("hook").tone(Tone::Queue),
+                        TableCell::new(format!(
+                            "{} · {}",
+                            event.id,
+                            qb_manager::qb::short_hash(&event.hash)
+                        ))
+                        .tone(Tone::Muted),
+                        TableCell::new(event.state.clone()).tone(tone_for_state(&event.state)),
+                        TableCell::new(event.attempts.to_string()).align(Alignment::Right),
+                        TableCell::new(cli_field(event.last_error.as_deref().unwrap_or(""))),
+                    ]);
                 }
                 for job in archives {
-                    println!(
-                        "archive\t{}\t{}\t{}\t{}",
-                        job.hash,
-                        job.state,
-                        job.destination,
-                        job.last_error.as_deref().unwrap_or("")
-                    );
+                    let detail = job.last_error.as_deref().unwrap_or(&job.destination);
+                    table.push_row([
+                        TableCell::new("archive").tone(Tone::Archive),
+                        TableCell::new(qb_manager::qb::short_hash(&job.hash)).tone(Tone::Muted),
+                        TableCell::new(job.state.clone()).tone(tone_for_state(&job.state)),
+                        TableCell::new(job.attempts.to_string()).align(Alignment::Right),
+                        TableCell::new(cli_field(detail)),
+                    ]);
                 }
                 for item in notifications {
-                    println!(
-                        "notification\t{}\t{}\t{}\tattempts={}\t{}",
-                        item.id,
-                        item.state,
-                        item.kind,
-                        item.attempts,
-                        item.last_error.as_deref().unwrap_or("")
-                    );
+                    let detail = item.last_error.as_deref().unwrap_or(&item.kind);
+                    table.push_row([
+                        TableCell::new("notification").tone(Tone::Transfer),
+                        TableCell::new(item.id).tone(Tone::Muted),
+                        TableCell::new(item.state.clone()).tone(tone_for_state(&item.state)),
+                        TableCell::new(item.attempts.to_string()).align(Alignment::Right),
+                        TableCell::new(cli_field(detail)),
+                    ]);
                 }
+                print_cli_table(&table);
             }
         }
         JobsCommand::Retry { id } => {
             if state.requeue_hook_event(&id)? {
-                println!("requeued hook event {id}");
+                print_cli_result(Tone::Queue, "requeued", format!("Hook event {id}"));
             } else if state.requeue_notification(&id)? {
-                println!("requeued Telegram notification {id}");
+                print_cli_result(
+                    Tone::Queue,
+                    "requeued",
+                    format!("Telegram notification {id}"),
+                );
             } else {
                 bail!("unresolved hook or notification not found: {id}");
             }
@@ -2126,11 +3581,20 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
                     job.state
                 );
             }
-            println!("cancelled automatic recovery for {hash}");
-            println!("source\t{}", job.source);
-            println!("staging\t{}", job.staging);
-            println!("destination\t{}", job.destination);
-            println!("no qBittorrent or filesystem data was changed");
+            print_cli_heading("ARCHIVE RECOVERY CANCELLED");
+            print_cli_result(
+                Tone::Warning,
+                "cancelled",
+                format!("Automatic recovery for {hash}"),
+            );
+            print_cli_key_value("Source", job.source, Tone::Muted);
+            print_cli_key_value("Workspace", job.staging, Tone::Archive);
+            print_cli_key_value("Destination", job.destination, Tone::Muted);
+            print_cli_result(
+                Tone::Success,
+                "safe",
+                "No qBittorrent or filesystem data was changed",
+            );
         }
     }
     Ok(())
@@ -2142,6 +3606,21 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             unreachable!();
         };
         return migrate_library_config(config_path, cfg, dry_run);
+    }
+    if let LibCommand::MigrateCatalog {
+        dry_run,
+        workspaces,
+        remote_workspaces,
+        disable_archive,
+    } = &command
+    {
+        return migrate_library_catalog_v2(
+            cfg,
+            *dry_run,
+            workspaces,
+            remote_workspaces,
+            disable_archive,
+        );
     }
     if !cfg.uses_library_catalog() {
         bail!(
@@ -2156,26 +3635,41 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             if json {
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
             } else {
-                println!(
-                    "active\t{}\trevision={}\tassignment_epoch={}",
-                    catalog.active_library, catalog.revision, catalog.assignment_epoch
-                );
+                print_cli_heading("MEDIA LIBRARIES");
+                print_cli_key_value("Active route", &catalog.active_library, Tone::Success);
+                print_cli_key_value("Catalog revision", catalog.revision, Tone::Muted);
+                print_cli_key_value("Assignment epoch", catalog.assignment_epoch, Tone::Muted);
+                println!();
+                let mut table = Table::new(["ROUTE", "ID", "KIND", "NAME", "FLAGS", "PATH"]);
                 for library in &catalog.libraries {
-                    println!(
-                        "{}\t{}\t{}\t{}\tenabled={}\tarchive={}\t{}",
-                        if library.id == catalog.active_library {
-                            "*"
+                    let active = library.id == catalog.active_library;
+                    let flags = match (library.enabled, library.archive_enabled) {
+                        (true, true) => "enabled · archive",
+                        (true, false) => "enabled · browse only",
+                        (false, _) => "disabled",
+                    };
+                    table.push_row([
+                        TableCell::new(if active { "ACTIVE" } else { "—" }).tone(if active {
+                            Tone::Success
                         } else {
-                            "-"
-                        },
-                        library.id,
-                        library_kind_name(library.kind()),
-                        library.name,
-                        library.enabled,
-                        library.archive_enabled,
-                        library.root().display()
-                    );
+                            Tone::Muted
+                        }),
+                        TableCell::new(library.id.clone()).tone(Tone::Primary),
+                        TableCell::new(library_kind_name(library.kind())).tone(Tone::Archive),
+                        TableCell::new(library.name.clone()),
+                        TableCell::new(flags).tone(if library.enabled {
+                            if library.archive_enabled {
+                                Tone::Success
+                            } else {
+                                Tone::Warning
+                            }
+                        } else {
+                            Tone::Muted
+                        }),
+                        TableCell::new(library.root().display().to_string()).tone(Tone::Muted),
+                    ]);
                 }
+                print_cli_table(&table);
             }
         }
         LibCommand::Show { id, json } => {
@@ -2186,16 +3680,53 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             if json {
                 println!("{}", serde_json::to_string_pretty(library)?);
             } else {
-                println!("id\t{}", library.id);
-                println!("name\t{}", library.name);
-                println!("kind\t{}", library_kind_name(library.kind()));
-                println!("path\t{}", library.root().display());
-                println!("enabled\t{}", library.enabled);
-                println!("archive_enabled\t{}", library.archive_enabled);
-                println!("active\t{}", library.id == catalog.active_library);
-                println!("index_interval_secs\t{}", library.index_interval_secs);
+                print_cli_heading("MEDIA LIBRARY");
+                print_cli_key_value("ID", &library.id, Tone::Primary);
+                print_cli_key_value("Name", &library.name, Tone::Plain);
+                print_cli_key_value("Kind", library_kind_name(library.kind()), Tone::Archive);
+                print_cli_key_value("Media path", library.root().display(), Tone::Muted);
+                if !library.workspace_root().as_os_str().is_empty() {
+                    print_cli_key_value(
+                        "Archive workspace",
+                        library.workspace_root().display(),
+                        Tone::Archive,
+                    );
+                }
+                print_cli_key_value(
+                    "Enabled",
+                    library.enabled,
+                    if library.enabled {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    },
+                );
+                print_cli_key_value(
+                    "Archive writes",
+                    library.archive_enabled,
+                    if library.archive_enabled {
+                        Tone::Success
+                    } else {
+                        Tone::Warning
+                    },
+                );
+                print_cli_key_value(
+                    "Active route",
+                    library.id == catalog.active_library,
+                    if library.id == catalog.active_library {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    },
+                );
+                print_cli_key_value(
+                    "Index interval",
+                    format!("{}s", library.index_interval_secs),
+                    Tone::Muted,
+                );
                 if let LibraryBackend::RcloneMount {
                     remote_root,
+                    remote_workspace_root,
                     rclone_config,
                     rclone_binary,
                     transfers,
@@ -2204,12 +3735,19 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     ..
                 } = &library.backend
                 {
-                    println!("remote\t{remote_root}");
-                    println!("rclone_config\t{}", rclone_config.display());
-                    println!("rclone_binary\t{}", rclone_binary.display());
-                    println!("transfers\t{transfers}");
-                    println!("checkers\t{checkers}");
-                    println!("multi_thread_streams\t{multi_thread_streams}");
+                    print_cli_key_value("Remote", remote_root, Tone::Transfer);
+                    if !remote_workspace_root.is_empty() {
+                        print_cli_key_value(
+                            "Remote workspace",
+                            remote_workspace_root,
+                            Tone::Archive,
+                        );
+                    }
+                    print_cli_key_value("rclone config", rclone_config.display(), Tone::Muted);
+                    print_cli_key_value("rclone binary", rclone_binary.display(), Tone::Muted);
+                    print_cli_key_value("Transfers", transfers, Tone::Transfer);
+                    print_cli_key_value("Checkers", checkers, Tone::Transfer);
+                    print_cli_key_value("Parallel streams", multi_thread_streams, Tone::Transfer);
                 }
             }
         }
@@ -2218,6 +3756,7 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 LibAddCommand::Local {
                     id,
                     path,
+                    workspace,
                     name,
                     use_now,
                 } => (
@@ -2227,7 +3766,10 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                         enabled: true,
                         archive_enabled: true,
                         index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
-                        backend: LibraryBackend::Local { root: path },
+                        backend: LibraryBackend::Local {
+                            root: path,
+                            workspace_root: workspace,
+                        },
                     },
                     use_now,
                 ),
@@ -2235,6 +3777,8 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     id,
                     mount,
                     remote,
+                    workspace,
+                    remote_workspace,
                     rclone_config,
                     binary,
                     name,
@@ -2249,6 +3793,8 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                         backend: LibraryBackend::RcloneMount {
                             mount_path: mount,
                             remote_root: remote,
+                            workspace_root: workspace,
+                            remote_workspace_root: remote_workspace,
                             rclone_config,
                             rclone_binary: binary,
                             transfers: DEFAULT_RCLONE_TRANSFERS,
@@ -2282,15 +3828,17 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 };
                 store.create(&catalog, &cfg.paths.download_dir)?
             };
-            println!("added library {id}");
-            println!("active\t{}", catalog.active_library);
-            println!("revision\t{}", catalog.revision);
+            print_cli_result(Tone::Success, "added", format!("Media library {id}"));
+            print_cli_key_value("Active route", catalog.active_library, Tone::Success);
+            print_cli_key_value("Revision", catalog.revision, Tone::Muted);
         }
         LibCommand::Edit {
             id,
             name,
             path,
+            workspace,
             remote,
+            remote_workspace,
             rclone_config,
             binary,
             transfers,
@@ -2299,7 +3847,12 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             index_interval_secs,
             archive_enabled,
         } => {
-            let guard = if path.is_some() || remote.is_some() || rclone_config.is_some() {
+            let guard = if path.is_some()
+                || workspace.is_some()
+                || remote.is_some()
+                || remote_workspace.is_some()
+                || rclone_config.is_some()
+            {
                 LibraryMutationGuard::NoUnfinishedJobs
             } else {
                 LibraryMutationGuard::None
@@ -2320,8 +3873,12 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     library.archive_enabled = value;
                 }
                 match &mut library.backend {
-                    LibraryBackend::Local { root } => {
+                    LibraryBackend::Local {
+                        root,
+                        workspace_root,
+                    } => {
                         if remote.is_some()
+                            || remote_workspace.is_some()
                             || rclone_config.is_some()
                             || binary.is_some()
                             || transfers.is_some()
@@ -2333,10 +3890,15 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                         if let Some(path) = &path {
                             *root = path.clone();
                         }
+                        if let Some(workspace) = &workspace {
+                            *workspace_root = workspace.clone();
+                        }
                     }
                     LibraryBackend::RcloneMount {
                         mount_path,
                         remote_root,
+                        workspace_root,
+                        remote_workspace_root,
                         rclone_config: config,
                         rclone_binary,
                         transfers: current_transfers,
@@ -2348,6 +3910,12 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                         }
                         if let Some(remote) = &remote {
                             *remote_root = remote.clone();
+                        }
+                        if let Some(workspace) = &workspace {
+                            *workspace_root = workspace.clone();
+                        }
+                        if let Some(remote_workspace) = &remote_workspace {
+                            *remote_workspace_root = remote_workspace.clone();
                         }
                         if let Some(value) = &rclone_config {
                             *config = value.clone();
@@ -2368,7 +3936,11 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 }
                 Ok(())
             })?;
-            println!("updated library {id}\trevision={}", catalog.revision);
+            print_cli_result(
+                Tone::Success,
+                "updated",
+                format!("Media library {id}  ·  revision {}", catalog.revision),
+            );
         }
         LibCommand::Enable { id } => {
             let catalog = store.update(&cfg.paths.download_dir, |catalog| {
@@ -2380,7 +3952,11 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 library.enabled = true;
                 Ok(())
             })?;
-            println!("enabled library {id}\trevision={}", catalog.revision);
+            print_cli_result(
+                Tone::Success,
+                "enabled",
+                format!("Media library {id}  ·  revision {}", catalog.revision),
+            );
         }
         LibCommand::Disable { id } => {
             let catalog = guarded_library_update(
@@ -2401,7 +3977,11 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     Ok(())
                 },
             )?;
-            println!("disabled library {id}\trevision={}", catalog.revision);
+            print_cli_result(
+                Tone::Warning,
+                "disabled",
+                format!("Media library {id}  ·  revision {}", catalog.revision),
+            );
         }
         LibCommand::Delete { id } => {
             let catalog = guarded_library_update(
@@ -2424,8 +4004,12 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             if let Some(state) = open_state_if_initialized(cfg)? {
                 state.remove_library_cached_state(&id)?;
             }
-            println!("deleted catalog entry {id}\trevision={}", catalog.revision);
-            println!("media files were not changed");
+            print_cli_result(
+                Tone::Warning,
+                "removed",
+                format!("Catalog entry {id}  ·  revision {}", catalog.revision),
+            );
+            print_cli_result(Tone::Success, "safe", "Media files were not changed");
         }
         LibCommand::Use { id, all } => {
             let catalog = store.update(&cfg.paths.download_dir, |catalog| {
@@ -2449,15 +4033,28 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     state.prune_torrent_library_assignments_before(catalog.assignment_epoch)?;
                 }
             }
-            println!("active library\t{id}");
-            println!("revision\t{}", catalog.revision);
-            println!("assignment_epoch\t{}", catalog.assignment_epoch);
+            print_cli_heading("ARCHIVE ROUTE UPDATED");
+            print_cli_key_value("Active library", &id, Tone::Success);
+            print_cli_key_value("Revision", catalog.revision, Tone::Muted);
+            print_cli_key_value("Assignment epoch", catalog.assignment_epoch, Tone::Muted);
             if all {
-                println!("existing per-torrent assignments were invalidated");
+                print_cli_result(
+                    Tone::Warning,
+                    "reset",
+                    "Existing per-torrent assignments were invalidated",
+                );
             } else {
-                println!("existing per-torrent assignments were preserved");
+                print_cli_result(
+                    Tone::Success,
+                    "preserved",
+                    "Existing per-torrent assignments were preserved",
+                );
             }
-            println!("current download and seeding paths were not moved");
+            print_cli_result(
+                Tone::Success,
+                "safe",
+                "Current download and seeding paths were not moved",
+            );
         }
         LibCommand::Assign { id, torrents } => {
             assign_torrents(cfg, &store, &id, &torrents).await?;
@@ -2472,7 +4069,9 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
             json,
         } => check_libraries(cfg, &store, id.as_deref(), write_test, json)?,
         LibCommand::Refresh { id } => refresh_library_indexes(cfg, &store, id.as_deref())?,
-        LibCommand::Migrate { .. } => unreachable!("handled before catalog check"),
+        LibCommand::Migrate { .. } | LibCommand::MigrateCatalog { .. } => {
+            unreachable!("handled before catalog check")
+        }
     }
     Ok(())
 }
@@ -2566,6 +4165,197 @@ fn migrate_library_config(config_path: &Path, cfg: &Config, dry_run: bool) -> Re
     println!("migrated config\t{}", config_path.display());
     println!("active library\tlocal-main");
     Ok(())
+}
+
+fn migrate_library_catalog_v2(
+    cfg: &Config,
+    dry_run: bool,
+    workspace_values: &[String],
+    remote_workspace_values: &[String],
+    disable_archive: &[String],
+) -> Result<()> {
+    use std::collections::HashSet;
+
+    if !cfg.uses_library_catalog() {
+        bail!("catalog migration requires config_version 2");
+    }
+    let workspaces = parse_library_mappings(workspace_values, "workspace")?;
+    let remote_workspaces = parse_library_mappings(remote_workspace_values, "remote-workspace")?;
+    let disabled = disable_archive.iter().cloned().collect::<HashSet<_>>();
+    if disabled.len() != disable_archive.len() {
+        bail!("duplicate --disable-archive library ID");
+    }
+    if dry_run {
+        let raw = read_catalog_migration_source(&cfg.libraries.catalog_file)?;
+        let catalog =
+            build_migrated_catalog_v2(cfg, &raw, &workspaces, &remote_workspaces, &disabled)?;
+        require_catalog_migration_quiescent(cfg)?;
+        let encoded = serde_yaml::to_string(&catalog).context("serialize catalog v2")?;
+        println!(
+            "catalog\t{}\tversion 1 -> 2",
+            cfg.libraries.catalog_file.display()
+        );
+        print!("{encoded}");
+        println!("side_effects\tnone");
+        return Ok(());
+    }
+
+    let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
+    let store = CatalogStore::new(&cfg.libraries.catalog_file);
+    let backup = store.with_exclusive_lock(|catalog_path| {
+        // Re-read only after both the daemon instance lock and catalog writer lock are held. This
+        // prevents a concurrent `qb lib edit/use` from being overwritten by a stale v1 snapshot.
+        let raw = read_catalog_migration_source(catalog_path)?;
+        let catalog =
+            build_migrated_catalog_v2(cfg, &raw, &workspaces, &remote_workspaces, &disabled)?;
+        require_catalog_migration_quiescent(cfg)?;
+        let encoded = serde_yaml::to_string(&catalog).context("serialize catalog v2")?;
+        let mut backup_os = catalog_path.as_os_str().to_os_string();
+        backup_os.push(".v1.bak");
+        let backup = PathBuf::from(backup_os);
+        if backup.exists() {
+            bail!(
+                "catalog migration backup already exists: {}",
+                backup.display()
+            );
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut backup_file = options
+            .open(&backup)
+            .with_context(|| format!("create catalog backup {}", backup.display()))?;
+        std::io::Write::write_all(&mut backup_file, raw.as_bytes())?;
+        backup_file.sync_all()?;
+        std::fs::File::open(catalog_path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        write_config_atomic(catalog_path, encoded.as_bytes())?;
+        Ok(backup)
+    })?;
+    println!("backed up catalog\t{}", backup.display());
+    println!("migrated catalog\t{}", cfg.libraries.catalog_file.display());
+    Ok(())
+}
+
+fn read_catalog_migration_source(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("read library catalog {}", path.display()))
+}
+
+fn build_migrated_catalog_v2(
+    cfg: &Config,
+    raw: &str,
+    workspaces: &HashMap<String, String>,
+    remote_workspaces: &HashMap<String, String>,
+    disabled: &std::collections::HashSet<String>,
+) -> Result<LibraryCatalog> {
+    let mut catalog: LibraryCatalog =
+        serde_yaml::from_str(raw).context("parse catalog v1 for migration")?;
+    if catalog.catalog_version != 1 {
+        bail!(
+            "catalog is version {}; migration expects version 1",
+            catalog.catalog_version
+        );
+    }
+    for id in disabled {
+        let library = catalog
+            .libraries
+            .iter_mut()
+            .find(|library| &library.id == id)
+            .with_context(|| format!("--disable-archive references unknown library {id}"))?;
+        if catalog.active_library == *id {
+            bail!("active library {id} cannot be archive-disabled during migration");
+        }
+        library.archive_enabled = false;
+    }
+    for library in &mut catalog.libraries {
+        let workspace = workspaces
+            .get(&library.id)
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        match &mut library.backend {
+            LibraryBackend::Local { workspace_root, .. } => {
+                if library.archive_enabled && workspace.as_os_str().is_empty() {
+                    bail!(
+                        "archive-enabled library {} requires --workspace",
+                        library.id
+                    );
+                }
+                *workspace_root = workspace;
+            }
+            LibraryBackend::RcloneMount {
+                workspace_root,
+                remote_workspace_root,
+                ..
+            } => {
+                let remote = remote_workspaces
+                    .get(&library.id)
+                    .cloned()
+                    .unwrap_or_default();
+                if library.archive_enabled
+                    && (workspace.as_os_str().is_empty() || remote.is_empty())
+                {
+                    bail!(
+                        "archive-enabled rclone library {} requires --workspace and --remote-workspace",
+                        library.id
+                    );
+                }
+                *workspace_root = workspace;
+                *remote_workspace_root = remote;
+            }
+        }
+    }
+    for id in workspaces.keys().chain(remote_workspaces.keys()) {
+        if catalog.find(id).is_none() {
+            bail!("workspace mapping references unknown library {id}");
+        }
+    }
+    catalog.catalog_version = CATALOG_VERSION;
+    catalog.revision = catalog
+        .revision
+        .checked_add(1)
+        .context("catalog revision overflow during migration")?;
+    catalog.validate(&cfg.paths.download_dir)?;
+    Ok(catalog)
+}
+
+fn require_catalog_migration_quiescent(cfg: &Config) -> Result<()> {
+    if cfg.runtime.state_db.is_file() {
+        let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
+        let (hooks, archives, _) = state.counts()?;
+        let executing = state.executing_action_count()?;
+        if hooks != 0 || archives != 0 || executing != 0 {
+            bail!(
+                "catalog migration requires quiescent state (hooks={hooks}, archives={archives}, executing={executing})"
+            );
+        }
+    }
+    if qb_manager::jobs::count_legacy_archive_journals(&cfg.runtime.job_dir)? != 0 {
+        bail!("catalog migration requires all legacy archive journals to be reviewed first");
+    }
+    Ok(())
+}
+
+fn parse_library_mappings(
+    values: &[String],
+    label: &str,
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut mappings = std::collections::HashMap::new();
+    for value in values {
+        let (id, path) = value
+            .split_once('=')
+            .with_context(|| format!("--{label} must use ID=VALUE syntax"))?;
+        if id.is_empty() || path.is_empty() {
+            bail!("--{label} must use non-empty ID=VALUE syntax");
+        }
+        if mappings.insert(id.to_string(), path.to_string()).is_some() {
+            bail!("duplicate --{label} mapping for {id}");
+        }
+    }
+    Ok(mappings)
 }
 
 fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2758,15 +4548,22 @@ async fn assign_torrents(
         state.set_torrent_library_assignments(&assignments)?;
         Ok(())
     })?;
+    print_cli_heading("TORRENT ARCHIVE ROUTES");
+    let mut table = Table::new(["RESULT", "HASH", "LIBRARY", "NAME"]);
     for torrent in selected {
-        println!(
-            "assigned\t{}\t{}\t{}",
-            torrent.hash,
-            library_id,
-            cli_field(&torrent.name)
-        );
+        table.push_row([
+            TableCell::new("ASSIGNED").tone(Tone::Success),
+            TableCell::new(torrent.hash.clone()).tone(Tone::Muted),
+            TableCell::new(library_id).tone(Tone::Archive),
+            TableCell::new(cli_field(&torrent.name)),
+        ]);
     }
-    println!("current download and seeding paths were not moved");
+    print_cli_table(&table);
+    print_cli_result(
+        Tone::Success,
+        "safe",
+        "Current download and seeding paths were not moved",
+    );
     Ok(())
 }
 
@@ -2806,10 +4603,21 @@ async fn unassign_torrents(cfg: &Config, selectors: &[String]) -> Result<()> {
     if removed != resolved.len() {
         bail!("one or more torrents have no assignment; no partial route change was committed");
     }
+    print_cli_heading("TORRENT ARCHIVE ROUTES");
+    let mut table = Table::new(["RESULT", "HASH", "ROUTE"]);
     for hash in resolved {
-        println!("unassigned\t{hash}");
+        table.push_row([
+            TableCell::new("UNASSIGNED").tone(Tone::Warning),
+            TableCell::new(hash).tone(Tone::Muted),
+            TableCell::new("global default").tone(Tone::Success),
+        ]);
     }
-    println!("the current global library now applies");
+    print_cli_table(&table);
+    print_cli_result(
+        Tone::Success,
+        "updated",
+        "The current global library now applies",
+    );
     Ok(())
 }
 
@@ -2823,17 +4631,24 @@ fn list_assignments(cfg: &Config, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&assignments)?);
     } else if assignments.is_empty() {
-        println!("no active per-torrent assignments");
+        print_cli_heading("TORRENT ARCHIVE ROUTES");
+        print_cli_result(
+            Tone::Success,
+            "default",
+            "No active per-torrent assignments",
+        );
     } else {
+        print_cli_heading("TORRENT ARCHIVE ROUTES");
+        let mut table = Table::new(["HASH", "LIBRARY", "EPOCH", "NAME"]);
         for assignment in assignments {
-            println!(
-                "{}\t{}\tepoch={}\t{}",
-                assignment.hash,
-                assignment.library_id,
-                assignment.assignment_epoch,
-                assignment.name_snapshot.as_deref().unwrap_or("")
-            );
+            table.push_row([
+                TableCell::new(assignment.hash).tone(Tone::Muted),
+                TableCell::new(assignment.library_id).tone(Tone::Archive),
+                TableCell::new(assignment.assignment_epoch.to_string()).align(Alignment::Right),
+                TableCell::new(cli_field(assignment.name_snapshot.as_deref().unwrap_or(""))),
+            ]);
         }
+        print_cli_table(&table);
     }
     Ok(())
 }
@@ -2886,19 +4701,36 @@ fn check_libraries(
             }))?
         );
     } else {
+        print_cli_heading("MEDIA LIBRARY HEALTH");
+        let mut table = Table::new(["STATUS", "ID", "KIND", "DETAIL"]);
         for row in &rows {
-            println!(
-                "{}\t{}\t{}\t{}",
-                if row["health"] == "healthy" {
-                    "PASS"
+            let healthy = row["health"] == "healthy";
+            table.push_row([
+                TableCell::new(if healthy { "PASS" } else { "FAIL" }).tone(if healthy {
+                    Tone::Success
                 } else {
-                    "FAIL"
-                },
-                row["id"].as_str().unwrap_or("?"),
-                row["kind"].as_str().unwrap_or("?"),
-                cli_field(row["detail"].as_str().unwrap_or(""))
-            );
+                    Tone::Error
+                }),
+                TableCell::new(row["id"].as_str().unwrap_or("?")).tone(Tone::Primary),
+                TableCell::new(row["kind"].as_str().unwrap_or("?")).tone(Tone::Archive),
+                TableCell::new(cli_field(row["detail"].as_str().unwrap_or(""))),
+            ]);
         }
+        print_cli_table(&table);
+        println!();
+        print_cli_result(
+            if failures == 0 {
+                Tone::Success
+            } else {
+                Tone::Error
+            },
+            if failures == 0 {
+                "healthy"
+            } else {
+                "attention"
+            },
+            format!("{} checked  ·  {failures} failed", rows.len()),
+        );
     }
     if failures > 0 {
         bail!("{failures} media library check(s) failed");
@@ -2908,7 +4740,10 @@ fn check_libraries(
 
 fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
     match &library.backend {
-        LibraryBackend::Local { root } => {
+        LibraryBackend::Local {
+            root,
+            workspace_root,
+        } => {
             let metadata = std::fs::symlink_metadata(root)
                 .with_context(|| format!("inspect local library {}", root.display()))?;
             if metadata.file_type().is_symlink() {
@@ -2931,14 +4766,42 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
             }
             std::fs::read_dir(root)
                 .with_context(|| format!("read local library {}", root.display()))?;
+            if library.archive_enabled {
+                let workspace_metadata =
+                    std::fs::symlink_metadata(workspace_root).with_context(|| {
+                        format!("inspect archive workspace {}", workspace_root.display())
+                    })?;
+                if workspace_metadata.file_type().is_symlink() || !workspace_metadata.is_dir() {
+                    bail!(
+                        "archive workspace must be an existing real directory: {}",
+                        workspace_root.display()
+                    );
+                }
+                let canonical_workspace = std::fs::canonicalize(workspace_root)?;
+                if canonical_workspace != *workspace_root {
+                    bail!(
+                        "archive workspace must already be canonical: {}",
+                        workspace_root.display()
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if std::fs::metadata(root)?.dev() != workspace_metadata.dev() {
+                        bail!(
+                            "local archive workspace and media root must be on the same filesystem"
+                        );
+                    }
+                }
+            }
             if write_test && library.archive_enabled {
-                write_probe_local(root)?;
+                write_probe_local(workspace_root)?;
             }
             Ok(format!(
                 "local path {} is readable{}",
                 root.display(),
                 if write_test && library.archive_enabled {
-                    " and writable"
+                    "; external workspace is writable"
                 } else {
                     ""
                 }
@@ -2947,6 +4810,8 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
         LibraryBackend::RcloneMount {
             mount_path,
             remote_root,
+            workspace_root,
+            remote_workspace_root,
             rclone_config,
             rclone_binary,
             ..
@@ -2969,9 +4834,20 @@ fn check_one_library(library: &Library, write_test: bool) -> Result<String> {
                 &["lsjson", remote_root, "--stat"],
                 "probe rclone remote root",
             )?;
+            if library.archive_enabled {
+                let metadata = std::fs::symlink_metadata(workspace_root).with_context(|| {
+                    format!("inspect archive workspace {}", workspace_root.display())
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    bail!(
+                        "archive workspace must be an existing real directory: {}",
+                        workspace_root.display()
+                    );
+                }
+            }
             if write_test && library.archive_enabled {
                 let probe = remote_child(
-                    remote_root,
+                    remote_workspace_root,
                     &format!(".qb-manager-write-test-{}", uuid::Uuid::new_v4().simple()),
                 );
                 require_rclone_success(library, &["touch", &probe], "create rclone write probe")?;
@@ -3101,6 +4977,7 @@ fn refresh_library_indexes(
     }
     let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
     let mut failed = Vec::new();
+    print_cli_heading("LIBRARY INDEX REFRESH");
     for library in catalog.libraries.iter().filter(|library| {
         library.enabled && selected_id.is_none_or(|selected| selected == library.id)
     }) {
@@ -3108,16 +4985,20 @@ fn refresh_library_indexes(
             Ok(entries) => {
                 let status = state.replace_library_index(&library.id, &entries)?;
                 state.set_library_health_status(&library.id, "healthy", None)?;
-                println!(
-                    "refreshed\t{}\tentries={}\trevision={}",
-                    library.id, status.entry_count, status.snapshot_revision
+                print_cli_result(
+                    Tone::Success,
+                    "refreshed",
+                    format!(
+                        "{}  ·  {} entries  ·  revision {}",
+                        library.id, status.entry_count, status.snapshot_revision
+                    ),
                 );
             }
             Err(error) => {
                 let detail = format!("{error:#}");
                 state.set_library_index_status(&library.id, "stale", Some(&detail))?;
                 state.set_library_health_status(&library.id, "offline", Some(&detail))?;
-                eprintln!("failed\t{}\t{}", library.id, cli_field(&detail));
+                print_cli_error(format!("{}  ·  {}", library.id, cli_field(&detail)));
                 failed.push(library.id.clone());
             }
         }
@@ -3183,7 +5064,7 @@ fn scan_library_index(
     library: &Library,
 ) -> Result<Vec<qb_manager::state::LibraryIndexEntry>> {
     match &library.backend {
-        LibraryBackend::Local { root } => scan_local_library_index(cfg, &library.id, root),
+        LibraryBackend::Local { root, .. } => scan_local_library_index(cfg, &library.id, root),
         LibraryBackend::RcloneMount {
             mount_path,
             remote_root,
@@ -3291,7 +5172,7 @@ fn make_library_index_entry(
 }
 
 fn cli_field(value: &str) -> String {
-    value.replace(['\t', '\r', '\n'], " ")
+    qb_manager::cli_ui::sanitize_terminal_text(value)
 }
 
 /// Exit: 0 = hits, 1 = no match, 2 = error (via Result)
@@ -3330,23 +5211,161 @@ async fn run_grep(
 
     if hits.is_empty() {
         if !quiet {
-            eprintln!("no matches for `{query}`");
+            let style = cli_style(OutputTarget::Stderr);
+            eprintln!(
+                "{}  No matches for `{}`",
+                style.badge(Tone::Warning, "empty"),
+                cli_field(query)
+            );
         }
         return Ok(1);
     }
 
-    for h in &hits {
-        println!("{}", format_hit(h, quiet));
-    }
-    if !quiet {
-        eprintln!("# {} hit(s)", hits.len());
+    if quiet {
+        for hit in &hits {
+            println!("{}", cli_field(&format_hit(hit, true)));
+        }
+    } else {
+        print_cli_heading("SEARCH RESULTS");
+        let mut table = Table::new(["SOURCE", "CODE", "NAME", "LIBRARY", "LOCATION"]);
+        for hit in &hits {
+            let source_tone = if hit.source == "library" {
+                Tone::Archive
+            } else {
+                Tone::Transfer
+            };
+            let library = hit.library_id.as_deref().map_or_else(
+                || "—".to_string(),
+                |id| {
+                    format!(
+                        "{}:{}{}",
+                        id,
+                        hit.library_kind.as_deref().unwrap_or("library"),
+                        if hit.stale { ":stale" } else { "" }
+                    )
+                },
+            );
+            let location = if hit.source == "library" {
+                hit.path.as_deref().unwrap_or("—").to_string()
+            } else {
+                hit.hash
+                    .as_deref()
+                    .map(|hash| qb_manager::qb::short_hash(hash).to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            table.push_row([
+                TableCell::new(hit.source.to_ascii_uppercase()).tone(source_tone),
+                TableCell::new(hit.code.as_deref().unwrap_or("—")).tone(Tone::Primary),
+                TableCell::new(cli_field(&hit.name)),
+                TableCell::new(library).tone(if hit.stale {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                }),
+                TableCell::new(cli_field(&location)).tone(Tone::Muted),
+            ]);
+        }
+        print_cli_table(&table);
+        let style = cli_style(OutputTarget::Stderr);
+        eprintln!(
+            "{}  {} match(es)",
+            style.badge(Tone::Success, "found"),
+            hits.len()
+        );
     }
     let _ = Path::new("."); // silence unused if any
     Ok(0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveFailureNotification {
+    hash: String,
+    name: String,
+    library_id: String,
+    library_label: String,
+    library_kind: String,
+}
+
+fn latest_archive_failure_notification(
+    state: &qb_manager::state::StateStore,
+) -> Result<Option<ArchiveFailureNotification>> {
+    let activities = state.archive_activities(256)?;
+    let latest_activity = activities.iter().max_by_key(|activity| activity.updated_at);
+    let jobs = state.pending_archive_jobs()?;
+    let latest_job = jobs.iter().max_by_key(|job| job.updated_at);
+    let hash = match (latest_activity, latest_job) {
+        (Some(activity), Some(job)) if activity.updated_at > job.updated_at => &activity.hash,
+        (_, Some(job)) => &job.hash,
+        (Some(activity), None) => &activity.hash,
+        (None, None) => return Ok(None),
+    };
+    let activity = activities.iter().find(|activity| activity.hash == *hash);
+    let job = state.archive_job(hash)?;
+    let name = activity
+        .map(|activity| activity.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            job.as_ref()
+                .map(|job| job.display_name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            job.as_ref().and_then(|job| {
+                Path::new(&job.destination)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+        })
+        .unwrap_or_else(|| hash.clone());
+    let library_id = activity
+        .and_then(|activity| activity.library_id.as_deref())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            job.as_ref()
+                .map(|job| job.library_id.trim())
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    let library_name = job.as_ref().and_then(|job| {
+        serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
+            .ok()
+            .and_then(|snapshot| {
+                snapshot
+                    .pointer("/library/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+    });
+    let library_label = match library_name.filter(|name| !name.trim().is_empty()) {
+        Some(name) if !library_id.is_empty() => format!("{name} ({library_id})"),
+        Some(name) => name,
+        None => library_id.clone(),
+    };
+    let library_kind = job
+        .as_ref()
+        .map(|job| job.library_kind.trim())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    Ok(Some(ArchiveFailureNotification {
+        hash: hash.clone(),
+        name,
+        library_id,
+        library_label,
+        library_kind,
+    }))
+}
+
 async fn run_daemon(base_cfg: Config) -> Result<()> {
     let (mut cfg, mut applied_settings) = qb_manager::runtime_settings::load_effective(&base_cfg)?;
+    let deployment_gate = Arc::new(qb_manager::deployment_gate::DeploymentIngressGate::load(
+        cfg.is_observe(),
+    )?);
+    let ingress_policy = deployment_gate.policy();
     let startup_catalog = load_library_catalog(&cfg)?;
     info!("qb-manager starting");
     info!(endpoint = %cfg.qbittorrent.endpoint, "qBittorrent");
@@ -3424,16 +5443,31 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         dry_run = cfg.is_observe(),
         "daemon"
     );
+    if let Some(marker) = deployment_gate.marker() {
+        warn!(
+            path = %deployment_gate.path().display(),
+            release = %marker.release,
+            commit = %marker.commit,
+            created_at = marker.created_at,
+            "deployment ingress gate active for process lifetime; all hook and Telegram input, notifications, outbox delivery, and stateful maintenance are suspended"
+        );
+    }
 
     let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
     let state = Arc::new(qb_manager::state::StateStore::open(&cfg.runtime.state_db)?);
-    let (interrupted, expired) = state.recover_actions()?;
-    if interrupted > 0 || expired > 0 {
-        warn!(interrupted, expired, "recovered Telegram action state");
-    }
-    let pruned = state.prune_history()?;
-    if pruned > 0 {
-        info!(pruned, "pruned old durable history");
+    recover_runtime_state(&state, ingress_policy.stateful_maintenance)?;
+    if deployment_gate.is_active() && cfg.notify.enabled {
+        state.set_telegram_transport_status(&qb_manager::state::TelegramTransportStatus {
+            mode: cfg.notify.telegram.update_mode.as_str().to_string(),
+            receiver_state: "gated".to_string(),
+            registration_state: "gated".to_string(),
+            last_error: Some(
+                "atomic deployment observe gate: Telegram ingress and delivery suspended"
+                    .to_string(),
+            ),
+            updated_at: now_unix(),
+            ..Default::default()
+        })?;
     }
     let disk_io = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.disk_io_concurrency));
     let runtime_cfg = Arc::new(RwLock::new(cfg.clone()));
@@ -3474,7 +5508,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             false
         }
     };
-    if connected && notifier.is_enabled() {
+    if notifier.is_enabled() && ingress_policy.notification_delivery {
         if let Err(error) = notifier.sync_management_commands().await {
             warn!(error = %format!("{error:#}"), "register Telegram command menu failed");
         }
@@ -3513,7 +5547,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                 error = %format!("{error:#}"),
                 "automation state is invalid; creating a fail-closed baseline"
             );
-            if snapshot.is_authoritative() {
+            if snapshot.is_authoritative() && ingress_policy.stateful_maintenance {
                 let state = qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
                     &snapshot.to_vec(),
                 );
@@ -3521,13 +5555,14 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                 state
             } else {
                 warn!(
-                        "automation baseline was not written because the first qBittorrent snapshot failed"
+                        "automation baseline was not written because the first qBittorrent snapshot failed or deployment ingress is gated"
                     );
                 qb_manager::automation::TorrentAutomationState::uninitialized()
             }
         }
     };
-    if snapshot.is_authoritative()
+    if ingress_policy.stateful_maintenance
+        && snapshot.is_authoritative()
         && cfg.safety.auto_tag_new_torrents
         && automation_state.prepare_enabled_baseline(&snapshot.to_vec(), &automation_state_path)?
     {
@@ -3544,14 +5579,18 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         }
     }
 
-    if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
+    if ingress_policy.hook_inbox_and_legacy_queues
+        && cfg.hooks.finished.enabled
+        && !cfg.is_strict_dry_run()
+    {
         qb_manager::hooks::ensure_inbox_with_access(
             &cfg.hooks.finished.inbox_dir,
             cfg.hooks.finished.access,
         )?;
     }
     let (hook_wake_tx, mut hook_wake_rx) = tokio::sync::mpsc::channel(1);
-    let _hook_watcher = if cfg.hooks.finished.enabled {
+    let _hook_watcher = if ingress_policy.hook_inbox_and_legacy_queues && cfg.hooks.finished.enabled
+    {
         match qb_manager::hooks::HookWatcher::start(&cfg.hooks.finished.inbox_dir, hook_wake_tx) {
             Ok(watcher) => Some(watcher),
             Err(error) => {
@@ -3568,6 +5607,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         let worker_cfg = runtime_cfg.clone();
         let worker_running = running.clone();
         let worker_state_path = cfg.runtime.state_db.clone();
+        let worker_state = state.clone();
         let worker_disk_io = disk_io.clone();
         let worker_notifier = notifier.clone();
         tokio::spawn(async move {
@@ -3642,11 +5682,41 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                             break;
                         }
                         Err(error) => {
+                            let message = format!("{error:#}");
                             warn!(
-                                error = %format!("{error:#}"),
+                                error = %message,
                                 worker_ms = started.elapsed().as_millis() as u64,
                                 "single archive worker stopped at a durable phase boundary"
                             );
+                            match latest_archive_failure_notification(&worker_state) {
+                                Ok(Some(context)) if !context.library_id.is_empty() => {
+                                    worker_notifier
+                                        .notify_archive_error_in_library(
+                                            &context.hash,
+                                            &context.name,
+                                            &context.library_label,
+                                            &context.library_kind,
+                                            &message,
+                                        )
+                                        .await;
+                                }
+                                Ok(Some(context)) => {
+                                    worker_notifier
+                                        .notify_archive_error(
+                                            &context.hash,
+                                            &context.name,
+                                            &message,
+                                        )
+                                        .await;
+                                }
+                                Ok(None) => warn!(
+                                    "archive failure notification omitted because no durable job context was available"
+                                ),
+                                Err(context_error) => warn!(
+                                    error = %format!("{context_error:#}"),
+                                    "archive failure notification context could not be loaded"
+                                ),
+                            }
                             break;
                         }
                     }
@@ -3656,13 +5726,14 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     };
 
     let callback_cfg = runtime_cfg.clone();
-    let (callback_tx, mut callback_rx) =
-        tokio::sync::mpsc::channel::<(tokio::time::Instant, CallbackAction)>(64);
-    let callback_task = if notifier.is_enabled() {
+    let (telegram_wake_tx, mut telegram_wake_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let _ = telegram_wake_tx.try_send(());
+    let callback_task = if notifier.is_enabled() && ingress_policy.telegram_executor {
         let executor_notifier = notifier.clone();
         let executor_state = state.clone();
         let executor_cfg = callback_cfg.clone();
         let executor_http = qb_http.clone();
+        let executor_running = running.clone();
         Some(tokio::spawn(async move {
             let initial = executor_cfg
                 .read()
@@ -3670,78 +5741,153 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
             let mut executor_codec_state = CodecState::load(&initial.codec_check.state_file);
             let mut executor_dup_state = DupState::load(&initial.dup_check.state_file);
-            while let Some((enqueued_at, action)) = callback_rx.recv().await {
-                let current_cfg = executor_cfg
-                    .read()
-                    .map(|cfg| cfg.clone())
-                    .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-                let mut executor_client = match QbClient::with_client(
-                    &current_cfg,
-                    executor_http.clone(),
-                ) {
-                    Ok(client) => client,
-                    Err(error) => {
-                        warn!(error = %format!("{error:#}"), "create qBittorrent client for Telegram executor failed");
-                        continue;
+            while executor_running.load(Ordering::SeqCst) {
+                tokio::select! {
+                    value = telegram_wake_rx.recv() => {
+                        if value.is_none() { break; }
                     }
-                };
-                info!(
-                    callback_queue_ms = enqueued_at.elapsed().as_millis() as u64,
-                    callback = %action.data,
-                    "Telegram callback executor started"
-                );
-                handle_telegram_action(
-                    &current_cfg,
-                    &mut executor_client,
-                    &executor_notifier,
-                    &mut executor_codec_state,
-                    &mut executor_dup_state,
-                    &executor_state,
-                    action,
-                )
-                .await;
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                while let Ok(Some(update)) = executor_state.claim_next_telegram_update() {
+                    let action = match qb_manager::telegram_webhook::decode_action(&update.action) {
+                        Ok(action) => action,
+                        Err(error) => {
+                            let _ = executor_state.fail_telegram_update(
+                                &update,
+                                &format!("{error:#}"),
+                                false,
+                            );
+                            continue;
+                        }
+                    };
+                    let current_cfg = executor_cfg
+                        .read()
+                        .map(|cfg| cfg.clone())
+                        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+                    let mut executor_client = match QbClient::with_client(
+                        &current_cfg,
+                        executor_http.clone(),
+                    ) {
+                        Ok(client) => client,
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            warn!(error = %message, "create qBittorrent client for Telegram executor failed");
+                            let _ = executor_state.fail_telegram_update(&update, &message, true);
+                            continue;
+                        }
+                    };
+                    info!(
+                        update_id = update.update_id,
+                        callback = %action.data,
+                        "Telegram update executor started"
+                    );
+                    handle_telegram_action(
+                        &current_cfg,
+                        &mut executor_client,
+                        &executor_notifier,
+                        &mut executor_codec_state,
+                        &mut executor_dup_state,
+                        &executor_state,
+                        action,
+                    )
+                    .await;
+                    if let Err(error) = executor_state.complete_telegram_update(update.update_id) {
+                        warn!(%error, update_id = update.update_id, "complete Telegram update failed");
+                        break;
+                    }
+                }
             }
         }))
     } else {
         None
     };
-    let telegram_task = if notifier.is_enabled() {
-        let poller = notifier.clone();
-        let state = state.clone();
-        let running = running.clone();
-        let poller_cfg = callback_cfg.clone();
-        Some(tokio::spawn(async move {
-            let mut offset = state.telegram_offset().unwrap_or(0);
-            let mut retry_delay_secs = 1_u64;
-            while running.load(Ordering::SeqCst) {
-                let previous_offset = offset;
-                let actions = match poller.try_poll_callbacks(&mut offset).await {
-                    Ok(actions) => {
+    let mut webhook_server_task = None;
+    let telegram_task = if notifier.is_enabled() && ingress_policy.telegram_receiver {
+        match cfg.notify.telegram.update_mode {
+            TelegramUpdateMode::Polling => {
+                let poller = notifier.clone();
+                let state = state.clone();
+                let running = running.clone();
+                let wake = telegram_wake_tx.clone();
+                let zh = cfg.notify.telegram.language == "zh-cn";
+                Some(tokio::spawn(async move {
+                    let mut retry_delay_secs = 1_u64;
+                    while running.load(Ordering::SeqCst) {
+                        match poller.delete_webhook().await {
+                            Ok(()) => break,
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                let _ = state.set_telegram_transport_status(
+                                    &qb_manager::state::TelegramTransportStatus {
+                                        mode: "polling".to_string(),
+                                        receiver_state: "degraded".to_string(),
+                                        registration_state: "deleting_webhook".to_string(),
+                                        last_error_at: Some(now_unix()),
+                                        last_error: Some(message.clone()),
+                                        updated_at: now_unix(),
+                                        ..Default::default()
+                                    },
+                                );
+                                warn!(error = %message, retry_delay_secs, "delete Telegram webhook failed; polling is paused");
+                                tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                                retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
+                            }
+                        }
+                    }
+                    let mut offset = state.telegram_offset().unwrap_or(0);
+                    retry_delay_secs = 1;
+                    while running.load(Ordering::SeqCst) {
+                        let previous_offset = offset;
+                        let envelopes = match poller.try_poll_update_envelopes(&mut offset).await {
+                            Ok(envelopes) => envelopes,
+                            Err(error) => {
+                                // Parsing can fail after getUpdates has yielded earlier IDs. Do
+                                // not advance the in-memory cursor until the whole normalized batch
+                                // is durably committed with its offset.
+                                offset = previous_offset;
+                                let message = format!("{error:#}");
+                                let _ = state.set_telegram_transport_status(
+                                    &qb_manager::state::TelegramTransportStatus {
+                                        mode: "polling".to_string(),
+                                        receiver_state: "degraded".to_string(),
+                                        registration_state: "disabled".to_string(),
+                                        last_error_at: Some(now_unix()),
+                                        last_error: Some(message.clone()),
+                                        updated_at: now_unix(),
+                                        ..Default::default()
+                                    },
+                                );
+                                warn!(error = %message, retry_delay_secs, "telegram getUpdates failed; backing off");
+                                tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                                retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
+                                continue;
+                            }
+                        };
+                        let inputs = envelopes
+                            .iter()
+                            .map(qb_manager::telegram_webhook::persistent_input)
+                            .collect::<Result<Vec<_>>>();
+                        let inputs = match inputs {
+                            Ok(inputs) => inputs,
+                            Err(error) => {
+                                offset = previous_offset;
+                                warn!(error = %format!("{error:#}"), "normalize Telegram update batch failed");
+                                continue;
+                            }
+                        };
+                        if let Err(error) = state.enqueue_telegram_updates(&inputs, Some(offset)) {
+                            offset = previous_offset;
+                            warn!(error = %error, "persist Telegram update batch failed; offset retained");
+                            tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                            retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
+                            continue;
+                        }
                         retry_delay_secs = 1;
-                        actions
-                    }
-                    Err(error) => {
-                        warn!(
-                            error = %format!("{error:#}"),
-                            retry_delay_secs,
-                            "telegram getUpdates failed; backing off"
-                        );
-                        tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
-                        retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
-                        continue;
-                    }
-                };
-                for action in actions {
-                    let callback_id = action.id.clone();
-                    let is_message = action.is_message;
-                    let chat_id = action.chat_id.parse::<i64>().unwrap_or_default();
-                    match callback_tx.try_send((tokio::time::Instant::now(), action)) {
-                        Ok(()) => {
-                            if !is_message {
-                                let zh = poller_cfg
-                                    .read()
-                                    .map(|cfg| cfg.notify.telegram.language == "zh-cn")
-                                    .unwrap_or(false);
+                        if !inputs.is_empty() {
+                            let _ = wake.try_send(());
+                        }
+                        for envelope in &envelopes {
+                            if !envelope.action.is_message {
                                 let text = if zh {
                                     "已收到，正在核验"
                                 } else {
@@ -3749,44 +5895,187 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                                 };
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(1),
-                                    poller.answer_callback(&callback_id, Some(text)),
+                                    poller.answer_callback(&envelope.action.id, Some(text)),
                                 )
                                 .await;
                             }
                         }
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(action)) => {
-                            let zh = poller_cfg
-                                .read()
-                                .map(|cfg| cfg.notify.telegram.language == "zh-cn")
-                                .unwrap_or(false);
-                            let busy = if zh {
-                                "繁忙，请重试"
-                            } else {
-                                "Busy; please retry"
-                            };
-                            if action.1.is_message {
-                                let html = format!(
-                                    "<b>QB / BUSY</b>\n<code>× QUEUE FULL</code>\n\n{busy}"
+                        let now = now_unix();
+                        let _ = state.set_telegram_transport_status(
+                            &qb_manager::state::TelegramTransportStatus {
+                                mode: "polling".to_string(),
+                                receiver_state: "healthy".to_string(),
+                                registration_state: "disabled".to_string(),
+                                last_success_at: Some(now),
+                                last_update_at: (!inputs.is_empty()).then_some(now),
+                                updated_at: now,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }))
+            }
+            TelegramUpdateMode::Webhook => {
+                let webhook = &cfg.notify.telegram.webhook;
+                let path = reqwest::Url::parse(&webhook.public_url)?.path().to_string();
+                let listener = qb_manager::telegram_webhook::bind(&webhook.listen_addr).await?;
+                let router = qb_manager::telegram_webhook::router(
+                    &path,
+                    notifier.clone(),
+                    state.clone(),
+                    &webhook.secret_token,
+                    telegram_wake_tx.clone(),
+                )?;
+                webhook_server_task = Some(tokio::spawn(async move {
+                    if let Err(error) = qb_manager::telegram_webhook::serve(listener, router).await
+                    {
+                        error!(error = %format!("{error:#}"), "Telegram webhook server stopped");
+                    }
+                }));
+                let registrar = notifier.clone();
+                let state = state.clone();
+                let running = running.clone();
+                let public_url = webhook.public_url.clone();
+                let secret = webhook.secret_token.clone();
+                Some(tokio::spawn(async move {
+                    let mut retry_delay_secs = 1_u64;
+                    while running.load(Ordering::SeqCst) {
+                        match registrar.set_webhook(&public_url, &secret).await {
+                            Ok(()) => {
+                                let now = now_unix();
+                                let _ = state.set_telegram_transport_status(
+                                    &qb_manager::state::TelegramTransportStatus {
+                                        mode: "webhook".to_string(),
+                                        receiver_state: "healthy".to_string(),
+                                        registration_state: "registered".to_string(),
+                                        last_success_at: Some(now),
+                                        updated_at: now,
+                                        ..Default::default()
+                                    },
                                 );
-                                let _ = poller.send_management_html(chat_id, &html, None).await;
-                            } else {
-                                let _ = poller.answer_callback(&callback_id, Some(busy)).await;
+                                retry_delay_secs = 1;
+                                tokio::time::sleep(Duration::from_secs(300)).await;
+                                match registrar.webhook_info().await {
+                                    Ok(info)
+                                        if info.url == public_url
+                                            && info.last_error_message.is_none() =>
+                                    {
+                                        let now = now_unix();
+                                        let _ = state.set_telegram_transport_status(
+                                            &qb_manager::state::TelegramTransportStatus {
+                                                mode: "webhook".to_string(),
+                                                receiver_state: "healthy".to_string(),
+                                                registration_state: "registered".to_string(),
+                                                last_success_at: Some(now),
+                                                last_error_at: info.last_error_date,
+                                                last_error: info.last_error_message,
+                                                remote_pending: info.pending_update_count,
+                                                updated_at: now,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    Ok(info) => {
+                                        let now = now_unix();
+                                        let url_mismatch = info.url != public_url;
+                                        let remote_error =
+                                            info.last_error_message.as_deref().map(|message| {
+                                                qb_manager::security::redact_diagnostic(
+                                                    message,
+                                                    &[&secret],
+                                                )
+                                            });
+                                        let message = match (url_mismatch, remote_error) {
+                                            (true, Some(error)) => Some(format!(
+                                                "Telegram reports a different webhook URL; {error}"
+                                            )),
+                                            (true, None) => Some(
+                                                "Telegram reports a different webhook URL"
+                                                    .to_string(),
+                                            ),
+                                            (false, error) => error,
+                                        };
+                                        let registration_state = if url_mismatch {
+                                            "mismatch"
+                                        } else {
+                                            "remote_error"
+                                        };
+                                        let last_error_at = info
+                                            .last_error_date
+                                            .or_else(|| url_mismatch.then_some(now));
+                                        let _ = state.set_telegram_transport_status(
+                                            &qb_manager::state::TelegramTransportStatus {
+                                                mode: "webhook".to_string(),
+                                                receiver_state: "degraded".to_string(),
+                                                registration_state: registration_state.to_string(),
+                                                last_error_at,
+                                                last_error: message.clone(),
+                                                remote_pending: info.pending_update_count,
+                                                updated_at: now,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        warn!(
+                                            registration_state,
+                                            remote_pending = info.pending_update_count,
+                                            error = %message.as_deref().unwrap_or("webhook health mismatch"),
+                                            "Telegram webhook health check is degraded"
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        let now = now_unix();
+                                        let message = qb_manager::security::redact_diagnostic(
+                                            &format!("{error:#}"),
+                                            &[&secret],
+                                        );
+                                        let _ = state.set_telegram_transport_status(
+                                            &qb_manager::state::TelegramTransportStatus {
+                                                mode: "webhook".to_string(),
+                                                receiver_state: "degraded".to_string(),
+                                                registration_state: "inspection_failed".to_string(),
+                                                last_error_at: Some(now),
+                                                last_error: Some(message.clone()),
+                                                updated_at: now,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        warn!(
+                                            error = %message,
+                                            "Telegram getWebhookInfo failed; registration will be retried"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                let now = now_unix();
+                                let _ = state.set_telegram_transport_status(
+                                    &qb_manager::state::TelegramTransportStatus {
+                                        mode: "webhook".to_string(),
+                                        receiver_state: "degraded".to_string(),
+                                        registration_state: "retrying".to_string(),
+                                        last_error_at: Some(now),
+                                        last_error: Some(message.clone()),
+                                        updated_at: now,
+                                        ..Default::default()
+                                    },
+                                );
+                                warn!(error = %message, retry_delay_secs, "register Telegram webhook failed; archive service remains active");
+                                tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                                retry_delay_secs = retry_delay_secs.saturating_mul(2).min(60);
                             }
                         }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                     }
-                }
-                if offset != previous_offset {
-                    if let Err(error) = state.set_telegram_offset(offset) {
-                        warn!(error = %error, "persist Telegram offset failed");
-                    }
-                }
+                }))
             }
-        }))
+        }
     } else {
         None
     };
-    let outbox_task = if notifier.is_enabled() {
+    let outbox_task = if notifier.is_enabled() && ingress_policy.notification_delivery {
         let outbox = notifier.clone();
         let running = running.clone();
         Some(tokio::spawn(async move {
@@ -3827,7 +6116,16 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                         settings_fingerprint = fingerprint;
                         match qb_manager::runtime_settings::load_effective(&base_cfg) {
                     Ok((candidate, settings)) if settings.revision != applied_settings.revision => {
-                        let enabling_auto_tag = !cfg.safety.auto_tag_new_torrents
+                        if let Err(error) = deployment_gate.require_observe(candidate.is_observe()) {
+                            warn!(
+                                error = %format!("{error:#}"),
+                                revision = settings.revision,
+                                "runtime settings transition rejected by deployment ingress gate"
+                            );
+                            continue;
+                        }
+                        let enabling_auto_tag = ingress_policy.stateful_maintenance
+                            && !cfg.safety.auto_tag_new_torrents
                             && candidate.safety.auto_tag_new_torrents;
                         let transition = async {
                             if enabling_auto_tag {
@@ -3906,18 +6204,25 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             Some(&mut codec_probes),
             &mut library_cache,
             Some(&archive_wake_tx),
+            ingress_policy.stateful_maintenance,
             maintenance,
         )
         .await
         {
-            Ok(()) => notifier.on_poll_ok(),
+            Ok(()) => {
+                if ingress_policy.notification_delivery {
+                    notifier.on_poll_ok();
+                }
+            }
             Err(error) => {
                 let message = format!("{error:#}");
                 error!(error = %message, "poll failed");
-                notifier.on_poll_err(&message).await;
+                if ingress_policy.notification_delivery {
+                    notifier.on_poll_err(&message).await;
+                }
             }
         }
-        if maintenance {
+        if maintenance && ingress_policy.stateful_maintenance {
             secs_since_dup_scan =
                 secs_since_dup_scan.saturating_add(cfg.runtime.poll_interval_secs);
             match state.expire_telegram_proposals() {
@@ -3943,6 +6248,10 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
 
     let _ = archive_wake_tx.try_send(());
     if let Some(task) = telegram_task {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(task) = webhook_server_task {
         task.abort();
         let _ = task.await;
     }
@@ -4633,9 +6942,18 @@ async fn poll_once(
     mut codec_probes: Option<&mut CodecProbeCoordinator>,
     library_cache: &mut LibraryIndexCache,
     archive_wake: Option<&tokio::sync::mpsc::Sender<()>>,
+    stateful_maintenance_allowed: bool,
     maintenance: bool,
 ) -> Result<()> {
     snapshot.refresh(client).await?;
+    if !stateful_maintenance_allowed {
+        if maintenance {
+            info!(
+                "deployment ingress gate retained; maintenance stopped after read-only qBittorrent snapshot"
+            );
+        }
+        return Ok(());
+    }
     let automation = qb_manager::automation::reconcile(
         cfg,
         client,
@@ -4852,6 +7170,7 @@ async fn poll_once(
         dup_state.save_if_dirty(&cfg.dup_check.state_file)?;
         return Ok(());
     }
+    let mut archive_candidates = Vec::new();
 
     // Import deprecated single-file queues during the v0.1 compatibility window.
     codec_alerted += drain_codec_queue(cfg, client, notifier, codec_state).await;
@@ -4935,12 +7254,53 @@ async fn poll_once(
                     info!(hash = %t.hash, "archive job is terminal; skip automatic reprocessing");
                     continue;
                 }
-                if job.state != "planned" || job.next_attempt > now {
+                if job.next_attempt > now {
+                    archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                        hash: t.hash.clone(),
+                        name: t.name.clone(),
+                        library_id: (!job.library_id.is_empty()).then_some(job.library_id.clone()),
+                        status: "retry_wait".to_string(),
+                        operation: "backoff".to_string(),
+                        detail: Some(format!(
+                            "archive retry is scheduled for {}; phase={}{}",
+                            job.next_attempt,
+                            job.state,
+                            job.last_error
+                                .as_deref()
+                                .map(|error| format!("; {error}"))
+                                .unwrap_or_default()
+                        )),
+                        updated_at: now,
+                    });
                     info!(
                         hash = %t.hash,
                         state = %job.state,
                         next_attempt = job.next_attempt,
-                        "archive job is owned by recovery or waiting for backoff"
+                        "archive job is waiting for backoff"
+                    );
+                    continue;
+                }
+                if job.state != "planned" {
+                    archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                        hash: t.hash.clone(),
+                        name: t.name.clone(),
+                        library_id: (!job.library_id.is_empty()).then_some(job.library_id.clone()),
+                        status: if job.state == "needs_attention" {
+                            "blocked"
+                        } else {
+                            "queued"
+                        }
+                        .to_string(),
+                        operation: "recovery".to_string(),
+                        detail: Some(job.last_error.clone().unwrap_or_else(|| {
+                            format!("durable archive recovery owns phase {}", job.state)
+                        })),
+                        updated_at: now,
+                    });
+                    info!(
+                        hash = %t.hash,
+                        state = %job.state,
+                        "archive job is owned by durable recovery"
                     );
                     continue;
                 }
@@ -4951,6 +7311,15 @@ async fn poll_once(
                     Ok(route) => route,
                     Err(error) => {
                         let message = format!("{error:#}");
+                        archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                            hash: t.hash.clone(),
+                            name: t.name.clone(),
+                            library_id: None,
+                            status: "blocked".to_string(),
+                            operation: "route_resolution".to_string(),
+                            detail: Some(message.clone()),
+                            updated_at: now,
+                        });
                         error!(hash = %t.hash, error = %message, "archive route is unavailable");
                         notifier
                             .notify_archive_error(&t.hash, &t.name, &message)
@@ -4988,6 +7357,15 @@ async fn poll_once(
                 }
                 Err(error) => {
                     let detail = format!("{error:#}");
+                    archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                        hash: t.hash.clone(),
+                        name: t.name.clone(),
+                        library_id: Some(target_library.id.clone()),
+                        status: "blocked".to_string(),
+                        operation: "library_health".to_string(),
+                        detail: Some(detail.clone()),
+                        updated_at: now,
+                    });
                     state.set_library_health_status(
                         &target_library.id,
                         "offline",
@@ -5040,10 +7418,32 @@ async fn poll_once(
                     let checked = match probe_results.remove(&t.hash) {
                         Some((result_key, result)) if result_key == key => result,
                         Some(_) if codec_probes.is_some() => {
+                            archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                                hash: t.hash.clone(),
+                                name: t.name.clone(),
+                                library_id: Some(target_library.id.clone()),
+                                status: "waiting".to_string(),
+                                operation: "codec_probe".to_string(),
+                                detail: Some(
+                                    "waiting for a current background codec result".to_string(),
+                                ),
+                                updated_at: now,
+                            });
                             info!(hash = %t.hash, "archive waits for a current background codec result");
                             continue;
                         }
                         None if codec_probes.is_some() => {
+                            archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                                hash: t.hash.clone(),
+                                name: t.name.clone(),
+                                library_id: Some(target_library.id.clone()),
+                                status: "waiting".to_string(),
+                                operation: "codec_probe".to_string(),
+                                detail: Some(
+                                    "waiting for background codec verification".to_string(),
+                                ),
+                                updated_at: now,
+                            });
                             info!(hash = %t.hash, "archive waits for background codec verification");
                             continue;
                         }
@@ -5104,6 +7504,17 @@ async fn poll_once(
             }
 
             if cfg.is_observe() {
+                archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                    hash: t.hash.clone(),
+                    name: t.name.clone(),
+                    library_id: Some(target_library.id.clone()),
+                    status: "waiting".to_string(),
+                    operation: "observe".to_string(),
+                    detail: Some(
+                        "observe mode accepted the plan without enqueueing it".to_string(),
+                    ),
+                    updated_at: now,
+                });
                 info!(hash = %t.hash, "observe: archive plan accepted without mutation");
                 continue;
             }
@@ -5182,6 +7593,9 @@ async fn poll_once(
                         )
                         .await;
                 }
+                // The durable job/activity created by enqueue is the authoritative queued view.
+                // A candidate here could outlive a very fast worker until the next maintenance
+                // cycle and falsely report a completed archive as still queued.
                 Ok(None) => archived += 1,
                 Err(error) => {
                     let message = format!("{error:#}");
@@ -5201,6 +7615,15 @@ async fn poll_once(
                             );
                         }
                     }
+                    archive_candidates.push(qb_manager::state::ArchiveCandidate {
+                        hash: t.hash.clone(),
+                        name: t.name.clone(),
+                        library_id: Some(target_library.id.clone()),
+                        status: "retry_wait".to_string(),
+                        operation: "backoff".to_string(),
+                        detail: Some(message.clone()),
+                        updated_at: now,
+                    });
                     error!(hash = %t.hash, error = %message, "archive transaction failed");
                     notifier
                         .notify_archive_error_in_library(
@@ -5462,6 +7885,10 @@ async fn poll_once(
         }
     }
 
+    // Candidates describe only the current maintenance snapshot. Replacing with an empty set is
+    // intentional so resolved waits disappear from `qb status` on the next successful cycle.
+    state.replace_archive_candidates(&archive_candidates)?;
+
     if !dead_lines.is_empty() {
         notifier.notify_dead_batch(&dead_lines).await;
     }
@@ -5495,6 +7922,96 @@ mod cli_tests {
     use super::*;
 
     type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    #[test]
+    fn machine_output_detection_covers_json_and_quiet_commands() {
+        for arguments in [
+            vec!["qb", "status", "--json"],
+            vec!["qb", "doctor", "--json"],
+            vec!["qb", "find", "example", "--quiet"],
+            vec!["qb", "torrent", "list", "--json"],
+            vec!["qb", "jobs", "list", "--json"],
+            vec!["qb", "lib", "assignments", "--json"],
+            vec!["qb", "set", "ls", "--json"],
+            vec!["qb", "uninstall", "--dry-run", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            assert!(command_uses_machine_output(&cli.command));
+        }
+
+        let cli = Cli::try_parse_from(["qb", "torrent", "list"]).unwrap();
+        assert!(!command_uses_machine_output(&cli.command));
+    }
+
+    #[test]
+    fn state_tones_encode_operator_meaning() {
+        assert_eq!(tone_for_state("downloading"), Tone::Transfer);
+        assert_eq!(tone_for_state("archive_copy"), Tone::Archive);
+        assert_eq!(tone_for_state("retry_wait"), Tone::Warning);
+        assert_eq!(tone_for_state("dead_letter"), Tone::Error);
+        assert_eq!(tone_for_state("completed"), Tone::Success);
+    }
+
+    #[tokio::test]
+    async fn interactive_status_keeps_local_state_when_qb_is_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let media = root.path().join("media");
+        let workspace = root.path().join("archive-workspace");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let catalog_path = root.path().join("libraries.yaml");
+        CatalogStore::new(&catalog_path)
+            .create(
+                &LibraryCatalog {
+                    catalog_version: CATALOG_VERSION,
+                    revision: 1,
+                    assignment_epoch: 0,
+                    active_library: "local-main".to_string(),
+                    libraries: vec![Library {
+                        id: "local-main".to_string(),
+                        name: "Local main".to_string(),
+                        enabled: true,
+                        archive_enabled: true,
+                        index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
+                        backend: LibraryBackend::Local {
+                            root: media,
+                            workspace_root: workspace,
+                        },
+                    }],
+                },
+                &downloads,
+            )
+            .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                root.path().join("state.db").display(),
+                root.path().join("jobs").display(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+
+        let view = collect_status_view(&config).await.unwrap();
+
+        assert!(!view.qbittorrent.connected);
+        assert!(view.stale);
+        assert_eq!(view.libraries.len(), 1);
+        assert!(view
+            .issues
+            .iter()
+            .any(|issue| issue.source == "qbittorrent"));
+    }
 
     fn spawn_read_only_qb_server() -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
@@ -5531,13 +8048,21 @@ mod cli_tests {
     }
 
     fn local_library(root: PathBuf) -> Library {
+        let workspace_root = root
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join("archive-workspace-local-test");
+        let _ = std::fs::create_dir_all(&workspace_root);
         Library {
             id: "local-test".to_string(),
             name: "Local test".to_string(),
             enabled: true,
             archive_enabled: true,
             index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
-            backend: LibraryBackend::Local { root },
+            backend: LibraryBackend::Local {
+                root,
+                workspace_root,
+            },
         }
     }
 
@@ -5657,6 +8182,10 @@ mod cli_tests {
                 target_snapshot_json: "{}".to_string(),
                 attempts: 0,
                 next_attempt: 0,
+                layout_version: 1,
+                display_name: "example".to_string(),
+                created_at: 0,
+                updated_at: 0,
             })
             .unwrap();
 
@@ -5677,6 +8206,51 @@ mod cli_tests {
         assert!(error.to_string().contains(&hash));
         assert!(error.to_string().contains("state detached"));
         assert!(error.to_string().contains("target is immutable"));
+    }
+
+    #[test]
+    fn archive_failure_notification_uses_durable_job_context_without_assuming_telemetry() {
+        let root = tempfile::tempdir().unwrap();
+        let state = qb_manager::state::StateStore::open(&root.path().join("state.db")).unwrap();
+        assert!(latest_archive_failure_notification(&state)
+            .unwrap()
+            .is_none());
+        let hash = "c".repeat(40);
+        state
+            .create_archive_job(&qb_manager::state::ArchiveJobRecord {
+                id: "job-notification".to_string(),
+                hash: hash.clone(),
+                state: "detached".to_string(),
+                source: "/downloads/example".to_string(),
+                destination: "/library/example".to_string(),
+                staging: "/workspace/job-notification/payload".to_string(),
+                manifest_json: "{}".to_string(),
+                codec_ok: false,
+                last_error: None,
+                library_id: "local-main".to_string(),
+                library_kind: "local".to_string(),
+                catalog_revision: 1,
+                catalog_digest: "digest".to_string(),
+                route_source: "global".to_string(),
+                target_snapshot_json: r#"{"library":{"id":"local-main","name":"Main archive"}}"#
+                    .to_string(),
+                attempts: 0,
+                next_attempt: 0,
+                layout_version: 2,
+                display_name: "Example title".to_string(),
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let notification = latest_archive_failure_notification(&state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(notification.hash, hash);
+        assert_eq!(notification.name, "Example title");
+        assert_eq!(notification.library_id, "local-main");
+        assert_eq!(notification.library_label, "Main archive (local-main)");
+        assert_eq!(notification.library_kind, "local");
     }
 
     #[test]
@@ -5798,6 +8372,207 @@ mod cli_tests {
     }
 
     #[tokio::test]
+    async fn deployment_gate_poll_preserves_every_external_input_queue() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let count = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..count]);
+            assert!(request.starts_with("GET /api/v2/sync/maindata?rid=0 "));
+            let body = r#"{"rid":1,"full_update":true,"torrents":{},"torrents_removed":[]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let library = root.path().join("library");
+        let inbox = downloads.join(".qb-manager/inbox");
+        let codec_queue = root.path().join("codec.queue");
+        let dup_queue = root.path().join("dup.queue");
+        let codec_state_path = root.path().join("codec-state.json");
+        let dup_state_path = root.path().join("dup-state.json");
+        let state_path = root.path().join("state.db");
+        let job_dir = root.path().join("jobs");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let hook_path = inbox.join("finished.job");
+        std::fs::write(
+            &hook_path,
+            serde_json::json!({
+                "version": 1,
+                "event": "torrent_finished",
+                "hash": "a".repeat(40),
+                "created_at": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&codec_queue, format!("{}\n", "b".repeat(40))).unwrap();
+        std::fs::write(&dup_queue, format!("{}\n", "c".repeat(40))).unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    enabled: true\n    inbox_dir: {}\ncodec_check:\n  enabled: true\n  state_file: {}\n  queue_file: {}\ndup_check:\n  enabled: true\n  state_file: {}\n  queue_file: {}\n",
+                downloads.display(),
+                library.display(),
+                state_path.display(),
+                job_dir.display(),
+                inbox.display(),
+                codec_state_path.display(),
+                codec_queue.display(),
+                dup_state_path.display(),
+                dup_queue.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        let state = Arc::new(qb_manager::state::StateStore::open(&state_path).unwrap());
+        state
+            .enqueue_notification(
+                "deployment-test",
+                "generic",
+                "en",
+                &serde_json::json!({"html":"pending"}),
+            )
+            .unwrap();
+        state
+            .enqueue_telegram_updates(
+                &[
+                    qb_manager::state::TelegramUpdateInput {
+                        update_id: 42,
+                        kind: "read_only".to_string(),
+                        action: serde_json::json!({"data":"/status"}),
+                    },
+                    qb_manager::state::TelegramUpdateInput {
+                        update_id: 43,
+                        kind: "mutation".to_string(),
+                        action: serde_json::json!({"data":"tm:start:abc"}),
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            state
+                .claim_next_telegram_update()
+                .unwrap()
+                .unwrap()
+                .update_id,
+            42
+        );
+        assert_eq!(
+            state
+                .claim_next_telegram_update()
+                .unwrap()
+                .unwrap()
+                .update_id,
+            43
+        );
+        let proposal = state
+            .create_telegram_proposal(
+                -100,
+                42,
+                "stop",
+                &serde_json::json!({"selector":"a".repeat(40)}),
+                3600,
+            )
+            .unwrap();
+        assert!(state
+            .transition_telegram_proposal(&proposal, "pending_admin", "approved")
+            .unwrap());
+        assert!(state
+            .transition_telegram_proposal(&proposal, "approved", "executing")
+            .unwrap());
+        state
+            .record_archive_event(&qb_manager::state::ArchiveEvent {
+                id: "deployment-old-history".to_string(),
+                hash: "d".repeat(40),
+                job_id: None,
+                phase: Some("completed".to_string()),
+                operation: "complete".to_string(),
+                level: "info".to_string(),
+                message: "must survive the deployment gate".to_string(),
+                progress: None,
+                created_at: 1,
+            })
+            .unwrap();
+
+        recover_runtime_state(&state, false).unwrap();
+
+        let mut client = QbClient::new(&cfg).unwrap();
+        let notifier = Notifier::from_config(&cfg);
+        let mut codec_state = CodecState::default();
+        let mut dup_state = DupState::default();
+        let mut skip_state = SkipSmallState::default();
+        let mut secs_since_dup_scan = cfg.dup_check.new_torrent_scan_secs;
+        let mut snapshot = qb_manager::snapshot::TorrentSnapshot::default();
+        let mut automation_state = qb_manager::automation::TorrentAutomationState::uninitialized();
+        let automation_path = root.path().join("automation.json");
+        let disk_io = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut library_cache = LibraryIndexCache::default();
+
+        poll_once(
+            &cfg,
+            &mut client,
+            &notifier,
+            &mut codec_state,
+            &mut dup_state,
+            &mut skip_state,
+            &mut secs_since_dup_scan,
+            &mut snapshot,
+            &mut automation_state,
+            &automation_path,
+            &state,
+            &disk_io,
+            None,
+            &mut library_cache,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(hook_path.is_file());
+        assert!(state.pending_hook_events(10).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(codec_queue).unwrap(),
+            format!("{}\n", "b".repeat(40))
+        );
+        assert_eq!(
+            std::fs::read_to_string(dup_queue).unwrap(),
+            format!("{}\n", "c".repeat(40))
+        );
+        assert!(!codec_state_path.exists());
+        assert!(!dup_state_path.exists());
+        assert!(!automation_path.exists());
+        assert_eq!(state.pending_notifications(10).unwrap().len(), 1);
+        let telegram = state.unresolved_telegram_updates(10).unwrap();
+        assert_eq!(telegram.len(), 2);
+        assert!(telegram.iter().all(|update| update.state == "processing"));
+        assert_eq!(state.executing_action_count().unwrap(), 1);
+        assert_eq!(
+            state
+                .archive_events(Some(&"d".repeat(40)), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn version_two_pure_dry_run_never_touches_catalog_lock_or_runtime_paths() {
         let (endpoint, requests, server) = spawn_read_only_qb_server();
         let root = tempfile::tempdir().unwrap();
@@ -5823,7 +8598,10 @@ mod cli_tests {
                 enabled: true,
                 archive_enabled: true,
                 index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
-                backend: LibraryBackend::Local { root: library_root },
+                backend: LibraryBackend::Local {
+                    root: library_root,
+                    workspace_root: root.path().join("workspace/local-main"),
+                },
             }],
         };
         std::fs::write(&catalog_path, serde_yaml::to_string(&catalog).unwrap()).unwrap();
@@ -5878,6 +8656,7 @@ mod cli_tests {
                 index_interval_secs: 1800,
                 backend: LibraryBackend::Local {
                     root: root.path().join(id),
+                    workspace_root: root.path().join("workspace").join(id),
                 },
             })
             .collect();
@@ -5957,7 +8736,10 @@ mod cli_tests {
                     enabled: true,
                     archive_enabled: true,
                     index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
-                    backend: LibraryBackend::Local { root: local_a },
+                    backend: LibraryBackend::Local {
+                        root: local_a,
+                        workspace_root: root.path().join("workspace/local-a"),
+                    },
                 },
                 Library {
                     id: "local-b".to_string(),
@@ -5967,6 +8749,7 @@ mod cli_tests {
                     index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
                     backend: LibraryBackend::Local {
                         root: local_b.clone(),
+                        workspace_root: root.path().join("workspace/local-b"),
                     },
                 },
             ],
@@ -6085,6 +8868,10 @@ mod cli_tests {
                 target_snapshot_json: "{}".to_string(),
                 attempts: 0,
                 next_attempt: 0,
+                layout_version: 1,
+                display_name: "example".to_string(),
+                created_at: 0,
+                updated_at: 0,
             })
             .unwrap();
         let replacement = root.path().join("replacement");
@@ -6094,7 +8881,7 @@ mod cli_tests {
             "local-b",
             LibraryMutationGuard::NoUnfinishedJobs,
             |catalog| {
-                let LibraryBackend::Local { root } = &mut catalog
+                let LibraryBackend::Local { root, .. } = &mut catalog
                     .libraries
                     .iter_mut()
                     .find(|library| library.id == "local-b")
@@ -6122,5 +8909,167 @@ mod cli_tests {
                 .root(),
             local_b
         );
+    }
+
+    fn catalog_v1_migration_fixture() -> (tempfile::TempDir, Config, String) {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let local_root = root.path().join("media/local-main");
+        let cloud_mount = root.path().join("media/cloud-google");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::create_dir_all(&cloud_mount).unwrap();
+        let catalog_path = root.path().join("libraries.yaml");
+        let raw = format!(
+            r#"catalog_version: 1
+revision: 7
+assignment_epoch: 2
+active_library: local-main
+libraries:
+  - id: local-main
+    name: Local Main
+    enabled: true
+    archive_enabled: true
+    kind: local
+    root: {}
+  - id: cloud-google
+    name: Google Cloud
+    enabled: true
+    archive_enabled: true
+    kind: rclone_mount
+    mount_path: {}
+    remote_root: "Google:"
+    rclone_config: /etc/rclone/rclone.conf
+    rclone_binary: /usr/bin/rclone
+"#,
+            local_root.display(),
+            cloud_mount.display(),
+        );
+        std::fs::write(&catalog_path, &raw).unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                root.path().join("state/state.db").display(),
+                root.path().join("jobs").display(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        (root, config, raw)
+    }
+
+    #[test]
+    fn catalog_v1_production_shape_dry_run_then_migrates_under_lock() {
+        let (root, config, raw) = catalog_v1_migration_fixture();
+        let workspace = root.path().join("archive/local-main");
+        let workspace_mapping = format!("local-main={}", workspace.display());
+        let store = CatalogStore::new(&config.libraries.catalog_file);
+        let backup = PathBuf::from(format!(
+            "{}.v1.bak",
+            config.libraries.catalog_file.display()
+        ));
+
+        migrate_library_catalog_v2(
+            &config,
+            true,
+            std::slice::from_ref(&workspace_mapping),
+            &[],
+            &["cloud-google".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config.libraries.catalog_file).unwrap(),
+            raw
+        );
+        assert!(!backup.exists());
+        assert!(!store.lock_path().exists());
+        assert!(!config.runtime.state_db.exists());
+
+        migrate_library_catalog_v2(
+            &config,
+            false,
+            &[workspace_mapping],
+            &[],
+            &["cloud-google".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), raw);
+        let migrated: LibraryCatalog =
+            serde_yaml::from_str(&std::fs::read_to_string(&config.libraries.catalog_file).unwrap())
+                .unwrap();
+        assert_eq!(migrated.catalog_version, CATALOG_VERSION);
+        assert_eq!(migrated.revision, 8);
+        let local = migrated.find("local-main").unwrap();
+        assert!(local.archive_enabled);
+        assert_eq!(local.workspace_root(), workspace);
+        let cloud = migrated.find("cloud-google").unwrap();
+        assert!(!cloud.archive_enabled);
+        assert_eq!(cloud.workspace_root(), Path::new(""));
+        let LibraryBackend::RcloneMount {
+            remote_root,
+            remote_workspace_root,
+            ..
+        } = &cloud.backend
+        else {
+            panic!("expected cloud rclone library");
+        };
+        assert_eq!(remote_root, "Google:");
+        assert!(remote_workspace_root.is_empty());
+        assert!(store.lock_path().is_file());
+    }
+
+    #[test]
+    fn catalog_v1_migration_rejects_active_disable_and_non_quiescent_state() {
+        let (_root, config, raw) = catalog_v1_migration_fixture();
+        let workspace_mapping = format!(
+            "local-main={}",
+            config
+                .libraries
+                .catalog_file
+                .parent()
+                .unwrap()
+                .join("archive/local-main")
+                .display()
+        );
+        let active_error = migrate_library_catalog_v2(
+            &config,
+            true,
+            std::slice::from_ref(&workspace_mapping),
+            &[],
+            &["local-main".to_string(), "cloud-google".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(active_error.contains("active library"), "{active_error}");
+
+        let state = qb_manager::state::StateStore::open(&config.runtime.state_db).unwrap();
+        state
+            .enqueue_hook_event("migration-blocker", "finished", &"a".repeat(40))
+            .unwrap();
+        drop(state);
+        let error = migrate_library_catalog_v2(
+            &config,
+            false,
+            &[workspace_mapping],
+            &[],
+            &["cloud-google".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("requires quiescent state"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&config.libraries.catalog_file).unwrap(),
+            raw
+        );
+        assert!(!PathBuf::from(format!(
+            "{}.v1.bak",
+            config.libraries.catalog_file.display()
+        ))
+        .exists());
     }
 }

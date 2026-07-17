@@ -3,12 +3,12 @@
 简体中文 · [English](release-checklist.md)
 
 本清单是硬门禁。只要安全扫描失败、仍有 Critical/High 问题、生产依赖基线变化，或 soak
-指标未达标，就不得推进稳定版 1.0.0。
+指标未达标，就不得推进稳定版 2.0.0。
 
 ## 仓库与源码门禁
 
 - [ ] `Cargo.toml`、`Cargo.lock` 中 qb-manager 条目、tag、CLI 版本首行和 Changelog 标题
-      完全一致。运行 `scripts/check-release.sh v1.0.0-rc.2`。
+      完全一致。运行 `scripts/check-release.sh v2.0.0-rc.1`。
 - [ ] tag 指向已复核的 `main` commit，并禁止移动和删除。
 - [ ] fmt、Clippy `-D warnings`、全部 target/doc/integration tests、MSRV 1.88.0、stable
       前向兼容和 benchmark 全部通过。
@@ -34,8 +34,8 @@
 - [ ] 生成 `SHA256SUMS`、CycloneDX JSON、SPDX JSON、GitHub build provenance 和
       keyless OCI provenance；所有制品完成后才创建 draft Release。
 - [ ] 发布前重新下载全部上传文件，复核 checksum 与 SBOM 字节。
-- [ ] RC 镜像只推进不可变 RC tag；稳定 Release 成功后才推进 `1.0`、`1`、`latest`；
-      生产记录固定的 `1.0.0@sha256:…` digest。
+- [ ] RC 镜像只推进不可变 RC tag；稳定 Release 成功后才推进 `2.0`、`2`、`latest`；
+      生产记录固定的 `2.0.0@sha256:…` digest。
 
 ## 部署与 soak 门禁
 
@@ -44,10 +44,20 @@
       健康时继续。
 - [ ] 切换 observe；校验下载文件的 checksum、attestation、版本、commit 和 x86_64 GNU
       ELF。
-- [ ] 在 `/opt/qb-manager/releases/<version>-<commit>/` 完整暂存并 fsync；停止任何服务
-      前，用 staged binary 完成配置检查和严格 dry-run。
+- [ ] 安全检查、规范权限并 fsync 完整 release stage。在旧服务停止且备份完成前，
+      不允许 2.x staged binary 读取 catalog v1 或 schema v3。
 - [ ] 只停止 `qb-manager.service`。执行 SQLite checkpoint/integrity check，并备份配置、
       catalog、state、runtime settings、unit/drop-in、hook、旧二进制和权限清单。
+- [ ] 任何迁移写入前，确认持久 systemd start inhibitor 为 root 所有、allow 文件不存在，且
+      test start 保持 inactive、`ConditionResult=no`。只有 `current` 已为 2.x 且该二进制报告
+      匹配的持久 ingress marker 后才创建 allow；commit/rollback 都先关闭 allow，再严格保持
+      数据 → links → marker → inhibitor 顺序。
+- [ ] 1.x → 2.x 时，以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`；
+      为每个允许归档的库提供外部本地 workspace，为每个允许归档的 rclone 库提供
+      不重叠 remote workspace。无法满足边界的只浏览库应禁用归档。随后用受支持流程打开
+      SQLite，执行 v3 → v4。
+- [ ] 仍保持离线并以 `qb-manager` 用户运行 staged `jobs list --json`、doctor、library
+      check、严格 dry-run 和单次 JSON status；要求 observe 且 `quiescent=true`。
 - [ ] 服务以 `qb-manager` 用户运行；state/log 为 `0700`；配置/凭据为
       `root:qb-manager 0640`；hook inbox 为 `root:qb-manager 2770`；source/destination 只授予
       精确 ACL，不改变 qBittorrent 或媒体服务原有 owner。
@@ -74,5 +84,7 @@
       保留七天；健康满七天后再删除 0.x、RC、旧备份和临时 ACL 清单。绝不清理媒体、
       Docker、rclone staging、凭据、mount 或其它服务日志。
 
-observe 阶段回滚时，只停止 qb-manager，原子恢复旧 symlink 和 qb-manager 自身备份后启动旧版。
+observe 阶段回滚时，只停止 qb-manager，原子恢复旧 symlink 和迁移前的 config、catalog、
+runtime settings 与 SQLite，删除新 WAL/SHM 并验证数据库完整，才启动旧版。1.x 二进制绝不能
+面对 catalog v2 或 schema v4 启动。
 active 后若产生新 archive job，必须离线检查 durable phase，严禁盲目恢复旧数据库。

@@ -13,11 +13,11 @@
     <rect class="n" x="1000" y="95" width="260" height="78" rx="18"/><text class="t" x="1130" y="127"><tspan x="1130">SQLite durable queue</tspan><tspan x="1130" dy="17">one planned archive job</tspan></text>
     <rect class="n" x="140" y="315" width="260" height="58"/><text class="t" x="270" y="339" font-weight="700"><tspan x="270">Single archive worker</tspan><tspan x="270" dy="17">durable phase boundaries</tspan></text>
     <rect class="n" x="570" y="315" width="260" height="58"/><text class="t" x="700" y="339"><tspan x="700">disk_io_concurrency = 1</tspan><tspan x="700" dy="17">shared owned permit</tspan></text>
-    <rect class="n" x="1000" y="315" width="260" height="58"/><text class="t" x="1130" y="339"><tspan x="1130">Local copy or rclone</tspan><tspan x="1130" dy="17">Faststart / verify / cleanup</tspan></text>
+    <rect class="n" x="1000" y="315" width="260" height="58"/><text class="t" x="1130" y="339"><tspan x="1130">Local copy or rclone</tspan><tspan x="1130" dy="17">Faststart / publish / cleanup</tspan></text>
     <text class="t" x="700" y="404">Codec / duplicate / index work takes the same permit; no second HDD-heavy worker overlaps.</text>
-    <rect class="n" x="140" y="535" width="260" height="58"/><text class="t" x="270" y="559"><tspan x="270">getUpdates poller</tspan><tspan x="270" dy="17">try_send only</tspan></text>
-    <rect class="n" x="570" y="535" width="260" height="58"/><text class="t" x="700" y="559"><tspan x="700">Bounded queue (64)</tspan><tspan x="700" dy="17">ACK ≤ 1 s / busy on full</tspan></text>
-    <rect class="n" x="1000" y="535" width="260" height="58"/><text class="t" x="1130" y="559"><tspan x="1130">Callback executor</tspan><tspan x="1130" dy="17">live identity + CAS recheck</tspan></text>
+    <rect class="n" x="140" y="535" width="260" height="58"/><text class="t" x="270" y="559"><tspan x="270">Polling / private webhook</tspan><tspan x="270" dy="17">normalize + durable insert</tspan></text>
+    <rect class="n" x="570" y="535" width="260" height="58"/><text class="t" x="700" y="559"><tspan x="700">SQLite queue (≤ 1024)</tspan><tspan x="700" dy="17">webhook 200 only after insert</tspan></text>
+    <rect class="n" x="1000" y="535" width="260" height="58"/><text class="t" x="1130" y="559"><tspan x="1130">Single update executor</tspan><tspan x="1130" dy="17">read replay / mutation review</tspan></text>
   </g>
   <path class="e" d="M400 134H570"/><path class="e" d="M830 134H1000"/><path class="e" d="M1130 173V220H270V315"/><path class="e" d="M400 344H570"/><path class="e" d="M830 344H1000"/><path class="e" d="M400 564H570"/><path class="e" d="M830 564H1000"/>
   <text class="c" x="700" y="680">Figure: low-I/O serialization with responsive control and Telegram lanes</text>

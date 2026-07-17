@@ -1,6 +1,6 @@
 [package]
 name = "qb-manager"
-version = "1.0.0-rc.2"
+version = "2.0.0-rc.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Safety-first, durable qBittorrent archive manager for large and low-IO disks"
@@ -14,25 +14,33 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+anstream = "0.6"
+anstyle = "1"
+axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 ctrlc = "3"
 fs2 = "0.4"
 libc = "0.2"
 notify = "8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+ratatui = "0.29"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 sha2 = "0.10"
+subtle = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1", features = ["fs", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+unicode-width = "0.2"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

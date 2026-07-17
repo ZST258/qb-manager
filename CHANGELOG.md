@@ -5,6 +5,65 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0-rc.1] - 2026-07-17
+
+### Added
+
+- Added a modern color-aware CLI (`--color auto|always|never`) and a responsive live `qb status`
+  dashboard. Interactive terminals refresh until `q`, `Q`, or Ctrl+C; `--once`, `--json`, and
+  non-TTY output remain one-shot and automation-safe.
+- Added durable archive activity, bounded per-job event history, candidate waiting reasons,
+  retry/error aggregation, per-file operation/progress details, and additive `status --json`
+  `status_version`, `generated_at`, `archive_pipeline`, `issues`, and Telegram transport/queue
+  fields. Existing fields and the meanings of `archive_ready` and `quiescent` are unchanged.
+- Added Telegram `/find [--source all|library|qb]`, `/libraries`, `/library <id>`, and paginated
+  `/library <id> contents`, backed by cached library indexes with stale/offline reporting and
+  managed-only qB scope.
+- Added Telegram webhook delivery with a private HTTP listener, secret-header validation, durable
+  update insertion before acknowledgement, registration health monitoring, and a polling fallback.
+- Added `qb uninstall` with dry-run/JSON reporting, fail-closed ownership and mount boundaries, a
+  default data-preserving mode, and an explicitly confirmed internal-data purge mode that never
+  targets media, downloads, external workspaces, rclone, qBittorrent, or Docker.
+
+### Changed
+
+- New archive jobs use one destination-folder rule for bare files, nested files, and directory
+  torrents: the exact extracted media code (or deterministic source-name fallback), without a
+  torrent-hash suffix. Existing library contents are not renamed, and conflicts still obey
+  `archive.conflict_policy`. Unfinished jobs reserve destinations in SQLite before detach so equal
+  codes cannot race; suffix selection is reserved atomically and fail mode leaves qB attached.
+- Catalog v2 requires every archive-enabled library to use an external local `workspace_root`.
+  Source identity is frozen before detach; source data is copied into a job-owned workspace, and
+  small-file cleanup plus Faststart run only there. The media library is not written until final
+  publish.
+- Local publish now uses Linux `renameat2(RENAME_NOREPLACE)` and requires the workspace and media
+  root on one filesystem. Rclone archives additionally require a non-overlapping
+  `remote_workspace_root`; upload/verification happens there before the final cloud publish and
+  completion marker.
+- SQLite schema v4 stores archive telemetry and a crash-safe Telegram update queue. Read-only
+  interrupted Telegram commands are replayable; interrupted mutations require review.
+
+### Security
+
+- Webhook configuration accepts only an HTTPS public URL with a non-root path, an IP socket for the
+  private listener, and a 32-256 character secret loaded from a permission-checked file. Direct
+  public HTTP exposure is unsupported; terminate TLS in a reverse proxy.
+- Archive probes, copies, cleanup, ffprobe, and ffmpeg no longer run inside a media-library tree.
+  Conflict handling remains fail-closed and local publication never overwrites an existing path.
+
+### Compatibility and upgrade notes
+
+- This is a major, offline migration: config remains v2, catalog changes from v1 to v2, and SQLite
+  changes from schema v3 to v4. First make the old service observe-only and `quiescent=true`, stop
+  only qb-manager, checkpoint/integrity-check and back up SQLite/config/catalog, run
+  `qb lib migrate-catalog` with reviewed workspace mappings (or disable archive for browse-only
+  libraries), then let the new binary migrate SQLite and pass staged doctor/library/dry-run checks.
+- The bundled atomic deployment helper implements that ordering and restores the v1 catalog and v3
+  database before restarting the prior binary if the observe gate fails. The generic installer
+  refuses an in-place cross-major upgrade.
+- Webhook mode is opt-in. Existing installations and hosts without reverse-proxy TLS continue to
+  use polling.
+
 ## [1.0.0-rc.2] - 2026-07-17
 
 ### Fixed

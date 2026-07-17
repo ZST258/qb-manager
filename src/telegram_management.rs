@@ -1,17 +1,115 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::dead::now_unix;
-use crate::library::CatalogStore;
+use crate::library::{CatalogStore, LibraryCatalog, LibraryKind};
 use crate::notify::{CallbackAction, Notifier};
 use crate::qb::QbClient;
+use crate::search::{
+    parse_search_request, search_cached_libraries, search_library, search_managed_qb, SearchHit,
+    SearchRequest, SearchSource,
+};
 use crate::state::{StateStore, TelegramProposal};
 use crate::torrent_control::{
     execute, managed_torrents, resolve_managed, TorrentCommand, TorrentRole,
 };
+
+const READ_PAGE_SIZE: usize = 6;
+const READ_SESSION_TTL_SECS: i64 = 10 * 60;
+const MAX_READ_SESSIONS: usize = 256;
+const MAX_SEARCH_RESULTS: usize = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadSessionKind {
+    Find { query: String },
+    Libraries,
+    LibraryContents { library_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadSession {
+    chat_id: i64,
+    user_id: i64,
+    created_at: i64,
+    expires_at: i64,
+    kind: ReadSessionKind,
+}
+
+#[derive(Debug, Default)]
+struct ReadSessionStore {
+    sessions: HashMap<String, ReadSession>,
+}
+
+impl ReadSessionStore {
+    fn insert(&mut self, chat_id: i64, user_id: i64, kind: ReadSessionKind, now: i64) -> String {
+        self.sessions.retain(|_, session| session.expires_at > now);
+        while self.sessions.len() >= MAX_READ_SESSIONS {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by(|(left_token, left), (right_token, right)| {
+                    left.created_at
+                        .cmp(&right.created_at)
+                        .then_with(|| left_token.cmp(right_token))
+                })
+                .map(|(token, _)| token.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+        let token = loop {
+            let value = Uuid::new_v4().simple().to_string();
+            let candidate = value[..16].to_string();
+            if !self.sessions.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.sessions.insert(
+            token.clone(),
+            ReadSession {
+                chat_id,
+                user_id,
+                created_at: now,
+                expires_at: now.saturating_add(READ_SESSION_TTL_SECS),
+                kind,
+            },
+        );
+        token
+    }
+
+    fn get(&mut self, token: &str, chat_id: i64, user_id: i64, now: i64) -> Option<ReadSession> {
+        self.sessions.retain(|_, session| session.expires_at > now);
+        self.sessions
+            .get(token)
+            .filter(|session| session.chat_id == chat_id && session.user_id == user_id)
+            .cloned()
+    }
+}
+
+static READ_SESSIONS: OnceLock<Mutex<ReadSessionStore>> = OnceLock::new();
+
+fn create_read_session(chat_id: i64, user_id: i64, kind: ReadSessionKind) -> String {
+    let sessions = READ_SESSIONS.get_or_init(|| Mutex::new(ReadSessionStore::default()));
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(chat_id, user_id, kind, now_unix())
+}
+
+fn read_session(token: &str, chat_id: i64, user_id: i64) -> Option<ReadSession> {
+    let sessions = READ_SESSIONS.get_or_init(|| Mutex::new(ReadSessionStore::default()));
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(token, chat_id, user_id, now_unix())
+}
 
 pub async fn handle(
     cfg: &Config,
@@ -139,11 +237,14 @@ pub async fn handle(
             }
         };
         let html = format!(
-            "<b>QB / {}</b>\n<code>● {role_name}</code>\n\n<code>/menu</code>  {}\n<code>/status</code>  {}\n<code>/torrents</code>  {}\n<code>/add</code>  {}\n\n{}",
+            "<b>QB / {}</b>\n<code>● {role_name}</code>\n\n<code>/menu</code>  {}\n<code>/status</code>  {}\n<code>/torrents</code>  {}\n<code>/find [--source all|library|qb] query</code>  {}\n<code>/libraries</code>  {}\n<code>/library id [contents]</code>  {}\n<code>/add</code>  {}\n\n{}",
             l(zh, "HELP", "帮助"),
             if zh { "控制舱" } else { "Control deck" },
             if zh { "运行状态" } else { "Runtime status" },
             if zh { "受管任务" } else { "Managed torrents" },
+            if zh { "搜索任务与媒体库缓存" } else { "Search torrents and cached libraries" },
+            if zh { "媒体库列表" } else { "List media libraries" },
+            if zh { "媒体库详情或缓存内容" } else { "Library details or cached contents" },
             if zh { "输入说明" } else { "Input instructions" },
             mutation_help,
         );
@@ -224,6 +325,262 @@ pub async fn handle(
             chat_id,
         )
         .await;
+        return true;
+    }
+    let reveal_paths = may_reveal_paths(update.is_group, role, update.from_user_id, chat_id, admin);
+    if data == "tq:find-help" {
+        finish_navigation(
+            send_find_help(cfg, notifier, chat_id, edit_message_id).await,
+            "find help",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some(arguments) = command_arguments(data, "/find") {
+        let request = match parse_search_request(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                finish_navigation(
+                    send_read_error(
+                        cfg,
+                        notifier,
+                        chat_id,
+                        edit_message_id,
+                        l(is_zh(cfg), "INVALID FIND QUERY", "搜索参数无效"),
+                        &error.to_string(),
+                    )
+                    .await,
+                    "find input error",
+                    chat_id,
+                )
+                .await;
+                return true;
+            }
+        };
+        let token = create_read_session(
+            chat_id,
+            update.from_user_id,
+            ReadSessionKind::Find {
+                query: request.query.clone(),
+            },
+        );
+        finish_navigation(
+            send_find(
+                cfg,
+                client,
+                notifier,
+                state,
+                chat_id,
+                edit_message_id,
+                &token,
+                &request,
+                0,
+                reveal_paths,
+            )
+            .await,
+            "find",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some((token, source, page)) = parse_find_callback(data) {
+        let Some(session) = read_session(token, chat_id, update.from_user_id) else {
+            finish_navigation(
+                send_expired_view(cfg, notifier, chat_id, edit_message_id).await,
+                "expired find",
+                chat_id,
+            )
+            .await;
+            return true;
+        };
+        let ReadSessionKind::Find { query } = session.kind else {
+            return true;
+        };
+        let request = SearchRequest { source, query };
+        finish_navigation(
+            send_find(
+                cfg,
+                client,
+                notifier,
+                state,
+                chat_id,
+                edit_message_id,
+                token,
+                &request,
+                page,
+                reveal_paths,
+            )
+            .await,
+            "find page",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if data == "/libraries" || data == "tq:l" {
+        let token = create_read_session(chat_id, update.from_user_id, ReadSessionKind::Libraries);
+        finish_navigation(
+            send_libraries(cfg, notifier, state, chat_id, edit_message_id, &token, 0).await,
+            "libraries",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some((token, page)) = parse_libraries_callback(data) {
+        let Some(session) = read_session(token, chat_id, update.from_user_id) else {
+            finish_navigation(
+                send_expired_view(cfg, notifier, chat_id, edit_message_id).await,
+                "expired libraries",
+                chat_id,
+            )
+            .await;
+            return true;
+        };
+        if session.kind != ReadSessionKind::Libraries {
+            return true;
+        }
+        finish_navigation(
+            send_libraries(cfg, notifier, state, chat_id, edit_message_id, token, page).await,
+            "libraries page",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some((token, revision, index)) = parse_library_detail_callback(data) {
+        let Some(session) = read_session(token, chat_id, update.from_user_id) else {
+            finish_navigation(
+                send_expired_view(cfg, notifier, chat_id, edit_message_id).await,
+                "expired library detail",
+                chat_id,
+            )
+            .await;
+            return true;
+        };
+        if session.kind != ReadSessionKind::Libraries {
+            return true;
+        }
+        finish_navigation(
+            send_library_detail_by_index(
+                cfg,
+                notifier,
+                state,
+                chat_id,
+                edit_message_id,
+                update.from_user_id,
+                revision,
+                index,
+                reveal_paths,
+            )
+            .await,
+            "library detail",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some((token, page)) = parse_library_contents_callback(data) {
+        let Some(session) = read_session(token, chat_id, update.from_user_id) else {
+            finish_navigation(
+                send_expired_view(cfg, notifier, chat_id, edit_message_id).await,
+                "expired library contents",
+                chat_id,
+            )
+            .await;
+            return true;
+        };
+        let ReadSessionKind::LibraryContents { library_id } = session.kind else {
+            return true;
+        };
+        finish_navigation(
+            send_library_contents(
+                cfg,
+                notifier,
+                state,
+                chat_id,
+                edit_message_id,
+                token,
+                &library_id,
+                page,
+                reveal_paths,
+            )
+            .await,
+            "library contents",
+            chat_id,
+        )
+        .await;
+        return true;
+    }
+    if let Some(arguments) = command_arguments(data, "/library") {
+        let request = match parse_library_request(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                finish_navigation(
+                    send_read_error(
+                        cfg,
+                        notifier,
+                        chat_id,
+                        edit_message_id,
+                        l(is_zh(cfg), "INVALID LIBRARY QUERY", "媒体库参数无效"),
+                        &error.to_string(),
+                    )
+                    .await,
+                    "library input error",
+                    chat_id,
+                )
+                .await;
+                return true;
+            }
+        };
+        match request {
+            LibraryRequest::Detail(library_id) => {
+                finish_navigation(
+                    send_library_detail(
+                        cfg,
+                        notifier,
+                        state,
+                        chat_id,
+                        edit_message_id,
+                        update.from_user_id,
+                        &library_id,
+                        reveal_paths,
+                    )
+                    .await,
+                    "library detail",
+                    chat_id,
+                )
+                .await;
+            }
+            LibraryRequest::Contents(library_id) => {
+                let token = create_read_session(
+                    chat_id,
+                    update.from_user_id,
+                    ReadSessionKind::LibraryContents {
+                        library_id: library_id.clone(),
+                    },
+                );
+                finish_navigation(
+                    send_library_contents(
+                        cfg,
+                        notifier,
+                        state,
+                        chat_id,
+                        edit_message_id,
+                        &token,
+                        &library_id,
+                        0,
+                        reveal_paths,
+                    )
+                    .await,
+                    "library contents",
+                    chat_id,
+                )
+                .await;
+            }
+        }
         return true;
     }
     if let Some(document) = update.document.as_ref() {
@@ -1437,6 +1794,750 @@ async fn execute_payload(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibraryRequest {
+    Detail(String),
+    Contents(String),
+}
+
+fn may_reveal_paths(
+    is_group: bool,
+    role: TorrentRole,
+    from_user_id: i64,
+    chat_id: i64,
+    admin_user_id: i64,
+) -> bool {
+    !is_group
+        && role == TorrentRole::Admin
+        && from_user_id == admin_user_id
+        && chat_id == admin_user_id
+}
+
+fn command_arguments<'a>(value: &'a str, command: &str) -> Option<&'a str> {
+    if value == command {
+        return Some("");
+    }
+    let rest = value.strip_prefix(command)?;
+    rest.chars()
+        .next()
+        .is_some_and(char::is_whitespace)
+        .then(|| rest.trim())
+}
+
+fn parse_library_request(arguments: &str) -> Result<LibraryRequest> {
+    let parts = arguments.split_whitespace().collect::<Vec<_>>();
+    let library_id = parts
+        .first()
+        .copied()
+        .context("usage: /library <id> [contents]")?;
+    if library_id.len() > 64
+        || !library_id.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+    {
+        bail!("library id must be a lowercase slug of at most 64 bytes");
+    }
+    match parts.as_slice() {
+        [_] => Ok(LibraryRequest::Detail(library_id.to_string())),
+        [_, command] if command.eq_ignore_ascii_case("contents") => {
+            Ok(LibraryRequest::Contents(library_id.to_string()))
+        }
+        _ => bail!("usage: /library <id> [contents]"),
+    }
+}
+
+fn parse_find_callback(value: &str) -> Option<(&str, SearchSource, usize)> {
+    let mut parts = value.strip_prefix("tq:f:")?.split(':');
+    let token = parts.next()?;
+    let source = SearchSource::from_callback(parts.next()?)?;
+    let page = parts.next()?.parse::<usize>().ok()?;
+    (parts.next().is_none() && !token.is_empty()).then_some((token, source, page))
+}
+
+fn parse_libraries_callback(value: &str) -> Option<(&str, usize)> {
+    let mut parts = value.strip_prefix("tq:l:")?.split(':');
+    let token = parts.next()?;
+    let page = parts.next()?.parse::<usize>().ok()?;
+    (parts.next().is_none() && !token.is_empty()).then_some((token, page))
+}
+
+fn parse_library_detail_callback(value: &str) -> Option<(&str, u64, usize)> {
+    let mut parts = value.strip_prefix("tq:d:")?.split(':');
+    let token = parts.next()?;
+    let revision = parts.next()?.parse::<u64>().ok()?;
+    let index = parts.next()?.parse::<usize>().ok()?;
+    (parts.next().is_none() && !token.is_empty()).then_some((token, revision, index))
+}
+
+fn parse_library_contents_callback(value: &str) -> Option<(&str, usize)> {
+    let mut parts = value.strip_prefix("tq:c:")?.split(':');
+    let token = parts.next()?;
+    let page = parts.next()?.parse::<usize>().ok()?;
+    (parts.next().is_none() && !token.is_empty()).then_some((token, page))
+}
+
+fn find_callback(token: &str, source: SearchSource, page: usize) -> String {
+    format!("tq:f:{token}:{}:{page}", source.callback_code())
+}
+
+fn library_contents_callback(token: &str, page: usize) -> String {
+    format!("tq:c:{token}:{page}")
+}
+
+fn libraries_callback(token: &str, page: usize) -> String {
+    format!("tq:l:{token}:{page}")
+}
+
+fn library_detail_callback(token: &str, revision: u64, index: usize) -> String {
+    format!("tq:d:{token}:{revision}:{index}")
+}
+
+fn load_read_catalog(cfg: &Config) -> Result<LibraryCatalog> {
+    if cfg.uses_library_catalog() {
+        CatalogStore::new(&cfg.libraries.catalog_file).load_read_only(&cfg.paths.download_dir)
+    } else {
+        Ok(LibraryCatalog::legacy_local(
+            "legacy-local",
+            "Media library",
+            cfg.paths.dest_dir.clone(),
+        ))
+    }
+}
+
+async fn send_find_help(
+    cfg: &Config,
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+) -> Result<()> {
+    let zh = is_zh(cfg);
+    let html = if zh {
+        "<b>QB / 搜索</b>\n<code>● 只读 · 缓存优先</code>\n\n<code>/find 关键词</code>\n<code>/find --source library 关键词</code>\n<code>/find --source qb 关键词</code>\n\n媒体库结果来自 SQLite 索引缓存；qB 结果仅包含具备全部必需标签的受管任务。查询长度为 1–128 个字符。"
+    } else {
+        "<b>QB / FIND</b>\n<code>● READ ONLY · CACHE FIRST</code>\n\n<code>/find query</code>\n<code>/find --source library query</code>\n<code>/find --source qb query</code>\n\nLibrary results use the SQLite index cache. qB results include only managed torrents carrying every required tag. Queries must contain 1–128 characters."
+    };
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        html,
+        Some(json!({"inline_keyboard":[[
+            {"text":l(zh, "Libraries", "媒体库"),"callback_data":"tq:l"},
+            {"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}
+        ]]})),
+    )
+    .await
+}
+
+async fn send_read_error(
+    cfg: &Config,
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+    title: &str,
+    detail: &str,
+) -> Result<()> {
+    let zh = is_zh(cfg);
+    let html = format!(
+        "<b>QB / {}</b>\n<code>× {}</code>\n\n{}",
+        l(zh, "READ VIEW", "只读视图"),
+        escape_bounded(title, 100),
+        escape_bounded(detail, 500),
+    );
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":[[
+            {"text":l(zh, "Find help", "搜索帮助"),"callback_data":"tq:find-help"},
+            {"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}
+        ]]})),
+    )
+    .await
+}
+
+async fn send_expired_view(
+    cfg: &Config,
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+) -> Result<()> {
+    let zh = is_zh(cfg);
+    send_read_error(
+        cfg,
+        notifier,
+        chat_id,
+        message_id,
+        l(zh, "VIEW EXPIRED", "视图已过期"),
+        l(
+            zh,
+            "This private view expired after ten minutes. Run the command again.",
+            "此专属视图已在十分钟后过期，请重新执行命令。",
+        ),
+    )
+    .await
+}
+
+async fn send_library_missing(
+    cfg: &Config,
+    notifier: &Notifier,
+    chat_id: i64,
+    message_id: Option<i64>,
+    library_id: &str,
+) -> Result<()> {
+    let zh = is_zh(cfg);
+    let html = format!(
+        "<b>QB / {}</b>\n<code>× {}</code>\n\n{}  <code>{}</code>",
+        l(zh, "LIBRARY", "媒体库"),
+        l(zh, "NOT FOUND", "不存在"),
+        l(zh, "Library", "媒体库"),
+        escape_bounded(library_id, 80),
+    );
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":[[
+            {"text":l(zh, "Libraries", "媒体库列表"),"callback_data":"tq:l"},
+            {"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}
+        ]]})),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_find(
+    cfg: &Config,
+    client: &mut QbClient,
+    notifier: &Notifier,
+    state: &StateStore,
+    chat_id: i64,
+    message_id: Option<i64>,
+    token: &str,
+    request: &SearchRequest,
+    page: usize,
+    reveal_paths: bool,
+) -> Result<()> {
+    let mut hits = Vec::new();
+    if request.source.includes_library() {
+        if cfg.uses_library_catalog() {
+            let catalog = load_read_catalog(cfg)?;
+            hits.extend(search_cached_libraries(
+                cfg,
+                &catalog,
+                state,
+                &request.query,
+            )?);
+        } else {
+            hits.extend(search_library(cfg, &request.query)?);
+        }
+    }
+    if request.source.includes_qb() {
+        let torrents = client.list_torrents().await?;
+        hits.extend(search_managed_qb(cfg, &torrents, &request.query));
+    }
+    let total = hits.len();
+    let truncated_results = total > MAX_SEARCH_RESULTS;
+    hits.truncate(MAX_SEARCH_RESULTS);
+    let (page, page_count, start, end) = page_bounds(hits.len(), page, READ_PAGE_SIZE);
+    let zh = is_zh(cfg);
+    let source_label = match request.source {
+        SearchSource::All => l(zh, "ALL", "全部"),
+        SearchSource::Library => l(zh, "LIBRARY", "媒体库"),
+        SearchSource::Qb => "QB",
+    };
+    let mut html = format!(
+        "<b>QB / {}</b>\n<code>● {} · {} {} · {}/{}</code>\n\n<b>{}</b>",
+        l(zh, "FIND", "搜索"),
+        source_label,
+        total,
+        l(zh, "RESULTS", "条结果"),
+        page + 1,
+        page_count,
+        escape_bounded(&request.query, 180),
+    );
+    if truncated_results {
+        html.push_str(&format!(
+            "\n<i>{}</i>",
+            l(
+                zh,
+                "Only the first 600 results are shown; narrow the query for more precision.",
+                "仅显示前 600 条结果，请缩小查询范围。",
+            )
+        ));
+    }
+    let mut rows = Vec::new();
+    if hits.is_empty() {
+        html.push_str(&format!(
+            "\n\n<i>{}</i>",
+            l(
+                zh,
+                "No matching cached entry or managed torrent.",
+                "没有匹配的缓存条目或受管任务。"
+            )
+        ));
+    }
+    for hit in &hits[start..end] {
+        html.push_str(&render_search_hit(hit, reveal_paths, zh));
+        if hit.source == "qb" {
+            if let Some(hash) = hit.hash.as_deref() {
+                let selector = crate::qb::short_hash(hash);
+                rows.push(vec![json!({
+                    "text": format!("QB · {}", truncate(&hit.name, 30)),
+                    "callback_data": format!("tm:show:{selector}")
+                })]);
+            }
+        }
+    }
+    let mut navigation = Vec::new();
+    if page > 0 {
+        navigation.push(json!({
+            "text":l(zh, "⬅ Previous", "⬅ 上一页"),
+            "callback_data":find_callback(token, request.source, page - 1)
+        }));
+    }
+    if page + 1 < page_count {
+        navigation.push(json!({
+            "text":l(zh, "Next ➡", "下一页 ➡"),
+            "callback_data":find_callback(token, request.source, page + 1)
+        }));
+    }
+    if !navigation.is_empty() {
+        rows.push(navigation);
+    }
+    rows.push(vec![
+        json!({"text":source_button(SearchSource::All, request.source, zh),"callback_data":find_callback(token, SearchSource::All, 0)}),
+        json!({"text":source_button(SearchSource::Library, request.source, zh),"callback_data":find_callback(token, SearchSource::Library, 0)}),
+        json!({"text":source_button(SearchSource::Qb, request.source, zh),"callback_data":find_callback(token, SearchSource::Qb, 0)}),
+    ]);
+    rows.push(vec![json!({
+        "text":l(zh, "Control deck", "返回控制舱"),
+        "callback_data":"tm:menu"
+    })]);
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":rows})),
+    )
+    .await
+}
+
+fn source_button(source: SearchSource, selected: SearchSource, zh: bool) -> String {
+    let label = match source {
+        SearchSource::All => l(zh, "All", "全部"),
+        SearchSource::Library => l(zh, "Library", "媒体库"),
+        SearchSource::Qb => "QB",
+    };
+    format!("{} {label}", if source == selected { "●" } else { "○" })
+}
+
+fn render_search_hit(hit: &SearchHit, reveal_paths: bool, zh: bool) -> String {
+    let mut metadata = vec![match hit.source {
+        "qb" => "QB".to_string(),
+        _ => l(zh, "LIBRARY", "媒体库").to_string(),
+    }];
+    if let Some(code) = hit.code.as_deref().filter(|code| !code.is_empty()) {
+        metadata.push(escape_bounded(code, 40));
+    }
+    if let Some(library_id) = hit.library_id.as_deref() {
+        metadata.push(escape_bounded(library_id, 70));
+    }
+    if hit.stale {
+        metadata.push(l(zh, "STALE", "陈旧").to_string());
+    }
+    if hit.source == "qb" {
+        if let Some(hash) = hit.hash.as_deref() {
+            metadata.push(crate::qb::short_hash(hash).to_string());
+        }
+    }
+    let mut rendered = format!(
+        "\n\n<b>{}</b>\n<code>{}</code>",
+        escape_bounded(&hit.name, 100),
+        metadata.join(" · "),
+    );
+    if reveal_paths {
+        if let Some(path) = hit.path.as_deref() {
+            rendered.push_str(&format!("\n<code>{}</code>", escape_bounded(path, 180)));
+        }
+    }
+    rendered
+}
+
+async fn send_libraries(
+    cfg: &Config,
+    notifier: &Notifier,
+    state: &StateStore,
+    chat_id: i64,
+    message_id: Option<i64>,
+    token: &str,
+    page: usize,
+) -> Result<()> {
+    let catalog = load_read_catalog(cfg)?;
+    let statuses = state
+        .list_library_snapshot_statuses()?
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<HashMap<_, _>>();
+    let (page, page_count, start, end) = page_bounds(catalog.libraries.len(), page, READ_PAGE_SIZE);
+    let zh = is_zh(cfg);
+    let enabled = catalog
+        .libraries
+        .iter()
+        .filter(|library| library.enabled)
+        .count();
+    let mut html = format!(
+        "<b>QB / {}</b>\n<code>● {} {} · {} {} · {}/{}</code>",
+        l(zh, "LIBRARIES", "媒体库"),
+        catalog.libraries.len(),
+        l(zh, "TOTAL", "总计"),
+        enabled,
+        l(zh, "ENABLED", "已启用"),
+        page + 1,
+        page_count,
+    );
+    let mut rows = Vec::new();
+    if catalog.libraries.is_empty() {
+        html.push_str(&format!(
+            "\n\n<i>{}</i>",
+            l(zh, "No library is configured.", "尚未配置媒体库。")
+        ));
+    }
+    for (index, library) in catalog.libraries.iter().enumerate().take(end).skip(start) {
+        let status = statuses.get(&library.id);
+        let health = status.map_or("unknown", |status| status.health_state.as_str());
+        let entries = status.map_or(0, |status| status.entry_count);
+        let flags = [
+            (catalog.active_library == library.id).then_some(l(zh, "ACTIVE", "当前")),
+            library.enabled.then_some(l(zh, "ENABLED", "启用")),
+            library.archive_enabled.then_some(l(zh, "ARCHIVE", "归档")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        html.push_str(&format!(
+            "\n\n<b>{}</b>\n<code>{} · {} · {} · {} {}</code>",
+            escape_bounded(&library.name, 100),
+            escape_bounded(&library.id, 70),
+            library_kind_label(library.kind()),
+            if flags.is_empty() {
+                l(zh, "DISABLED", "停用")
+            } else {
+                &flags
+            },
+            escape_bounded(health, 40),
+            entries,
+        ));
+        rows.push(vec![json!({
+            "text":truncate(&library.name, 32),
+            "callback_data":library_detail_callback(token, catalog.revision, index)
+        })]);
+    }
+    let mut navigation = Vec::new();
+    if page > 0 {
+        navigation.push(json!({"text":l(zh, "⬅ Previous", "⬅ 上一页"),"callback_data":libraries_callback(token, page - 1)}));
+    }
+    if page + 1 < page_count {
+        navigation.push(json!({"text":l(zh, "Next ➡", "下一页 ➡"),"callback_data":libraries_callback(token, page + 1)}));
+    }
+    if !navigation.is_empty() {
+        rows.push(navigation);
+    }
+    rows.push(vec![
+        json!({"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}),
+    ]);
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":rows})),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_library_detail_by_index(
+    cfg: &Config,
+    notifier: &Notifier,
+    state: &StateStore,
+    chat_id: i64,
+    message_id: Option<i64>,
+    user_id: i64,
+    revision: u64,
+    index: usize,
+    reveal_paths: bool,
+) -> Result<()> {
+    let catalog = load_read_catalog(cfg)?;
+    if catalog.revision != revision {
+        return send_expired_view(cfg, notifier, chat_id, message_id).await;
+    }
+    let Some(library) = catalog.libraries.get(index) else {
+        return send_expired_view(cfg, notifier, chat_id, message_id).await;
+    };
+    send_library_detail(
+        cfg,
+        notifier,
+        state,
+        chat_id,
+        message_id,
+        user_id,
+        &library.id,
+        reveal_paths,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_library_detail(
+    cfg: &Config,
+    notifier: &Notifier,
+    state: &StateStore,
+    chat_id: i64,
+    message_id: Option<i64>,
+    user_id: i64,
+    library_id: &str,
+    reveal_paths: bool,
+) -> Result<()> {
+    let catalog = load_read_catalog(cfg)?;
+    let Some(library) = catalog.find(library_id) else {
+        return send_library_missing(cfg, notifier, chat_id, message_id, library_id).await;
+    };
+    let status = state.library_snapshot_status(library_id)?;
+    let assignments = state
+        .list_torrent_library_assignments_at_epoch(catalog.assignment_epoch)?
+        .into_iter()
+        .filter(|assignment| assignment.library_id == library_id)
+        .count();
+    let capacity = fs2::total_space(library.root())
+        .ok()
+        .zip(fs2::available_space(library.root()).ok());
+    let zh = is_zh(cfg);
+    let health = status
+        .as_ref()
+        .map_or("unknown", |status| status.health_state.as_str());
+    let index = status
+        .as_ref()
+        .map_or("missing", |status| status.index_state.as_str());
+    let entries = status.as_ref().map_or(0, |status| status.entry_count);
+    let updated = status
+        .as_ref()
+        .map(|status| relative_age(status.updated_at, zh))
+        .unwrap_or_else(|| l(zh, "never", "从未").to_string());
+    let mut html = format!(
+        "<b>QB / {}</b>\n<code>● {} · {}</code>\n\n<b>{}</b>\n\n{}  <code>{}</code>\n{}  <code>{}</code>\n{}  <code>{}</code>\n{}  <code>{}</code>\n{}  <code>{}</code>\n{}  <code>{entries}</code>\n{}  <code>{assignments}</code>\n{}  <code>{}</code>",
+        l(zh, "LIBRARY DETAIL", "媒体库详情"),
+        escape_bounded(&library.id, 70),
+        library_kind_label(library.kind()),
+        escape_bounded(&library.name, 120),
+        l(zh, "Active", "当前库"),
+        yes_no(catalog.active_library == library.id, zh),
+        l(zh, "Enabled", "已启用"),
+        yes_no(library.enabled, zh),
+        l(zh, "Archive", "允许归档"),
+        yes_no(library.archive_enabled, zh),
+        l(zh, "Health", "健康"),
+        escape_bounded(health, 60),
+        l(zh, "Index", "索引"),
+        escape_bounded(index, 60),
+        l(zh, "Entries", "条目"),
+        l(zh, "Assignments", "指定任务"),
+        l(zh, "Updated", "更新时间"),
+        escape_bounded(&updated, 80),
+    );
+    match capacity {
+        Some((total, free)) => html.push_str(&format!(
+            "\n{}  <code>{} / {} {}</code>",
+            l(zh, "Capacity", "容量"),
+            size(free),
+            size(total),
+            l(zh, "free", "可用"),
+        )),
+        None => html.push_str(&format!(
+            "\n{}  <code>{}</code>",
+            l(zh, "Capacity", "容量"),
+            l(zh, "unavailable", "不可用"),
+        )),
+    }
+    if reveal_paths {
+        html.push_str(&format!(
+            "\n{}  <code>{}</code>",
+            l(zh, "Path", "路径"),
+            escape_bounded(&library.root().display().to_string(), 220),
+        ));
+    }
+    let token = create_read_session(
+        chat_id,
+        user_id,
+        ReadSessionKind::LibraryContents {
+            library_id: library.id.clone(),
+        },
+    );
+    let keyboard = json!({"inline_keyboard":[[
+        {"text":l(zh, "Cached contents", "缓存内容"),"callback_data":library_contents_callback(&token, 0)},
+        {"text":l(zh, "Libraries", "媒体库列表"),"callback_data":"tq:l"}
+    ],[
+        {"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}
+    ]]});
+    render_view(notifier, chat_id, message_id, &html, Some(keyboard)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_library_contents(
+    cfg: &Config,
+    notifier: &Notifier,
+    state: &StateStore,
+    chat_id: i64,
+    message_id: Option<i64>,
+    token: &str,
+    library_id: &str,
+    page: usize,
+    reveal_paths: bool,
+) -> Result<()> {
+    let catalog = load_read_catalog(cfg)?;
+    let Some(library) = catalog.find(library_id) else {
+        return send_library_missing(cfg, notifier, chat_id, message_id, library_id).await;
+    };
+    let entries = state.list_library_index(library_id)?;
+    let status = state.library_snapshot_status(library_id)?;
+    let (page, page_count, start, end) = page_bounds(entries.len(), page, READ_PAGE_SIZE);
+    let zh = is_zh(cfg);
+    let index_state = status
+        .as_ref()
+        .map_or("missing", |status| status.index_state.as_str());
+    let mut html = format!(
+        "<b>QB / {}</b>\n<code>● {} · {} {} · {} · {}/{}</code>\n\n<b>{}</b>",
+        l(zh, "LIBRARY CONTENTS", "媒体库内容"),
+        escape_bounded(&library.id, 70),
+        entries.len(),
+        l(zh, "CACHED", "条缓存"),
+        escape_bounded(index_state, 50),
+        page + 1,
+        page_count,
+        escape_bounded(&library.name, 120),
+    );
+    if entries.is_empty() {
+        html.push_str(&format!(
+            "\n\n<i>{}</i>",
+            l(
+                zh,
+                "The cached index is empty. Refresh the library index from the CLI.",
+                "索引缓存为空，请从 CLI 刷新媒体库索引。",
+            )
+        ));
+    }
+    for entry in &entries[start..end] {
+        let mut metadata = Vec::new();
+        if !entry.normalized_code.is_empty() {
+            metadata.push(escape_bounded(&entry.normalized_code, 40));
+        }
+        metadata.push(escape_bounded(&entry.entry_kind, 30));
+        if let Some(bytes) = entry.size_bytes.filter(|bytes| *bytes >= 0) {
+            metadata.push(size(bytes as u64));
+        }
+        html.push_str(&format!(
+            "\n\n<b>{}</b>\n<code>{}</code>",
+            escape_bounded(&entry.name, 100),
+            metadata.join(" · "),
+        ));
+        if reveal_paths && safe_relative_path(&entry.relative_path) {
+            let path = library.root().join(&entry.relative_path);
+            html.push_str(&format!(
+                "\n<code>{}</code>",
+                escape_bounded(&path.display().to_string(), 180),
+            ));
+        }
+    }
+    let mut rows = Vec::new();
+    let mut navigation = Vec::new();
+    if page > 0 {
+        navigation.push(json!({
+            "text":l(zh, "⬅ Previous", "⬅ 上一页"),
+            "callback_data":library_contents_callback(token, page - 1)
+        }));
+    }
+    if page + 1 < page_count {
+        navigation.push(json!({
+            "text":l(zh, "Next ➡", "下一页 ➡"),
+            "callback_data":library_contents_callback(token, page + 1)
+        }));
+    }
+    if !navigation.is_empty() {
+        rows.push(navigation);
+    }
+    rows.push(vec![
+        json!({"text":l(zh, "Libraries", "媒体库列表"),"callback_data":"tq:l"}),
+        json!({"text":l(zh, "Control deck", "返回控制舱"),"callback_data":"tm:menu"}),
+    ]);
+    render_view(
+        notifier,
+        chat_id,
+        message_id,
+        &html,
+        Some(json!({"inline_keyboard":rows})),
+    )
+    .await
+}
+
+fn safe_relative_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.is_absolute()
+        && path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+fn library_kind_label(kind: LibraryKind) -> &'static str {
+    match kind {
+        LibraryKind::Local => "LOCAL",
+        LibraryKind::RcloneMount => "RCLONE",
+    }
+}
+
+fn yes_no(value: bool, zh: bool) -> &'static str {
+    if value {
+        l(zh, "yes", "是")
+    } else {
+        l(zh, "no", "否")
+    }
+}
+
+fn relative_age(timestamp: i64, zh: bool) -> String {
+    let seconds = now_unix().saturating_sub(timestamp).max(0);
+    if seconds < 60 {
+        return l(zh, "just now", "刚刚").to_string();
+    }
+    if seconds < 60 * 60 {
+        return if zh {
+            format!("{} 分钟前", seconds / 60)
+        } else {
+            format!("{}m ago", seconds / 60)
+        };
+    }
+    if seconds < 24 * 60 * 60 {
+        return if zh {
+            format!("{} 小时前", seconds / (60 * 60))
+        } else {
+            format!("{}h ago", seconds / (60 * 60))
+        };
+    }
+    if zh {
+        format!("{} 天前", seconds / (24 * 60 * 60))
+    } else {
+        format!("{}d ago", seconds / (24 * 60 * 60))
+    }
+}
+
 async fn send_menu(
     cfg: &Config,
     notifier: &Notifier,
@@ -1469,6 +2570,9 @@ async fn send_menu(
     let keyboard = json!({"inline_keyboard":[[
         {"text":l(zh, "📋 Torrents", "📋 任务列表"),"callback_data":"tm:list"},
         {"text":if zh { "遥测状态" } else { "Telemetry" },"callback_data":"tm:status"}
+    ],[
+        {"text":if zh { "🔎 搜索" } else { "🔎 Find" },"callback_data":"tq:find-help"},
+        {"text":if zh { "媒体库" } else { "Libraries" },"callback_data":"tq:l"}
     ],[
         {"text":if zh { "刷新控制舱" } else { "Refresh" },"callback_data":"tm:menu"}
     ]]});
@@ -1813,6 +2917,40 @@ fn escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn escape_bounded(value: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    let mut length = 0_usize;
+    let mut truncated = false;
+    for character in value.chars() {
+        let replacement = match character {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            _ => {
+                if length + 1 > max_chars {
+                    truncated = true;
+                    break;
+                }
+                output.push(character);
+                length += 1;
+                continue;
+            }
+        };
+        let replacement_length = replacement.chars().count();
+        if length + replacement_length > max_chars {
+            truncated = true;
+            break;
+        }
+        output.push_str(replacement);
+        length += replacement_length;
+    }
+    if truncated && length < max_chars {
+        output.push('…');
+    }
+    output
+}
+
 fn first_command_mention(value: &str) -> Option<&str> {
     let first = value.split_whitespace().next()?;
     if !first.starts_with('/') {
@@ -2065,5 +3203,119 @@ mod tests {
         assert!(validate_callback_lengths(&invalid).is_err());
         let multibyte = json!({"callback_data":"界".repeat(22)});
         assert!(validate_callback_lengths(&multibyte).is_err());
+    }
+
+    #[test]
+    fn read_command_parsers_require_exact_commands_and_safe_library_ids() {
+        assert_eq!(command_arguments("/find abc", "/find"), Some("abc"));
+        assert_eq!(command_arguments("/find\nabc", "/find"), Some("abc"));
+        assert_eq!(command_arguments("/find", "/find"), Some(""));
+        assert_eq!(command_arguments("/finder abc", "/find"), None);
+        assert_eq!(
+            parse_library_request("local-main").unwrap(),
+            LibraryRequest::Detail("local-main".to_string())
+        );
+        assert_eq!(
+            parse_library_request("cloud-2 contents").unwrap(),
+            LibraryRequest::Contents("cloud-2".to_string())
+        );
+        assert!(parse_library_request("").is_err());
+        assert!(parse_library_request("UPPER").is_err());
+        assert!(parse_library_request("local-main contents extra").is_err());
+    }
+
+    #[test]
+    fn opaque_read_callbacks_are_short_and_strictly_parsed() {
+        let token = "0123456789abcdef";
+        let find = find_callback(token, SearchSource::Library, usize::MAX);
+        assert!(find.len() <= 64);
+        assert_eq!(
+            parse_find_callback(&find),
+            Some((token, SearchSource::Library, usize::MAX))
+        );
+        assert!(parse_find_callback("tq:f:token:x:0").is_none());
+
+        let contents = library_contents_callback(token, 42);
+        assert!(contents.len() <= 64);
+        assert_eq!(
+            parse_library_contents_callback(&contents),
+            Some((token, 42))
+        );
+        let libraries = libraries_callback(token, usize::MAX);
+        assert!(libraries.len() <= 64);
+        assert_eq!(
+            parse_libraries_callback(&libraries),
+            Some((token, usize::MAX))
+        );
+        let detail = library_detail_callback(token, u64::MAX, usize::MAX);
+        assert!(detail.len() <= 64);
+        assert_eq!(
+            parse_library_detail_callback(&detail),
+            Some((token, u64::MAX, usize::MAX))
+        );
+        assert!(parse_library_detail_callback("tq:d:token:7:2:extra").is_none());
+    }
+
+    #[test]
+    fn read_sessions_expire_bind_identity_and_remain_bounded() {
+        let mut store = ReadSessionStore::default();
+        let token = store.insert(
+            10,
+            20,
+            ReadSessionKind::Find {
+                query: "example".to_string(),
+            },
+            1_000,
+        );
+        assert!(store.get(&token, 10, 20, 1_001).is_some());
+        assert!(store.get(&token, 11, 20, 1_001).is_none());
+        assert!(store.get(&token, 10, 21, 1_001).is_none());
+        assert!(store
+            .get(&token, 10, 20, 1_000 + READ_SESSION_TTL_SECS)
+            .is_none());
+
+        for index in 0..=MAX_READ_SESSIONS {
+            store.insert(
+                10,
+                index as i64,
+                ReadSessionKind::LibraryContents {
+                    library_id: "local-main".to_string(),
+                },
+                2_000,
+            );
+        }
+        assert_eq!(store.sessions.len(), MAX_READ_SESSIONS);
+    }
+
+    #[test]
+    fn group_search_rendering_never_includes_absolute_paths() {
+        let hit = SearchHit {
+            source: "library",
+            code: Some("ABC-123".to_string()),
+            name: "A&B <private>".to_string(),
+            path: Some("/srv/media/private/ABC-123".to_string()),
+            hash: None,
+            library_id: Some("local-main".to_string()),
+            library_kind: Some("local".to_string()),
+            stale: false,
+        };
+        let group = render_search_hit(&hit, false, false);
+        assert!(!group.contains("/srv/media"));
+        assert!(group.contains("A&amp;B &lt;private&gt;"));
+        let private_admin = render_search_hit(&hit, true, false);
+        assert!(private_admin.contains("/srv/media/private/ABC-123"));
+        assert!(!may_reveal_paths(true, TorrentRole::Admin, 42, -100, 42));
+        assert!(!may_reveal_paths(false, TorrentRole::Reader, 42, 42, 42));
+        assert!(may_reveal_paths(false, TorrentRole::Admin, 42, 42, 42));
+    }
+
+    #[test]
+    fn bounded_escape_and_relative_path_gate_protect_read_views() {
+        let escaped = escape_bounded(&"<&".repeat(100), 32);
+        assert!(escaped.chars().count() <= 32);
+        assert!(!escaped.contains('<'));
+        assert!(safe_relative_path("folder/item"));
+        assert!(!safe_relative_path("/absolute/item"));
+        assert!(!safe_relative_path("../escape"));
     }
 }

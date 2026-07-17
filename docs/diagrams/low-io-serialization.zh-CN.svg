@@ -13,11 +13,11 @@
     <rect class="n" x="1000" y="95" width="260" height="78" rx="18"/><text class="t" x="1130" y="127"><tspan x="1130">SQLite durable queue</tspan><tspan x="1130" dy="17">一个 planned archive job</tspan></text>
     <rect class="n" x="140" y="315" width="260" height="58"/><text class="t" x="270" y="339" font-weight="700"><tspan x="270">单归档 worker</tspan><tspan x="270" dy="17">durable phase 边界</tspan></text>
     <rect class="n" x="570" y="315" width="260" height="58"/><text class="t" x="700" y="339"><tspan x="700">disk_io_concurrency = 1</tspan><tspan x="700" dy="17">共享 owned permit</tspan></text>
-    <rect class="n" x="1000" y="315" width="260" height="58"/><text class="t" x="1130" y="339"><tspan x="1130">本地 copy 或 rclone</tspan><tspan x="1130" dy="17">Faststart / 校验 / 清理</tspan></text>
+    <rect class="n" x="1000" y="315" width="260" height="58"/><text class="t" x="1130" y="339"><tspan x="1130">本地 copy 或 rclone</tspan><tspan x="1130" dy="17">Faststart / 发布 / 清理</tspan></text>
     <text class="t" x="700" y="404">Codec / duplicate / index 取得同一 permit；不会重叠第二个 HDD 重型 worker。</text>
-    <rect class="n" x="140" y="535" width="260" height="58"/><text class="t" x="270" y="559"><tspan x="270">getUpdates poller</tspan><tspan x="270" dy="17">只使用 try_send</tspan></text>
-    <rect class="n" x="570" y="535" width="260" height="58"/><text class="t" x="700" y="559"><tspan x="700">有界队列（64）</tspan><tspan x="700" dy="17">ACK ≤ 1 秒 / 满时 busy</tspan></text>
-    <rect class="n" x="1000" y="535" width="260" height="58"/><text class="t" x="1130" y="559"><tspan x="1130">Callback executor</tspan><tspan x="1130" dy="17">live identity + CAS 复核</tspan></text>
+    <rect class="n" x="140" y="535" width="260" height="58"/><text class="t" x="270" y="559"><tspan x="270">Polling / private webhook</tspan><tspan x="270" dy="17">规范化 + 持久化插入</tspan></text>
+    <rect class="n" x="570" y="535" width="260" height="58"/><text class="t" x="700" y="559"><tspan x="700">SQLite 队列（≤ 1024）</tspan><tspan x="700" dy="17">插入后才返回 webhook 200</tspan></text>
+    <rect class="n" x="1000" y="535" width="260" height="58"/><text class="t" x="1130" y="559"><tspan x="1130">Single update executor</tspan><tspan x="1130" dy="17">只读重放 / 修改复核</tspan></text>
   </g>
   <path class="e" d="M400 134H570"/><path class="e" d="M830 134H1000"/><path class="e" d="M1130 173V220H270V315"/><path class="e" d="M400 344H570"/><path class="e" d="M830 344H1000"/><path class="e" d="M400 564H570"/><path class="e" d="M830 564H1000"/>
   <text class="c" x="700" y="680">图：保持控制与 Telegram 响应的低 IO 串行边界</text>

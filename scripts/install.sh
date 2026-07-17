@@ -46,6 +46,26 @@ if [ ! -x "$BINARY" ]; then
   exit 1
 fi
 
+NEW_VERSION=$("$BINARY" --version | sed -n '1s/^qb-manager //p')
+printf '%s\n' "$NEW_VERSION" | grep -Eq \
+  '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$' ||
+  die "cannot determine candidate qb-manager semantic version"
+NEW_MAJOR=${NEW_VERSION%%.*}
+if [ -x /usr/local/bin/qb-manager ] && [ ! -L /usr/local/bin/qb-manager ]; then
+  OLD_VERSION=$(/usr/local/bin/qb-manager --version | sed -n '1s/^qb-manager //p')
+  OLD_MAJOR=${OLD_VERSION%%.*}
+  if [ -z "$OLD_VERSION" ] || [ "$OLD_MAJOR" != "$NEW_MAJOR" ]; then
+    die "cross-major upgrade requires scripts/deploy-atomic.sh; install.sh will not migrate or overwrite live state"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet qb-manager.service; then
+    die "stop qb-manager before an in-place same-major install"
+  fi
+fi
+if [ "$NEW_MAJOR" -ge 2 ] && [ -f /var/lib/qb-manager/libraries.yaml ] && \
+  grep -Eq '^catalog_version:[[:space:]]*1([[:space:]]|$)' /var/lib/qb-manager/libraries.yaml; then
+  die "catalog v1 requires the backed-up, quiescent migrate-catalog flow in scripts/deploy-atomic.sh"
+fi
+
 # This script runs as root. Refuse attacker-controlled symlinks before install/chown/chmod can
 # follow them into unrelated system files. Existing regular files remain supported for upgrades.
 for directory in \
@@ -112,9 +132,9 @@ if [ "$state_dir_created" = true ] && \
   echo "created /var/lib/qb-manager/libraries.yaml"
 elif [ ! -e /var/lib/qb-manager/libraries.yaml ] && \
   grep -Eq '^config_version:[[:space:]]*2([[:space:]]|$)' /etc/qb-manager/config.yaml; then
-  echo "kept catalog absent in existing state directory; create it with 'qb lib migrate' or a reviewed 0600 file"
+  echo "kept catalog absent in existing state directory; create a reviewed catalog-v2 0600 file"
 elif [ ! -e /var/lib/qb-manager/libraries.yaml ]; then
-  echo "kept catalog absent for v1 migration; run 'qb lib migrate --dry-run'"
+  echo "kept catalog absent for config-v1 migration; run 'qb lib migrate --dry-run' with the old binary"
 else
   echo "kept existing /var/lib/qb-manager/libraries.yaml"
 fi
@@ -130,6 +150,6 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 echo "installed qb-manager and qb"
-echo "next: configure credentials, paths, and service-user mount permissions"
+echo "next: configure credentials, paths, external archive workspaces, and service-user permissions"
 echo "then: sudo -u qb-manager qb --config /etc/qb-manager/config.yaml doctor"
 echo "the service was not enabled or started automatically"

@@ -9,8 +9,8 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
-The current source is `1.0.0-rc.2`. Stable `v1.0.0` is intentionally blocked until the RC passes
-two maintenance cycles in observe mode and then a continuous 24-hour active soak.
+The current source is `2.0.0-rc.1`. Version 2 makes the archive workspace boundary explicit and
+requires a catalog v1 to v2 migration before an existing installation is started with this binary.
 
 ## System overview
 
@@ -22,7 +22,8 @@ two maintenance cycles in observe mode and then a continuous 24-hour active soak
   normalized at the boundary.
 - The daemon coordinates library routing, archive recovery, media analysis, duplicate checks,
   dead-torrent observation, and Telegram notifications.
-- SQLite WAL stores durable hooks, archive jobs, retries, actions, and notification delivery.
+- SQLite WAL stores durable hooks, archive jobs, phase/file telemetry, retries, Telegram updates,
+  actions, and notification delivery.
 - Local libraries use filesystem transactions. `rclone_mount` libraries use the mount for media
   access and health checks, but use the rclone CLI for indexing and archive writes.
 
@@ -45,12 +46,20 @@ A torrent is eligible for archive only when all of these conditions hold:
 `uploading`, `stalledUP`, `forcedUP`, `queuedUP`, and `checkingUP` are seeding states, not archive
 completion. A Docker download-complete hook does not change that rule.
 
-When archive and optimizations are enabled, the transaction is:
+Before detach, qb-manager freezes the source identity and verifies the selected external workspace.
+After detach, all copying, small-file cleanup, probing, and Faststart work happens below
+`<workspace_root>/<job-id>/payload`; the media library is untouched until final publish:
 
 ```text
-validate → detach from qB (deleteFiles=false) → manifest small-file cleanup
-         → conditional Faststart → stage and verify → commit → verified source cleanup
+validate/freeze source → detach from qB (deleteFiles=false) → copy to external workspace
+  → verify → manifest small-file cleanup → conditional Faststart → verify
+  → publish to media library → verify → identity-bound source/workspace cleanup
 ```
+
+Local publish is a Linux atomic no-replace rename and requires the workspace and library root to be
+on the same filesystem. Rclone archives upload from the local workspace to a separate
+`remote_workspace_root`, verify it, then publish and write the final completion marker. The cloud
+provider's final copy is not claimed to be atomic, so recovery relies on job-bound markers.
 
 Important destructive settings:
 
@@ -87,7 +96,9 @@ qb-manager --config ./config.yaml doctor
 # Strictly read-only: no qB, SQLite, hook, Telegram, or filesystem writes.
 qb-manager --config ./config.yaml run --once --dry-run
 
-qb-manager --config ./config.yaml status
+qb-manager --config ./config.yaml status       # live TUI on a terminal; q/Ctrl+C exits
+qb-manager --config ./config.yaml status --once
+qb-manager --config ./config.yaml status --json
 qb-manager --config ./config.yaml run
 ```
 
@@ -100,6 +111,7 @@ qb optimize /srv/media/incoming --dry-run
 qb jobs list
 qb lib list
 qb set ls
+sudo qb uninstall --dry-run
 ```
 
 Runtime safety switches can be changed without restarting the daemon:
@@ -127,13 +139,16 @@ network or local-state writes.
 
 ## Media-library routing
 
-The v2 `libraries.yaml` catalog is maintained independently from the main config and can be safely
+The catalog-v2 `libraries.yaml` is maintained independently from the main config and can be safely
 managed through the CLI:
 
 ```bash
-qb lib add local local-backup --path /srv/media/backup --name "Local backup"
+qb lib add local local-backup --path /srv/media/backup \
+  --workspace /srv/media/.qb-manager-archive/local-backup --name "Local backup"
 qb lib add rclone cloud-backup --mount /srv/rclone/backup \
-  --remote 'backup:Media' --rclone-config /etc/rclone/rclone.conf --name "Cloud backup"
+  --remote 'backup:Media' --workspace /var/lib/qb-manager/archive/cloud-backup \
+  --remote-workspace 'backup:qb-manager-archive/cloud-backup' \
+  --rclone-config /etc/rclone/rclone.conf --name "Cloud backup"
 qb lib list
 
 # Change the global destination; existing per-torrent assignments survive.
@@ -178,7 +193,8 @@ The default hook access is private. A qB container and non-root manager may inst
 
 ## Telegram and operations
 
-Version 1.0 adds an opt-in HTML control deck. Exactly one private Admin is configured. In groups,
+Version 2 adds `/find [--source all|library|qb]`, `/libraries`, `/library <id>`, and paginated
+`/library <id> contents` to the opt-in HTML control deck. Exactly one private Admin is configured. In groups,
 the bot first verifies with `getChatMember` that the Admin is still present; failures and absent
 Admins are completely silent. Admin grants each member Reader or Proposer access in private chat.
 Every Proposer mutation becomes a durable one-hour proposal and touches qB only after Admin
@@ -191,9 +207,16 @@ allowed user, a separate confirmation card, and final live revalidation. Callbac
 and the notification outbox survive restarts; an interrupted deletion is marked for review rather
 than replayed blindly.
 
+Telegram updates default to outbound long polling. Webhook mode durably stores each normalized
+update before returning HTTP 200, binds only to a private IP listener, validates Telegram's secret
+header, and requires an HTTPS reverse proxy. Polling remains the safe fallback when public TLS is
+not available.
+
 Other operational features include continuous dead-torrent observation, per-library duplicate
-indexes with stale-state reporting, bounded Direct Play checks, idempotent notifications, and
-library-aware `find`, `status`, `doctor`, and `jobs list --json` output.
+indexes with stale-state reporting, bounded Direct Play checks, idempotent notifications, and a
+live `status` dashboard that unifies archive operations, per-file progress, retry/error queues,
+library health, and Telegram transport/queue state. Existing `status --json` meanings, including
+`archive_ready` and `quiescent`, are unchanged; versioned telemetry fields are additive.
 
 ## Documentation
 
@@ -202,7 +225,8 @@ library-aware `find`, `status`, `doctor`, and `jobs list --json` output.
 - [Deployment with systemd and Docker Compose](docs/deployment.md)
 - [Architecture and low-IO performance model](docs/architecture.md)
 - [Recovery and durable jobs](docs/recovery.md)
-- [1.0 release checklist](docs/release-checklist.md)
+- [Safe uninstall and purge boundaries](docs/uninstall.md)
+- [2.0 release checklist](docs/release-checklist.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 
@@ -220,10 +244,11 @@ cargo clippy --all-targets -- -D warnings
 
 For a deployment-specific native build, run `./scripts/build-native.sh`.
 
-The 1.x compatibility promise covers documented CLI behavior, additive `status --json` fields,
-`config_version: 2`, and catalog v1. Rust crate APIs remain internal. `status --json` now appends
-archive phase counts, executing actions, legacy review count, and `quiescent`; deploy only when
-`quiescent` is true. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
+The 2.x compatibility surface covers documented CLI behavior, `config_version: 2`, catalog v2,
+and the existing meanings of `status --json` fields. New status fields are additive. A 1.x upgrade
+must be quiescent, backed up, and migrated with `qb lib migrate-catalog` before SQLite schema v4 is
+opened; use the atomic deployment helper or follow the offline procedure in
+[Deployment](docs/deployment.md). Rust crate APIs remain internal.
 
 ## License
 

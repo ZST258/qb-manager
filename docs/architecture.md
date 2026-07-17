@@ -11,7 +11,7 @@ the Rust library crate is an internal boundary, not a promised stable API.
 [Editable Draw.io source](diagrams/system-architecture.drawio)
 
 Draw.io can open that source directly; both pages remain editable mxGraph XML using built-in
-shapes and Helvetica. Suggested figure title/citation: “qb-manager 1.0 four-layer system
+shapes and Helvetica. Suggested figure title/citation: “qb-manager 2.0 four-layer system
 architecture,” source: this repository's `docs/diagrams/system-architecture.drawio`.
 
 ## Runtime model
@@ -19,16 +19,16 @@ architecture,” source: this repository's `docs/diagrams/system-architecture.dr
 The four layers are interaction, adapters, business workers, and persistence/external systems.
 qBittorrent state enters through Web API incremental sync or the
 optional Docker finished-hook inbox. Library definitions come from `libraries.yaml`; jobs, retries,
-actions, observations, and the notification outbox live in SQLite WAL. Local archives use filesystem
-operations, while cloud archives write directly through the rclone CLI rather than through the FUSE
-mount.
+actions, observations, archive activity/events, normalized Telegram updates, and the notification
+outbox live in SQLite WAL. Every archive transforms an external local workspace. Local libraries
+receive one final filesystem publish; cloud libraries publish through rclone CLI rather than FUSE.
 
 The qB snapshot normally refreshes every 15 seconds and full maintenance normally runs every five
 minutes. A finished hook wakes a light pass, but it is an analysis hint rather than archive
 authorization. The main loop validates candidates and durably enqueues them; a single archive
-worker owns detach through cleanup under the shared disk permit. Telegram `getUpdates`, its
-64-entry callback executor, and outbox delivery are separate tasks. A callback is acknowledged
-within one second of enqueue and never waits behind archive I/O.
+worker owns detach through cleanup under the shared disk permit. Telegram polling or the private
+webhook receiver only normalizes and durably inserts updates; one executor consumes that queue,
+while outbox delivery is a separate task. Archive I/O therefore does not block update reception.
 
 ## Module boundaries
 
@@ -41,9 +41,9 @@ within one second of enqueue and never waits behind archive I/O.
 | `automation` | Fail-closed new-torrent tagging and exact-hash Force Start normalization |
 | `runtime_settings` | Typed hot-setting allow-list, locked atomic overrides, and redacted inspection |
 | `hooks` | Atomic inbox watcher, validation, SQLite import, retry, and quarantine |
-| `state` | SQLite migrations, instance lock, retries, outbox, observations, actions, assignments, and archive jobs |
-| `archive` | Eligibility, route claim, immutable job state, detach, optimization, backend commit, and cleanup |
-| `archive_backend` | rclone staging, claim/completion markers, verification, and bounded subprocess execution |
+| `state` | SQLite migrations, instance lock, archive telemetry, Telegram update queue, retries, outbox, actions, assignments, and jobs |
+| `archive` | Eligibility, source/workspace identity freeze, detach, workspace transforms, publish, and cleanup |
+| `archive_backend` | Local no-replace publish, rclone remote workspace, claim/completion markers, verification, and bounded subprocess execution |
 | `notify` / `telegram_actions` | Localized escaped HTML, transport, authorization, confirmation, and live destructive checks |
 | `telegram_management` / `torrent_control` | Single-Admin group approval, modern control cards, required-tag task commands, and final live revalidation |
 | `codec` / `faststart` | Bounded media probes and optional stream-copy remux |
@@ -59,7 +59,7 @@ durable state separate so each boundary can be documented and tested independent
 
 [Editable Draw.io source](diagrams/library-routing.drawio)
 
-The v2 main configuration points to an independently maintained `libraries.yaml`. CLI writers take
+The v2 main configuration points to an independently maintained catalog-v2 `libraries.yaml`. CLI writers take
 an exclusive catalog lock, validate the complete replacement, and publish it with
 `write + fsync + rename`; runtime reload retains the last valid snapshot after an invalid manual
 replacement. Each entry has a stable ID and either a `local` or `rclone_mount` backend.
@@ -110,24 +110,29 @@ The transaction executes as follows:
 
 1. Resolve the selected library, check enablement/health and destination conflict, capture the exact
    qB file manifest, require at least one kept non-priority-`0` file, and persist `planned`. Conflict
-   policy may fail or choose a suffix; it never merges trees. A canonical regular file directly
-   below the download root gets an exact media-code/source-stem wrapper directory while preserving
-   the media basename; nested files and directory tasks retain normal organizer naming.
-2. Validate the live hash, managed tags, stopped-seeding state, and source path before preflight,
-   perform backend-specific preflight, then repeat the live GET at the last safe point. Atomically
+   policy may fail or choose a suffix; it never merges trees. Bare files, nested files, and
+   directory tasks all get the same exact media-code/source-name-fallback wrapper without a hash
+   suffix, while preserving media basenames. Existing library contents are not renamed.
+2. Validate and freeze the live source identity plus the external workspace/root identities,
+   managed tags, stopped-seeding state, and source path before preflight. Preflight may create and
+   remove an exact workspace probe, but it creates no job payload and never probes the media root.
+   Repeat the live GET at the last safe point. Atomically
    claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached` only after
    an exact follow-up query proves the hash absent.
-3. Delete manifest files below `rules.min_file_size_mb` only after path, type, size, and identity
-   checks; remove empty directories; then run conditional Faststart and record `optimized`.
-4. Capture the optimized layout and cleanup identities durably, require the exact hash to be absent
-   from qB before commit, and execute the fixed local or rclone backend.
+3. Copy the unchanged frozen source into `<workspace_root>/<job-id>/payload` and verify its complete
+   layout. Delete manifest files below `rules.min_file_size_mb` from that copy only; remove empty
+   directories; then run conditional Faststart there, verify it, and record `optimized`.
+4. Persist the optimized layout, require the exact hash to be absent from qB before publish, and
+   execute the fixed local or rclone backend. Until this step the media library has not been written.
 5. After the destination is durably proven, record `committed`, verify it again, repeat the exact
    qB absence check, claim `cleaning`, remove only authorized source entries, and record `completed`.
 
 Archive-time small-file deletion is independent of `skip_small_files.enabled`. That switch controls
 only download-time qB priority-zero filtering. Before detach, a manifest with no file both at or
 above `rules.min_file_size_mb` and non-priority-`0` is rejected with the torrent still in qB; set the
-threshold to `0` if archive cleanup must retain every file. Faststart runs only when `enabled`,
+threshold to `0` if archive cleanup must retain every file. The deletion and Faststart transforms
+run only in the external workspace, never in the download or media-library tree. Faststart runs
+only when `enabled`,
 `on_archive`, and the persisted
 `codec_ok` gate are true and a configured extension needs moov placement, stream mapping, or
 timestamp work (or `only_if_needed: false` forces processing). When codec checking is enabled, only
@@ -141,9 +146,9 @@ keeps its original; the job continues unless `fail_archive_on_error` is true.
 
 The normal first pass performs its final live GET immediately before the detach claim. A 2xx delete
 response is not absence proof: an immediate exact GET must return no matching hash before the job
-becomes `detached` or any archive filesystem mutation begins. A present hash, lookup error, or
-timeout leaves the job `detaching` and preserves the source. Recovery follows the same fail-closed
-rule:
+becomes `detached` or its external job workspace is created. A present hash, lookup error, or
+timeout leaves the job `detaching`, preserves the source, and leaves the media root untouched.
+Recovery follows the same fail-closed rule:
 
 - An interrupted `detaching` job queries qB. Hash present returns it to `planned`; hash absent moves
   it to `detached`. A merely `planned` job with a missing qB entry is never assumed detached.
@@ -162,16 +167,16 @@ without pretending a partially committed transaction completed.
 
 ### Local backend
 
-The job binds the canonical library root, optimized path/length layout, and Unix device/inode
-identities where available. Job-owned claim and internal/final markers prevent an unrelated staging
-or destination tree from being adopted.
+The job binds the canonical library and workspace roots, their mount identities, the frozen source,
+and optimized path/length layout. On Unix, source/root identity includes device, inode,
+nanosecond mtime/ctime, mode, path, and length. The workspace must
+be outside every download/media root and on the same filesystem as the selected local library.
 
-On the same filesystem, the source is renamed into job staging and staging is renamed to the final
-destination. The original source path therefore normally disappears during commit; later source
-cleanup is usually a verified no-op, not a second deletion of a complete source tree. Across
-filesystems, qb-manager checks free space, copies into destination-side staging, syncs and validates
-the tree, then renames staging to the final destination; only after the committed/live-qB gates does
-it remove the still-present manifest-owned source.
+The original source is always copied into a job-owned workspace before transformation. After the
+copy, cleanup, Faststart, and verification finish, Linux `renameat2(RENAME_NOREPLACE)` moves the
+workspace payload directly to the final destination. This is the first and only media-root write;
+an existing destination is never overwritten or merged. Only after the committed/live-qB gates does
+identity-bound cleanup remove the still-present original source and empty workspace job directory.
 
 Local markers include the complete relative path/length and directory layout and bind it to the
 captured cleanup identities. They do not hash media bytes, so same-length corruption is outside the
@@ -181,11 +186,13 @@ proof.
 
 Cloud data is written with rclone CLI directly to the captured remote. The configured mount is used
 only for mount health and media access; search and duplicate indexing also use rclone CLI against
-the library's current configured `remote_root`. The backend uploads to job-unique staging, compares
-source and staging with `rclone check --size-only`, verifies aggregate file count/bytes, creates an
+the library's current configured `remote_root`. The backend uploads the optimized local workspace
+to a job-unique tree below the non-overlapping `remote_workspace_root`, compares workspace and
+staging with `rclone check --size-only`, verifies aggregate file count/bytes, creates an
 immutable final claim, copies staging to the final remote path, verifies staging/final (and the
-source again when available), then writes the completion marker last. Staging cleanup after commit
-is best effort.
+local workspace again when available), then writes the completion marker last. The provider's
+remote-to-remote final copy is not assumed atomic; claim/completion markers distinguish partial
+publish from commit. Remote and local workspace cleanup after commit is best effort.
 
 The verification strength changes when recovery evidence has disappeared:
 
@@ -217,15 +224,15 @@ Within one rclone transaction, the library's `transfers`, `checkers`, and `multi
 control rclone, with defaults `1`, `2`, and `1`. Thus the default favors predictable rotational-disk
 load over throughput.
 
-A long rclone or cross-filesystem transaction delays later archives and other work requiring the
+A long rclone or workspace-copy transaction delays later archives and other work requiring the
 shared disk permit, but qB snapshot refreshes, filtered hook import, dead checks, Telegram polling,
-callback execution, and durable outbox delivery continue. Shutdown stops accepting callbacks and
-lets workers exit at a durable phase boundary.
+Telegram update reception/execution, and durable outbox delivery continue. Shutdown stops the
+receivers and lets workers exit at a durable phase boundary.
 
 Additional low-IO bounds include incremental qB sync with full-refresh fallback, targeted library
 code lookup in SQLite batches of 128, one state-file save per pass, background codec probes that
 retain only 64 diagnostics, disk/probe semaphores, ffprobe/remux deadlines,
-bounded rclone stdout/stderr capture, and destination-side staged cross-filesystem copy with 1 MiB
+bounded rclone stdout/stderr capture, and frozen-source-to-workspace copy with 1 MiB
 buffers and `fsync`.
 
 For a 2-vCPU/6-GiB rotational-disk server, keep `disk_io_concurrency`, `probe_concurrency`, and
@@ -275,6 +282,7 @@ required tags, path identity, and unfinished archive ownership.
   partial destinations fail closed and are never merged.
 - No destructive callback directly calls `remove_dir_all`.
 - Source cleanup assumes no adversarial actor races path replacement after the final checks. Normal
-  concurrent changes are rejected using type, length, path, and device/inode checks where
-  available, but the final metadata-check-to-unlink window is not a security boundary against a
+  concurrent changes are rejected using type, length, path, device/inode, nanosecond mtime/ctime,
+  and mode checks where available. Copied/published modes have special bits removed, but the final
+  metadata-check-to-unlink window is not a security boundary against a
   hostile rename.

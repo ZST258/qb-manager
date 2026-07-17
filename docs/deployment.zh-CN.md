@@ -42,9 +42,10 @@ sudo apt-get install rclone
 ```
 
 安装器会创建受限服务用户，安装 `qb-manager` 和 `qb` 软链接，在主配置不存在时创建模板，
-仅在状态目录也是本次新建时创建初始 catalog，并安装 unit。它不会自动启动服务。升级时
-会保留现有状态目录/catalog 的所有权与权限；如果安装目标是符号链接或非普通文件，则会
-拒绝以 root 身份跟随或覆盖。
+仅在状态目录也是本次新建时创建初始 catalog，并安装 unit。它不会自动启动服务。同一
+major 升级时会保留现有状态目录/catalog 的所有权与权限；如果安装目标是符号链接或非普通文件，
+则会拒绝以 root 身份跟随或覆盖。`install.sh` 明确拒绝跨 major/状态迁移；1.x 到 2.x
+必须使用下文原子脚本。
 
 ### 准备凭据
 
@@ -65,10 +66,13 @@ sudo chmod 0640 /etc/qb-manager/config.yaml
 
 Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为轮换。
 
-只授予服务用户对下载、归档、状态和审计路径所需的遍历及读写权限。对 qB 共享目录，
-通常使用组权限或 ACL 比修改所有权更合适：
+验证前先创建外部 workspace；它们不能与任何下载或媒体库根重叠。本地库 workspace
+必须与媒体库在同一文件系统；rclone 本地 workspace 可使用私有状态存储。只授予服务用户必需权限：
 
 ```bash
+sudo install -d -m 0700 -o qb-manager -g qb-manager \
+  /srv/media/.qb-manager-archive/local-main \
+  /var/lib/qb-manager/archive/cloud-main
 sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/qbittorrent/downloads
 sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/media/local
 ```
@@ -97,7 +101,7 @@ libraries:
 全局目标；云挂载由宿主机维护，写入使用 rclone CLI 凭据：
 
 ```yaml
-catalog_version: 1
+catalog_version: 2
 revision: 1
 assignment_epoch: 0
 active_library: local-main
@@ -106,6 +110,7 @@ libraries:
     name: 本地媒体库
     kind: local
     root: /srv/media/local
+    workspace_root: /srv/media/.qb-manager-archive/local-main
     enabled: true
     archive_enabled: true
     index_interval_secs: 1800
@@ -114,6 +119,8 @@ libraries:
     kind: rclone_mount
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
+    workspace_root: /var/lib/qb-manager/archive/cloud-main
+    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/qb-manager/credentials/rclone.conf
     rclone_binary: /usr/bin/rclone
     # 下文检查全部通过前，不让新云库参与路由和索引。
@@ -147,9 +154,44 @@ sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-mai
 ```
 
 `lib check <id>` 可以检查指定的禁用条目。只有 `archive_enabled` 为 true 时，
-`--write-test` 才会创建并删除探针；在探针成功前保持 `enabled: false`，可防止守护进程
+`--write-test` 才会创建并删除探针。本地探针只在 `workspace_root`，远端探针只在
+`remote_workspace_root`，绝不进入媒体树。在探针成功前保持 `enabled: false`，可防止守护进程
 选中该媒体库。启用媒体库不会自动把它设成全局目标。在考虑 `qb lib use cloud-main` 或
 `qb lib use cloud-main --all` 前，先用一个小任务做单独 canary 归档。
+
+Telegram 默认使用 polling，不需入站 listener。主机没有公网 HTTPS 域名和证书时应保持
+polling。Webhook 模式必须私有绑定并置于 TLS 反向代理之后，禁止直接暴露 8090 端口：
+
+```yaml
+notifications:
+  enabled: true
+  telegram:
+    update_mode: webhook
+    webhook:
+      public_url: https://qb.example.net/telegram/webhook
+      listen_addr: 127.0.0.1:8090
+      secret_token_file: /etc/qb-manager/credentials/telegram-webhook-secret
+```
+
+secret 文件必须包含 32-256 个 ASCII 字母、数字、`_` 或 `-`，所有权/权限规则与 bot token
+相同。TLS 虚拟主机中最小 nginx location 示例：
+
+```nginx
+location = /telegram/webhook {
+    proxy_pass http://127.0.0.1:8090/telegram/webhook;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+}
+```
+
+必须保留 Telegram `X-Telegram-Bot-Api-Secret-Token` header（nginx 默认保留）。接收端先持久化
+规范化 update 再返回 HTTP 200；SQLite/队列无法保证持久化时返回 503。`qb status` 会显示
+注册、远端 pending 和本地队列深度。从 webhook 降级到 polling 时，不能把 transport 所有权
+切换留给下次启动处理：先在当前 webhook daemon 仍健康时调用 Telegram `deleteWebhook`，设置
+`drop_pending_updates=false`；确认 `getWebhookInfo.url` 为空后，才修改
+`update_mode: polling`，且只重启 qb-manager。Bot token 不得进入 shell history 或进程参数；
+应使用直接读取凭据文件的认证管理客户端。
 
 把钩子挂载进 qB 容器，例如：
 
@@ -190,8 +232,9 @@ codec/index worker 共享同一磁盘许可，Telegram executor 使用独立有�
 rclone phase 会延迟后续磁盘工作，但不会阻塞 qB 同步、hook 导入或 callback ACK。停机时
 worker 会完成当前 phase，且不再开始下一 phase。提高信号量不会创建跨 torrent 并行归档。
 
-rclone 事务会先把完整载荷上传到 `remote_root/.qb-manager-staging/`，再复制到已认领的
-最终路径。最终化期间应预留接近两倍载荷大小的远端空间，此外本地源仍会保留。只有最终
+rclone 事务会先在外部本地 workspace 中复制并变换源，把完整载荷上传到
+`remote_workspace_root`，再复制到 `remote_root` 下已认领的最终路径。最终化期间应预留接近
+两倍载荷大小的远端空间，此外本地源仍会保留。只有最终
 claim、载荷校验和 completion marker 全部成功后才会清除暂存，而且该清除是 best-effort；
 失败时隐藏的重复副本会一直存在，直到运维人员验证并删除。该临时双份空间要求不包含
 rclone 服务商自身的计费方式和版本历史开销。
@@ -251,7 +294,7 @@ Compose 文件中的 RC tag 只是复核默认值。生产必须先验证 Releas
 `deploy/.env` 固定不可变镜像引用；不得部署浮动 tag：
 
 ```dotenv
-QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:1.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.0@sha256:VERIFIED_MANIFEST_DIGEST
 ```
 
 管理器容器内使用与挂载一致的路径：
@@ -285,13 +328,18 @@ hooks:
 active_library: local-main
 # 保留示例中的 catalog_version、revision、assignment_epoch 和 `libraries:`。
 # local-main root: /media/local
+# local-main workspace_root: /media/.qb-manager-archive/local-main
 # cloud-main mount_path: /media/cloud
 # cloud-main remote_root: cloud:Media
+# cloud-main workspace_root: 使用 /media/cloud 之外的私有可写 bind
+# cloud-main remote_workspace_root: cloud:qb-manager-archive/cloud-main
 # cloud-main rclone_config: /run/credentials/rclone.conf
 # 挂载、配置和写入检查通过前，保持 cloud-main enabled/archive_enabled 为 false。
 ```
 
-Compose 示例将 `/srv/media/local` 读写挂载；将宿主机 `/srv/rclone/cloud` 以只读和
+Compose 示例把公共 `/srv/media` 文件系统读写挂载到 `/media`，避免本地 workspace 到最终目标的
+rename 跨越两个 bind-mount ID；该父路径下只应放预期媒体库和 workspace。它将宿主机
+`/srv/rclone/cloud` 以只读和
 `rslave` 传播导入；凭据目录也只读。它不会授予 `/dev/fuse`、`CAP_SYS_ADMIN` 或 mount
 权限。先启动并验证宿主机 rclone mount；使用 `findmnt -o TARGET,FSTYPE,PROPAGATION
 /srv/rclone/cloud` 确认它是 `fuse.rclone`，重新挂载后仍对容器可见。如果宿主机父挂载是
@@ -325,7 +373,7 @@ docker compose run --rm qb-manager --config /etc/qb-manager/config.yaml lib refr
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml doctor
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml run --once --dry-run
-sudo -u qb-manager qb --config /etc/qb-manager/config.yaml status
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml status --once
 ```
 
 Compose：
@@ -380,36 +428,72 @@ findmnt -o TARGET,SOURCE,FSTYPE,MAJ:MIN /srv/rclone/cloud
 commit 与 ELF target；可用 `gh` 验证证明：
 
 ```bash
-sha256sum -c qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
-gh attestation verify qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz \
+sha256sum -c qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
   --repo OWNER/qb-manager
 ```
 
-首次非 root 迁移应先切 observe，再只停止 qb-manager：checkpoint 并备份 SQLite；state、
-log、runtime 路径使用 `qb-manager:qb-manager` `0700`；配置/凭据使用 `root:qb-manager`
-`0640`；共享 hook 使用 `2770`；把专用只读 rclone 配置复制到 `/root` 外并原子更新 catalog；
-删除 root 用户 unit override。发布 unit 保持原存储挂载以支持原子 rename，并启用
-`ProtectHome`、`PrivateDevices`、`ProtectProc` 和 `ProcSubset` 加固。
+1.x 到 2.x 首先要求旧二进制报告 observe 且 `quiescent=true`。只停止 qb-manager，对 SQLite
+checkpoint/integrity-check，并备份数据库、config、catalog、runtime settings、unit、链接和权限。
+创建空外部本地 workspace。以 `qb-manager` 用户 dry-run 后实际执行 `qb lib migrate-catalog`：
+每个允许归档的库提供本地 workspace，每个允许归档的 rclone 库提供不重叠 remote workspace。
+无法创建安全 workspace 的只浏览/索引 remote 使用 `--disable-archive`。只有 catalog v2 已持久化后，
+2.x 才能打开 SQLite 并把 schema v3 迁移到 v4。仍保持离线，以服务用户运行 `jobs list --json`、
+doctor、`lib check`、严格 dry-run 和单次 JSON status。root 只用于目录、备份、链接和 systemd；
+以 root 运行加载配置的命令可能触发凭据所有权校验失败。
 
-通用原子脚本会验证、暂存并 fsync 制品，切换 observe、要求 quiescent，只停止
-qb-manager，检查/备份 SQLite、配置、catalog、unit 和链接元数据，原子切换
-`/opt/qb-manager/current`，以服务账号启动，并在失败时切回旧链接：
+原子脚本会强制上述顺序。Workspace 映射使用空白分隔的 `ID=VALUE` 环境值（值不能含空白
+或 glob 字符）；脚本会以 `qb-manager:qb-manager 0700` 创建映射的本地 workspace。任何迁移后失败
+都会恢复迁移前 config/catalog/runtime settings/数据库，删除新 WAL/SHM 并验证完整性；此后才
+允许重启 1.x：
 
 ```bash
 sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
-  ./scripts/deploy-atomic.sh 1.0.0-rc.2 COMMIT_SHA_12 \
-  qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+  QB_MANAGER_CATALOG_WORKSPACES='local-main=/srv/media/.qb-manager-archive/local-main cloud-main=/var/lib/qb-manager/archive/cloud-main' \
+  QB_MANAGER_CATALOG_REMOTE_WORKSPACES='cloud-main=cloud:qb-manager-archive/cloud-main' \
+  ./scripts/deploy-atomic.sh 2.0.0-rc.1 COMMIT_SHA_12 \
+  qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
 ```
 
-脚本默认等待两个 300 秒 observe 维护周期。通过后切 active，开始连续 24 小时 RC soak；
-任何代码/配置变化或 qb-manager 异常重启都重新计时。验收要求：空闲五分钟平均 CPU `<1%`
+对只浏览/索引 remote，省略它的 workspace 映射，并例如设置
+`QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`。使用 `QB_MANAGER_STATE_DB` 和
+`QB_MANAGER_CATALOG_FILE` 时，必须与所选配置中的路径完全一致。绝不能让旧二进制面对 catalog v2
+或 schema v4 启动。迁移前 runtime-settings 备份有意在切换 observe 后创建，因此自动恢复的旧服务
+仍保持 observe。
+
+备份持久化后、任何 catalog/数据库变更前，脚本会原子安装
+`/etc/systemd/system/qb-manager.service.d/99-qb-manager-deployment-inhibit.conf`。其持久
+`ConditionPathExists=/etc/qb-manager/.deployment-service-start-allowed` 条件会在仍为 v1/v3
+时实测：allow 文件不存在时，重启、`Restart=`、依赖激活或人工 start 都不能启动任一版本。
+只有 `current` 已指向候选版本，且下述 ingress marker 已由该精确二进制验证后，才创建
+`root:root 0600` allow 文件。
+
+候选 daemon 首次启动前，脚本还会创建持久、root 所有的
+`/etc/qb-manager/.deployment-ingress-gate.yaml` marker，并要求 staged binary 报告
+`deployment_ingress_gated: true`。Gated 进程在整个生命周期内只能处于 observe；它可以刷新只读
+qB snapshot，但不会创建、监控、导入或删除 hook inbox，不会 claim codec/duplicate 旧队列，
+不会启动 Telegram polling 或 webhook 接收、确认 callback、执行 update queue，也不会发送
+startup/menu/poll 通知或 flush notification outbox。Marker 位于 root 所有且不可写目录并能跨主机
+重启保留，所以 candidate validation 窗口保持 fail-closed。`qb status --json` 和 daemon journal
+会显示 release/commit、gate 与 transport 状态。Start inhibitor 保护离线迁移阶段，ingress marker
+保护运行中的候选版本。
+
+脚本默认等待两个 300 秒 gated observe 周期。所有可回滚检查与 deployment manifest 持久化后，
+它先删除并 fsync allow 文件，再只停止 qb-manager、删除 ingress marker，越过明确的“禁止数据库
+回滚”commit 边界，然后删除精确 inhibitor 并启动全新 ungated 进程。边界前任何失败都先关闭
+allow 条件并停止候选版本，按 v1/v3 数据→旧 links 的顺序恢复，随后删除 ingress marker 与精确
+inhibitor、daemon-reload，并确认旧服务 active；边界后失败则停止 qb-manager 并保留
+current/schema-v4，因为恢复旧数据库可能丢失已确认 ingress，明确禁止自动回滚。
+
+上述周期通过后仍保持 RC 为 observe，再手工切 active，开始连续 24 小时 soak；任何代码/配置变化
+或 qb-manager 异常重启都重新计时。验收要求：空闲五分钟平均 CPU `<1%`
 （目标 `<0.5%`）、空闲 RSS `<32 MiB`、24 小时峰值 `<128 MiB`、callback ACK `<1s`、无
 未解决 job，且依赖基线不变。observe 失败时可在启动旧链接前恢复保存的 config/hook/unit
 及 SQLite；active 已创建新归档 job 后禁止盲目恢复数据库，必须按[恢复文档](recovery.zh-CN.md)
 检查 durable phase。
 
 成功后只删除 deployment manifest 记录的上传、临时和失败 release。正式版、RC 和一份
-root-only 备份保留七天；七天无异常后再删除旧 pre-1.0、RC、旧备份和临时 ACL 清单。
-绝不清理 Docker、媒体、rclone staging、凭据、挂载或无关日志。
+root-only 备份保留七天；七天无异常后再删除被取代 release、RC、旧备份和临时 ACL 清单。
+绝不清理 Docker、媒体、归档 workspace、凭据、挂载或无关日志。
 
 处理进行中的暂存路径前，请先阅读[恢复文档](recovery.zh-CN.md)。

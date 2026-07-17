@@ -156,7 +156,7 @@ qb set reset safety.auto_tag_new_torrents
 独立 catalog 让 CLI 路由修改可以加锁并原子替换，而无需让主配置变为可写：
 
 ```yaml
-catalog_version: 1
+catalog_version: 2
 revision: 1
 assignment_epoch: 0
 active_library: local-main
@@ -166,6 +166,7 @@ libraries:
     name: 本地媒体库
     kind: local
     root: /srv/media/local
+    workspace_root: /srv/media/.qb-manager-archive/local-main
     enabled: true
     archive_enabled: true
     index_interval_secs: 1800
@@ -175,6 +176,8 @@ libraries:
     kind: rclone_mount
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
+    workspace_root: /var/lib/qb-manager/archive/cloud-main
+    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     enabled: false
@@ -186,9 +189,13 @@ libraries:
 ```
 
 媒体库 ID 是稳定的小写 slug。每个根必须是非根绝对路径；不能与 `download_dir` 或其它
-媒体库重叠。`enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。活动库必须
-同时启用两项。每次 CLI 修改都会递增 `revision`；`use --all` 还会递增
-`assignment_epoch`。
+媒体库重叠。每个允许归档的条目还必须配置已存在、canonical 的本地 `workspace_root`，
+且它位于所有下载/媒体库根和其它 workspace 之外。本地库的 workspace 必须与 `root`
+在同一文件系统，因为最终发布使用原子、不覆盖 rename。允许归档的 rclone 条目还需
+配置同一命名 remote 上、与 `remote_root` 不重叠的 `remote_workspace_root`。
+`enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。只用于浏览/索引的
+条目可以设为 `archive_enabled: false` 并省略两个 workspace。活动库必须同时启用两项。
+每次 CLI 修改都会递增 `revision`；`use --all` 还会递增 `assignment_epoch`。
 
 示例云库默认禁用。先让挂载和凭据可用，再明确启用两种角色：
 
@@ -209,10 +216,12 @@ qb lib enable cloud-main
 ```bash
 qb lib list [--json]
 qb lib show <id> [--json]
-qb lib add local <id> --path <绝对路径> [--name <名称>] [--use]
+qb lib add local <id> --path <绝对路径> --workspace <绝对路径> [--name <名称>] [--use]
 qb lib add rclone <id> --mount <绝对路径> --remote <remote:path> \
+  --workspace <绝对路径> --remote-workspace <remote:path> \
   --rclone-config <rclone.conf> [--binary /usr/bin/rclone] [--name <名称>] [--use]
-qb lib edit <id> [--name <名称>] [--path <路径>] [--remote <remote:path>] \
+qb lib edit <id> [--name <名称>] [--path <路径>] [--workspace <路径>] \
+  [--remote <remote:path>] [--remote-workspace <remote:path>] \
   [--rclone-config <文件>] [--binary <路径>] [--transfers <数量>] \
   [--checkers <数量>] [--multi-thread-streams <数量>] [--index-interval-secs <秒>] \
   [--archive-enabled true|false]
@@ -226,7 +235,16 @@ qb lib assignments [--json]
 qb lib check [<id>] [--write-test] [--json]
 qb lib refresh [<id>]
 qb lib migrate [--dry-run]
+qb lib migrate-catalog [--dry-run] --workspace <id=/绝对路径>... \
+  [--remote-workspace <id=remote:path>...] [--disable-archive <id>...]
 ```
+
+`qb lib migrate` 仍用于把旧 `config_version: 1` 单文件配置转为 v2。独立的
+`migrate-catalog` 是 1.x 升级到 2.x 的必需 catalog 迁移：每个允许归档的库都需一条
+workspace 映射，每个允许归档的 rclone 库还需 remote workspace。无法提供安全、不重叠
+workspace 时，用 `--disable-archive` 保留该库的浏览/索引能力。迁移要求 SQLite quiescent、
+没有待复核旧 journal，真实写入时 daemon 必须停止。`--dry-run` 会输出完整 catalog v2
+且无副作用；真实迁移会创建 `libraries.yaml.v1.bak` 并原子替换 catalog。
 
 `disable` 和 `delete` 会拒绝活动库、有生效单任务指定的库，以及有未结束归档 job 的库。
 未结束 job 指向某个库时，也不能修改本地根或 rclone `mount_path`（`--path`）、
@@ -331,7 +349,7 @@ runtime:
 - `remux_concurrency` 限制当前这一个 Faststart 目录树内并行处理的文件数。
 
 主循环只执行快照刷新、校验、manifest 捕获和 durable enqueue。后台单归档 worker 负责
-detach、Faststart、提交、验证和源清理，并在停机时停在 durable phase 边界。编码探测和
+detach、workspace 复制、Faststart、发布、验证和源清理，并在停机时停在 durable phase 边界。编码探测和
 到期索引任务也不占用同步循环；失败 job 保留 durable phase 等待重试。提高
 `disk_io_concurrency` **不会**创建跨 torrent worker；ready job 始终使用 `LIMIT 1`。
 
@@ -340,7 +358,8 @@ detach、Faststart、提交、验证和源清理，并在停机时停在 durable
 `1`，rclone 使用下文的 `1/2/1`。
 
 较长的跨文件系统或云事务会推迟后续归档及共享 permit 的 probe/index 工作，但不会阻塞 qB
-同步或 Telegram callback。Telegram update polling、有界 executor 和持久化 outbox 独立运行。每条 rclone 子进程有 24 小时
+同步或 Telegram update。Polling/私有 webhook 接收、持久化 update 队列与单 executor、通知 outbox
+独立运行。每条 rclone 子进程有 24 小时
 截止时间，但一个事务会调用多条命令并可重试，因此这不是整个任务的 24 小时上限。新
 持久化工作使用 SQLite；`job_dir` 仅用于兼容导入。状态数据库会强制单运行实例。
 
@@ -362,31 +381,33 @@ rules:
   code_strip_patterns: []
 ```
 
-`original_name` 适用于通用场景；`media_code` 会在应用可选的 `code_strip_patterns` 正则后
-使用内置编号提取器。`fail` 拒绝已有目标；`suffix` 选择新的带编号目录。两种模式都不会
-覆盖或合并已有媒体。`rules.video_exts` 控制媒体发现；扩展名会规范化为带点的小写形式。
+`original_name` 与 `media_code` 仍供旧 organizer 路径使用。新归档任务对下载根单文件、嵌套
+文件和目录型 torrent 统一采用同一目标目录规则：应用可选的 `code_strip_patterns` 后，先从
+源 basename、再从 torrent 名提取规范化番号，例如纯 `LULU-277`，且不追加 torrent hash。
+无法提取时使用既有的确定性源名称回退；包装目录内的媒体文件名保持不变。此规则只作用于
+新规划任务，不会重命名媒体库中已有内容。
 
-canonical 后的普通文件如果父目录恰好是 `paths.download_dir`，就没有任务专属的外层目录，
-因此归档规划总会创建一个。目录名优先从源文件 basename（再从 torrent 名）提取规范化编号，
-例如纯 `LULU-277`，不追加 torrent hash；无法提取时使用源文件 stem。目录内保留原媒体文件名。
-已经位于其它目录下的文件以及目录型 torrent 继续遵循 `organizer.strategy`；包装目录冲突仍
-使用配置的 `fail` 或 `suffix` 策略。
+`fail` 拒绝已有目标；`suffix` 选择新的带编号目录。两种模式都不会覆盖或合并已有媒体。
+`rules.video_exts` 控制媒体发现；扩展名会规范化为带点的小写形式。
 
 实际事务如下：
 
 ```text
 捕获不可变 qB 文件清单
+  -> 冻结源与 workspace 身份
   -> 认领 detaching 路由
   -> qB deleteFiles=false
-  -> 基于清单的小文件清理
-  -> 条件式 Faststart
-  -> 本地/rclone 提交与验证
+  -> 把未变更的源复制到 <workspace_root>/<job-id>/payload
+  -> 验证复制，并且只在其中按清单清理小文件
+  -> 只在其中执行条件式 Faststart，持久化优化后布局
+  -> 本地原子不覆盖发布，或 rclone remote-workspace 发布；验证
   -> 确认同一哈希仍不在 qB 中
-  -> 由清单授权的源清理
+  -> 由清单/身份授权的原源与 workspace 清理
 ```
 
-成功收到 delete 响应前，任何 qB 查询失败都会让 torrent 保持 attached，且不执行归档文件
-系统修改。收到响应后，首次处理会直接进入清理和 Faststart，中间不再额外 GET。恢复的
+成功收到 delete 响应前，任何 qB 查询失败都会让 torrent 保持 attached。预检可创建并立即删除
+精确 workspace probe，但不会创建 job workspace，也不写入媒体库。detach 后，清理和 Faststart
+只对已验证的 workspace 副本执行；在目标提交前，原下载树保持字节不变。恢复的
 `detached` 及之后阶段必须在下一受保护阶段前证明准确哈希不存在；哈希存在或查询失败都会
 保留持久化阶段和当前 job 自有载荷/证据，受阻的 `cleaning` job 还会退回 `committed`。
 
@@ -400,22 +421,24 @@ canonical 后的普通文件如果父目录恰好是 `paths.download_dir`，就�
 
 1. `skip_small_files.enabled: true` 时，符合条件的未完成下载会把小于阈值的清单文件设为
    qB priority `0`。这是下载期 qB 设置，不会删除文件系统路径。
-2. 每次 active 归档都会在 qB detach 后删除捕获清单中小于阈值的文件，无论
-   `skip_small_files.enabled` 是 true 还是 false。这里**没有独立的归档清理开关**。
+2. 每次 active 归档都会在 qB detach 后从外部 workspace 副本中删除捕获清单中小于
+   阈值的文件，无论 `skip_small_files.enabled` 是 true 还是 false。该变换不使用原下载树
+   或媒体库树。这里**没有独立的归档清理开关**。
 
 首次规划新 job 时，系统会在持久化前要求 qB 清单至少包含一个大小不低于阈值、且优先级不为
 `0` 的文件；否则会拒绝归档，并把 torrent 留在 qB。
 
 清理时，不安全的清单相对路径、负数 size 或缺失路径会跳过，不删除该条目。若现存目标是
 符号链接/特殊文件、大小不符、逃出已验证根，或在两次检查之间身份发生变化，job 会中止并
-停在持久化 `detached` 阶段。随后会移除空目录。这条规则通常会删除字幕、NFO、图片和
+停在持久化 `detached` 阶段。Unix 冻结身份包含 device/inode、纳秒 mtime/ctime、mode、路径和长度；
+复制完成后会再次校验，复制/发布 mode 会清除特殊位。随后会移除空目录。这条规则通常会删除字幕、NFO、图片和
 sample，不只是垃圾文件。如果归档时必须保留所有小文件，请设置
 `rules.min_file_size_mb: 0`。
 
 任何 job 仍处于优化前的 `planned`、`detaching` 或 `detached` 时，都不要修改
 `rules.min_file_size_mb` 或 `faststart.*`。恢复 job 会读取当前进程的设置，但最初 qB 清单和
 创建时捕获的 `codec_ok` 已持久化，路由重规划也不会刷新它们。规划后调高阈值可能绕过最初
-的非空载荷预检，在 detach 后删空全部文件，使 job 无法优化或提交。
+的非空载荷预检，删空 workspace 副本，使 job 无法优化或发布；冻结原源仍保留供人工恢复。
 
 ### 编码门与 Faststart 行为
 
@@ -443,8 +466,9 @@ true。不兼容、无媒体或探测失败不会阻止归档本身，但会跳�
 该持久化门禁。`jellyfin_edge` 会提供经过测试的 codec/container 和 Faststart 扩展名列表，
 但不会自动开启任何功能。
 
-Faststart 在 detach 和小文件清理后执行。它使用流复制（`-c copy`），写入同目录临时
-文件，验证后原子替换原文件；绝不会修改正在做种的文件。只有配置扩展名属于候选。
+Faststart 在 detach 和小文件清理后执行，且只在外部 workspace payload 中运行。它使用
+流复制（`-c copy`），写入同目录临时文件，验证后原子替换 workspace 文件；绝不会修改
+正在做种的文件或已在媒体库可见的文件。只有配置扩展名属于候选。
 
 `only_if_needed: true` 只控制“`moov` 是否已经位于文件头”的判定；它**不代表**文件头
 已有 `moov` 时一定完全跳过。轨道映射或非零时间戳仍可能触发 remux。
@@ -469,9 +493,11 @@ active 部署前用代表性媒体测试。
 不会绕过 torrent 级串行。因此多文件云任务在 `transfers: 1` 下每次只上传一个文件，最多
 两个元数据检查可以重叠，单个大文件只使用一个流。
 
-云提交会先把优化后的源上传到任务唯一隐藏暂存树并验证，在空最终路径建立任务绑定的
-claim，将暂存内容 remote-to-remote 复制到最终位置，验证最终内容，最后才写 completion
-marker。最终复制期间，暂存和最终位置在远端可能占用接近**两整份载荷**，同时本地源仍会
+云提交会先把优化后的本地 workspace payload 上传到配置的 `remote_workspace_root`
+下任务唯一树并验证，在 `remote_root` 下的空最终路径建立任务绑定 claim，将暂存内容
+remote-to-remote 复制到最终位置，验证最终内容，最后才写 completion marker。远端 workspace
+必须使用同一命名 remote，且不能包含、等于或被包含于最终媒资根。最终复制期间，暂存和
+最终位置在远端可能占用接近**两整份载荷**，同时本地源仍会
 保留；远端配额必须按这个峰值规划。提交后的暂存 purge 属于 best effort；清理失败时，
 隐藏副本会一直保留，直到管理员删除日志报告的任务自有路径。
 
@@ -554,9 +580,16 @@ skip_small_files:
 可用 `qb lib refresh [<id>]`、`qb find ... --source library` 和 `qb status [--json]` 检查；
 `qb lib check` 执行实时健康检查。
 
-`status --json` 保留已有字段，只追加 `jobs.archive_phases`、`jobs.executing_actions`、
-`jobs.legacy_needs_attention` 和顶层 `quiescent`。只有 hook/archive/executing action/legacy
-review 计数全部为零时 quiescent 才为 true；原子部署遇到 false 必须中止。
+交互终端中，`qb status` 是每秒刷新的自适应彩色仪表盘，直到按 `q`、`Q` 或 Ctrl+C。
+可用 `--interval 1..60` 调整周期，或用 `--once` 只显示一次。JSON 和非 TTY 始终只执行一次；
+全局 `--color auto|always|never` 遵循 TTY、`NO_COLOR` 和 `TERM=dumb`。刷新失败时保留上一份
+快照并标记 stale。
+
+`status --json` 保留所有已有字段与含义，包括 `archive_ready` 和 `quiescent`。2.0 只追加
+`status_version`、`generated_at`、`archive_pipeline`、`issues` 与 Telegram 传输/队列详情。归档
+pipeline 会把持久化阶段与当前操作、文件、字节/文件进度、最近事件、等待原因、重试和
+最后错误整合。只有 hook/archive/executing action/legacy review 计数全部为零时 quiescent 才为
+true；原子部署遇到 false 必须中止。
 
 ## 死种
 
@@ -582,7 +615,7 @@ passkey。Unix 新文件权限为 `0600`，但备份、保留策略和日志轮�
 
 ### Telegram 管理与群组审批
 
-`notifications.telegram.management.enabled` 用于开启 1.x 控制舱。只配置一个正数
+`notifications.telegram.management.enabled` 用于开启 2.x 控制舱。只配置一个正数
 `admin_user_id`；未填写时可用正数私人 `chat_id` 兼容迁移。群组 update 必须先由 Telegram
 确认 Admin 当前仍在群里，否则失败关闭并完全静默。Admin 在私聊中按 `(群组, 用户)` 授予
 Reader 或建议者；Reader 只读，建议者的每项修改都是固定 3600 秒过期的持久提案。删除数据
@@ -598,6 +631,11 @@ notifications:
     allowed_user_ids: []
     message_thread_id: 123   # 可选 forum topic
     notify_startup: false
+    update_mode: polling     # polling | webhook
+    webhook:
+      public_url: ""         # https://qb.example.net/telegram/webhook
+      listen_addr: "127.0.0.1:8090"
+      secret_token_file: "" # 经权限校验的 secret，不允许 inline
   events:
     dead_torrent: true
     archive_error: true
@@ -615,9 +653,20 @@ Telegram 数字用户 ID，而不是用户名。`telegram_confirm` 要求通知�
 同时启用。所有外发消息都明确使用 Telegram HTML parse mode，并转义动态值；
 `message_thread_id` 可指定 forum topic。
 
-任务列表每页固定六项，并按错误、下载、做种、停止生命周期排序；HTML 不超过 3900
-字符，callback data 不超过 64 字节。poller 会在接收 callback 后一秒内确认，独立有界
-executor 再编辑原卡片显示结果；队列满时明确返回“繁忙，请重试”。
+机器人支持 `/find [--source all|library|qb] <query>`、`/libraries`、`/library <id>` 和
+`/library <id> contents`。媒体库内容和任务列表每页六项；缓存内容会显示 stale/offline，
+不会把刷新失败伪装成空库。Telegram qB 搜索只返回受管 torrent。除了私聊 Admin，路径和
+remote 名都会脱敏。分页 session 十分钟后过期，并绑定原 chat 和 user。
+
+Polling 是默认模式，只需出站 HTTPS。启动时会删除旧 webhook，并在执行前把规范化 update
+与新 offset 原子持久化。Webhook 模式要求带非根路径的 HTTPS `public_url`、私有 IP
+`listen_addr` 和权限合格文件中 32-256 字节的字母/数字/`_`/`-` secret。必须把 listener
+置于 TLS 反向代理之后，禁止直接暴露。接收端校验 `X-Telegram-Bot-Api-Secret-Token`，
+先持久化 update 再返回 HTTP 200，队列/数据库失败时返回 503，并在 `qb status` 显示
+注册/远端 pending 健康。没有公网 TLS 端点时保持 polling。
+
+Callback data 不超过 64 字节。durable insertion 后，独立单 executor 再编辑原卡片显示结果。
+崩溃中断的只读工作可重放；中断的修改会变为 `needs_review`，绝不盲目重放。
 
 ## 验证清单
 

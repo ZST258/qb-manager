@@ -9,7 +9,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transactio
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+const ARCHIVE_EVENT_LIMIT_PER_JOB: i64 = 256;
+const TELEGRAM_UPDATE_QUEUE_LIMIT: i64 = 1_024;
 
 pub const LEGACY_LIBRARY_ID: &str = "legacy-local";
 pub const LEGACY_LIBRARY_KIND: &str = "local";
@@ -205,6 +207,114 @@ pub struct ArchiveJobRecord {
     pub attempts: u32,
     #[serde(default)]
     pub next_attempt: i64,
+    /// On-disk archive layout. Version 1 is the legacy media-root staging layout; version 2
+    /// performs every preparatory write in the library's external workspace.
+    #[serde(default = "legacy_archive_layout_version")]
+    pub layout_version: u32,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Result of atomically inserting an archive job together with its destination reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveJobCreateOutcome {
+    Created,
+    ExistingHash,
+    DestinationReserved,
+}
+
+/// Result of atomically replacing a planned job route and its destination reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveJobReplanOutcome {
+    Replanned,
+    StateChanged,
+    DestinationReserved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveProgress {
+    pub current: u64,
+    pub total: u64,
+    pub unit: String,
+}
+
+/// Best-effort live telemetry. Durable archive phases remain the sole recovery authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveActivity {
+    pub hash: String,
+    pub job_id: Option<String>,
+    pub name: String,
+    pub library_id: Option<String>,
+    pub phase: Option<String>,
+    pub operation: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub progress: Option<ArchiveProgress>,
+    pub current_item: Option<String>,
+    pub started_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveEvent {
+    pub id: String,
+    pub hash: String,
+    pub job_id: Option<String>,
+    pub phase: Option<String>,
+    pub operation: String,
+    pub level: String,
+    pub message: String,
+    pub progress: Option<ArchiveProgress>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveCandidate {
+    pub hash: String,
+    pub name: String,
+    pub library_id: Option<String>,
+    pub status: String,
+    pub operation: String,
+    pub detail: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TelegramUpdateInput {
+    pub update_id: i64,
+    /// `read_only` updates may be replayed after a crash; `mutation` updates require review.
+    pub kind: String,
+    pub action: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TelegramUpdateRecord {
+    pub update_id: i64,
+    pub kind: String,
+    pub action: serde_json::Value,
+    pub state: String,
+    pub attempts: u32,
+    pub next_attempt: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TelegramTransportStatus {
+    pub mode: String,
+    pub receiver_state: String,
+    pub registration_state: String,
+    pub last_success_at: Option<i64>,
+    pub last_update_at: Option<i64>,
+    pub last_error_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub remote_pending: u64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -991,6 +1101,24 @@ impl StateStore {
     }
 
     pub fn create_archive_job(&self, job: &ArchiveJobRecord) -> Result<()> {
+        let reservation_key = legacy_archive_destination_reservation_key(&job.destination);
+        match self.create_archive_job_with_reservation(job, &reservation_key)? {
+            ArchiveJobCreateOutcome::Created | ArchiveJobCreateOutcome::ExistingHash => Ok(()),
+            ArchiveJobCreateOutcome::DestinationReserved => bail!(
+                "archive destination is already reserved by another unfinished job: {}",
+                job.destination
+            ),
+        }
+    }
+
+    /// Insert a new job and its destination reservation in one immediate transaction. A caller
+    /// using `suffix` may retry another destination only when `DestinationReserved` is returned;
+    /// no partially inserted job or reservation is left behind.
+    pub fn create_archive_job_with_reservation(
+        &self,
+        job: &ArchiveJobRecord,
+        reservation_key: &str,
+    ) -> Result<ArchiveJobCreateOutcome> {
         ArchiveJobState::parse(&job.state)?;
         validate_library_id(&job.library_id)?;
         if job.library_kind.is_empty() || job.route_source.is_empty() {
@@ -1002,20 +1130,66 @@ impl StateStore {
         if job.next_attempt < 0 {
             bail!("archive next_attempt cannot be negative");
         }
+        if !matches!(job.layout_version, 1 | 2) {
+            bail!("unsupported archive layout version {}", job.layout_version);
+        }
         serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
             .context("archive target snapshot must be valid JSON")?;
+        validate_archive_destination_reservation(reservation_key, &job.destination)?;
         let catalog_revision = i64::try_from(job.catalog_revision)
             .context("archive catalog revision exceeds SQLite range")?;
         let now = now_unix();
-        let conn = self.connection()?;
-        conn.execute(
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx
+            .query_row(
+                "SELECT 1 FROM archive_jobs WHERE hash=?1",
+                params![job.hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some()
+        {
+            tx.commit()?;
+            return Ok(ArchiveJobCreateOutcome::ExistingHash);
+        }
+
+        if archive_state_holds_destination(&job.state) {
+            let owner = tx
+                .query_row(
+                    "SELECT hash FROM archive_destination_reservations
+                     WHERE reservation_key=?1",
+                    params![reservation_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if owner.as_deref().is_some_and(|hash| hash != job.hash) {
+                tx.commit()?;
+                return Ok(ArchiveJobCreateOutcome::DestinationReserved);
+            }
+            // A reservation without its owning job can only be stale residue from a manually
+            // interrupted development migration. The immediate transaction makes this repair
+            // indivisible from the replacement job insert.
+            tx.execute(
+                "DELETE FROM archive_destination_reservations WHERE hash=?1",
+                params![job.hash],
+            )?;
+            tx.execute(
+                "INSERT INTO archive_destination_reservations
+                 (reservation_key, hash, job_id, destination, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![reservation_key, job.hash, job.id, job.destination, now],
+            )?;
+        }
+
+        let inserted = tx.execute(
             "INSERT INTO archive_jobs
              (id, hash, state, source, destination, staging, manifest_json, codec_ok,
               library_id, library_kind, catalog_revision, catalog_digest, route_source,
-              target_snapshot_json, attempts, next_attempt, created_at, updated_at)
+              target_snapshot_json, attempts, next_attempt, layout_version, display_name,
+              created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?17)
-             ON CONFLICT(hash) DO NOTHING",
+                     ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
             params![
                 job.id,
                 job.hash,
@@ -1033,10 +1207,16 @@ impl StateStore {
                 job.target_snapshot_json,
                 i64::from(job.attempts),
                 job.next_attempt,
+                i64::from(job.layout_version),
+                truncate(&job.display_name, 500),
                 now
             ],
         )?;
-        Ok(())
+        if inserted != 1 {
+            bail!("archive job insert did not create exactly one row");
+        }
+        tx.commit()?;
+        Ok(ArchiveJobCreateOutcome::Created)
     }
 
     pub fn archive_job(&self, hash: &str) -> Result<Option<ArchiveJobRecord>> {
@@ -1044,7 +1224,8 @@ impl StateStore {
         conn.query_row(
             "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
                     last_error, library_id, library_kind, catalog_revision, catalog_digest,
-                    route_source, target_snapshot_json, attempts, next_attempt
+                    route_source, target_snapshot_json, attempts, next_attempt,
+                    layout_version, display_name, created_at, updated_at
              FROM archive_jobs WHERE hash=?1",
             params![hash],
             archive_job_from_row,
@@ -1071,13 +1252,21 @@ impl StateStore {
         if expected == ArchiveJobState::Planned && next == ArchiveJobState::Detaching {
             bail!("planned -> detaching requires an atomic archive route claim");
         }
-        let conn = self.connection()?;
-        let changed = conn.execute(
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE archive_jobs
              SET state=?3, attempts=0, next_attempt=0, last_error=NULL, updated_at=?4
              WHERE hash=?1 AND state=?2",
             params![hash, expected.as_str(), next.as_str(), now_unix()],
         )?;
+        if changed == 1 && !archive_state_holds_destination(next.as_str()) {
+            tx.execute(
+                "DELETE FROM archive_destination_reservations WHERE hash=?1",
+                params![hash],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -1125,7 +1314,18 @@ impl StateStore {
             "legacy" => true,
             _ => unreachable!(),
         };
-        let changed = if route_matches {
+        let reservation_matches = tx
+            .query_row(
+                "SELECT 1
+                 FROM archive_destination_reservations r
+                 JOIN archive_jobs j ON j.hash=r.hash AND j.id=r.job_id
+                 WHERE j.hash=?1 AND j.state='planned' AND r.destination=j.destination",
+                params![hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        let changed = if route_matches && reservation_matches {
             tx.execute(
                 "UPDATE archive_jobs
                  SET state='detaching', attempts=0, next_attempt=0, last_error=NULL, updated_at=?5
@@ -1168,13 +1368,68 @@ impl StateStore {
 
     /// Retarget a job only while qBittorrent is still attached and no filesystem phase started.
     pub fn replan_archive_job(&self, job: &ArchiveJobRecord) -> Result<bool> {
+        let reservation_key = legacy_archive_destination_reservation_key(&job.destination);
+        match self.replan_archive_job_with_reservation(job, &reservation_key)? {
+            ArchiveJobReplanOutcome::Replanned => Ok(true),
+            ArchiveJobReplanOutcome::StateChanged => Ok(false),
+            ArchiveJobReplanOutcome::DestinationReserved => bail!(
+                "archive destination is already reserved by another unfinished job: {}",
+                job.destination
+            ),
+        }
+    }
+
+    /// Atomically replace both a planned job's route snapshot and its destination reservation.
+    /// The old reservation remains held if the new destination is unavailable or the CAS fails.
+    pub fn replan_archive_job_with_reservation(
+        &self,
+        job: &ArchiveJobRecord,
+        reservation_key: &str,
+    ) -> Result<ArchiveJobReplanOutcome> {
         validate_library_id(&job.library_id)?;
         serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
             .context("archive target snapshot must be valid JSON")?;
+        validate_archive_destination_reservation(reservation_key, &job.destination)?;
         let revision = i64::try_from(job.catalog_revision)
             .context("archive catalog revision exceeds SQLite range")?;
-        let conn = self.connection()?;
-        let changed = conn.execute(
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                "SELECT id, state FROM archive_jobs WHERE hash=?1",
+                params![job.hash],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if !current.is_some_and(|(id, state)| id == job.id && state == "planned") {
+            tx.commit()?;
+            return Ok(ArchiveJobReplanOutcome::StateChanged);
+        }
+        let owner = tx
+            .query_row(
+                "SELECT hash FROM archive_destination_reservations
+                 WHERE reservation_key=?1",
+                params![reservation_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if owner.as_deref().is_some_and(|hash| hash != job.hash) {
+            tx.commit()?;
+            return Ok(ArchiveJobReplanOutcome::DestinationReserved);
+        }
+
+        tx.execute(
+            "DELETE FROM archive_destination_reservations WHERE hash=?1",
+            params![job.hash],
+        )?;
+        tx.execute(
+            "INSERT INTO archive_destination_reservations
+             (reservation_key, hash, job_id, destination, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![reservation_key, job.hash, job.id, job.destination, now],
+        )?;
+        let changed = tx.execute(
             "UPDATE archive_jobs SET destination=?2, staging=?3, library_id=?4,
                     library_kind=?5, catalog_revision=?6, catalog_digest=?7,
                     route_source=?8, target_snapshot_json=?9, updated_at=?10
@@ -1189,10 +1444,75 @@ impl StateStore {
                 job.catalog_digest,
                 job.route_source,
                 job.target_snapshot_json,
-                now_unix()
+                now
             ],
         )?;
-        Ok(changed == 1)
+        if changed != 1 {
+            bail!("archive job left planned state during its reservation transaction");
+        }
+        tx.commit()?;
+        Ok(ArchiveJobReplanOutcome::Replanned)
+    }
+
+    /// Repair or verify the reservation of an already-persisted unfinished job. This is used at
+    /// every destructive recovery boundary so pre-reservation databases fail closed rather than
+    /// allowing two historical jobs to publish the same destination.
+    pub fn ensure_archive_destination_reservation(
+        &self,
+        job: &ArchiveJobRecord,
+        reservation_key: &str,
+    ) -> Result<bool> {
+        validate_archive_destination_reservation(reservation_key, &job.destination)?;
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                "SELECT id, state, destination FROM archive_jobs WHERE hash=?1",
+                params![job.hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .context("archive job disappeared while ensuring its destination reservation")?;
+        if current.0 != job.id || current.2 != job.destination {
+            bail!("archive job changed while ensuring its destination reservation");
+        }
+        if !archive_state_holds_destination(&current.1) {
+            bail!(
+                "terminal archive state {:?} cannot hold a destination reservation",
+                current.1
+            );
+        }
+        let owner = tx
+            .query_row(
+                "SELECT hash FROM archive_destination_reservations
+                 WHERE reservation_key=?1",
+                params![reservation_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if owner.as_deref().is_some_and(|hash| hash != job.hash) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM archive_destination_reservations WHERE hash=?1",
+            params![job.hash],
+        )?;
+        tx.execute(
+            "INSERT INTO archive_destination_reservations
+             (reservation_key, hash, job_id, destination, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![reservation_key, job.hash, job.id, job.destination, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Schedule a retry without losing the immutable backend snapshot captured by the job.
@@ -1229,7 +1549,8 @@ impl StateStore {
         let mut stmt = conn.prepare(
             "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
                     last_error, library_id, library_kind, catalog_revision, catalog_digest,
-                    route_source, target_snapshot_json, attempts, next_attempt
+                    route_source, target_snapshot_json, attempts, next_attempt,
+                    layout_version, display_name, created_at, updated_at
              FROM archive_jobs WHERE state NOT IN ('completed', 'cancelled') ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], archive_job_from_row)?;
@@ -1244,7 +1565,8 @@ impl StateStore {
         let mut stmt = conn.prepare(
             "SELECT id, hash, state, source, destination, staging, manifest_json, codec_ok,
                     last_error, library_id, library_kind, catalog_revision, catalog_digest,
-                    route_source, target_snapshot_json, attempts, next_attempt
+                    route_source, target_snapshot_json, attempts, next_attempt,
+                    layout_version, display_name, created_at, updated_at
              FROM archive_jobs
              WHERE state IN
                ('planned', 'detaching', 'detached', 'optimized', 'committed', 'cleaning')
@@ -1256,15 +1578,521 @@ impl StateStore {
             .context("read ready archive jobs")
     }
 
+    pub fn set_archive_activity(&self, activity: &ArchiveActivity) -> Result<()> {
+        validate_archive_activity(activity)?;
+        let (progress_current, progress_total, progress_unit) = match &activity.progress {
+            Some(progress) => (
+                Some(
+                    i64::try_from(progress.current)
+                        .context("archive progress exceeds SQLite range")?,
+                ),
+                Some(
+                    i64::try_from(progress.total)
+                        .context("archive progress exceeds SQLite range")?,
+                ),
+                Some(progress.unit.as_str()),
+            ),
+            None => (None, None, None),
+        };
+        let now = now_unix();
+        let started_at = if activity.started_at > 0 {
+            activity.started_at
+        } else {
+            now
+        };
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO archive_activity
+             (hash, job_id, name, library_id, phase, operation, status, detail,
+              progress_current, progress_total, progress_unit, current_item, started_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(hash) DO UPDATE SET
+               job_id=excluded.job_id,
+               name=excluded.name,
+               library_id=excluded.library_id,
+               phase=excluded.phase,
+               operation=excluded.operation,
+               status=excluded.status,
+               detail=excluded.detail,
+               progress_current=excluded.progress_current,
+               progress_total=excluded.progress_total,
+               progress_unit=excluded.progress_unit,
+               current_item=excluded.current_item,
+               started_at=CASE
+                 WHEN archive_activity.operation=excluded.operation THEN archive_activity.started_at
+                 ELSE excluded.started_at
+               END,
+               updated_at=excluded.updated_at",
+            params![
+                activity.hash,
+                activity.job_id,
+                truncate(&activity.name, 500),
+                activity.library_id,
+                activity.phase,
+                activity.operation,
+                activity.status,
+                activity
+                    .detail
+                    .as_deref()
+                    .map(|value| truncate(value, 2000)),
+                progress_current,
+                progress_total,
+                progress_unit,
+                activity
+                    .current_item
+                    .as_deref()
+                    .map(|value| truncate(value, 500)),
+                started_at,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_archive_activity(&self, hash: &str) -> Result<()> {
+        let conn = self.connection()?;
+        conn.execute("DELETE FROM archive_activity WHERE hash=?1", params![hash])?;
+        Ok(())
+    }
+
+    pub fn archive_activities(&self, limit: usize) -> Result<Vec<ArchiveActivity>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT hash, job_id, name, library_id, phase, operation, status, detail,
+                    progress_current, progress_total, progress_unit, current_item,
+                    started_at, updated_at
+             FROM archive_activity
+             ORDER BY CASE status
+               WHEN 'blocked' THEN 0 WHEN 'retry_wait' THEN 1 WHEN 'running' THEN 2
+               WHEN 'queued' THEN 3 ELSE 4 END, updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], archive_activity_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read archive activity")
+    }
+
+    pub fn record_archive_event(&self, event: &ArchiveEvent) -> Result<()> {
+        validate_archive_operation(&event.operation)?;
+        if !matches!(event.level.as_str(), "info" | "warning" | "error") {
+            bail!("unsupported archive event level {:?}", event.level);
+        }
+        let (progress_current, progress_total, progress_unit) = match &event.progress {
+            Some(progress) => (
+                Some(
+                    i64::try_from(progress.current)
+                        .context("archive progress exceeds SQLite range")?,
+                ),
+                Some(
+                    i64::try_from(progress.total)
+                        .context("archive progress exceeds SQLite range")?,
+                ),
+                Some(progress.unit.as_str()),
+            ),
+            None => (None, None, None),
+        };
+        let created_at = if event.created_at > 0 {
+            event.created_at
+        } else {
+            now_unix()
+        };
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO archive_job_events
+             (id, hash, job_id, phase, operation, level, message,
+              progress_current, progress_total, progress_unit, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                event.id,
+                event.hash,
+                event.job_id,
+                event.phase,
+                event.operation,
+                event.level,
+                truncate(&event.message, 2000),
+                progress_current,
+                progress_total,
+                progress_unit,
+                created_at
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM archive_job_events
+             WHERE hash=?1 AND id NOT IN (
+               SELECT id FROM archive_job_events WHERE hash=?1
+               ORDER BY created_at DESC, id DESC LIMIT ?2
+             )",
+            params![event.hash, ARCHIVE_EVENT_LIMIT_PER_JOB],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn archive_events(&self, hash: Option<&str>, limit: usize) -> Result<Vec<ArchiveEvent>> {
+        let conn = self.connection()?;
+        let sql = if hash.is_some() {
+            "SELECT id, hash, job_id, phase, operation, level, message,
+                    progress_current, progress_total, progress_unit, created_at
+             FROM archive_job_events WHERE hash=?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        } else {
+            "SELECT id, hash, job_id, phase, operation, level, message,
+                    progress_current, progress_total, progress_unit, created_at
+             FROM archive_job_events
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = if let Some(hash) = hash {
+            stmt.query_map(params![hash, limit as i64], archive_event_from_row)?
+        } else {
+            stmt.query_map(params!["", limit as i64], archive_event_from_row)?
+        };
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read archive events")
+    }
+
+    /// Count distinct archive transactions completed at or after `since`.
+    ///
+    /// The status dashboard calls this on every refresh, so aggregation stays
+    /// inside SQLite instead of loading and deduplicating event history.
+    pub fn recent_archive_completion_count(&self, since: i64) -> Result<usize> {
+        let conn = self.connection()?;
+        let count = conn.query_row(
+            "SELECT COUNT(DISTINCT hash) FROM archive_job_events
+             WHERE operation='complete' AND created_at >= ?1",
+            params![since],
+            |row| row.get::<_, i64>(0),
+        )?;
+        usize::try_from(count).context("recent archive completion count exceeds usize")
+    }
+
+    pub fn replace_archive_candidates(&self, candidates: &[ArchiveCandidate]) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM archive_candidates", [])?;
+        for candidate in candidates {
+            validate_archive_operation(&candidate.operation)?;
+            validate_activity_status(&candidate.status)?;
+            tx.execute(
+                "INSERT INTO archive_candidates
+                 (hash, name, library_id, status, operation, detail, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    candidate.hash,
+                    truncate(&candidate.name, 500),
+                    candidate.library_id,
+                    candidate.status,
+                    candidate.operation,
+                    candidate
+                        .detail
+                        .as_deref()
+                        .map(|value| truncate(value, 2000)),
+                    if candidate.updated_at > 0 {
+                        candidate.updated_at
+                    } else {
+                        now_unix()
+                    }
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn archive_candidates(&self, limit: usize) -> Result<Vec<ArchiveCandidate>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT hash, name, library_id, status, operation, detail, updated_at
+             FROM archive_candidates ORDER BY updated_at DESC, hash LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(ArchiveCandidate {
+                hash: row.get(0)?,
+                name: row.get(1)?,
+                library_id: row.get(2)?,
+                status: row.get(3)?,
+                operation: row.get(4)?,
+                detail: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read archive candidates")
+    }
+
+    /// Persist Telegram updates before acknowledging a webhook or advancing polling offset.
+    pub fn enqueue_telegram_updates(
+        &self,
+        updates: &[TelegramUpdateInput],
+        next_offset: Option<i64>,
+    ) -> Result<usize> {
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut unresolved = tx.query_row(
+            "SELECT COUNT(*) FROM telegram_updates
+             WHERE state IN ('pending','processing','retry_wait','interrupted','needs_review','dead_letter')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let mut inserted = 0usize;
+        for update in updates {
+            if update.update_id < 0 || !matches!(update.kind.as_str(), "read_only" | "mutation") {
+                bail!("invalid Telegram update envelope");
+            }
+            if tx
+                .query_row(
+                    "SELECT 1 FROM telegram_updates WHERE update_id=?1",
+                    params![update.update_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some()
+            {
+                continue;
+            }
+            if unresolved >= TELEGRAM_UPDATE_QUEUE_LIMIT {
+                bail!("Telegram update queue is full");
+            }
+            let action_json = serde_json::to_string(&update.action)?;
+            if action_json.len() > 256 * 1024 {
+                bail!("normalized Telegram update exceeds 256 KiB");
+            }
+            tx.execute(
+                "INSERT INTO telegram_updates
+                 (update_id, kind, action_json, state, attempts, next_attempt, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'pending', 0, 0, ?4, ?4)",
+                params![update.update_id, update.kind, action_json, now],
+            )?;
+            inserted += 1;
+            unresolved += 1;
+        }
+        if let Some(offset) = next_offset {
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES ('telegram_offset', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![offset.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn claim_next_telegram_update(&self) -> Result<Option<TelegramUpdateRecord>> {
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = tx
+            .query_row(
+                "SELECT update_id, kind, action_json, state, attempts, next_attempt,
+                        last_error, created_at, updated_at
+                 FROM telegram_updates
+                 WHERE state IN ('pending','retry_wait') AND next_attempt<=?1
+                 ORDER BY update_id LIMIT 1",
+                params![now],
+                telegram_update_from_row,
+            )
+            .optional()?;
+        let Some(mut update) = next else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let changed = tx.execute(
+            "UPDATE telegram_updates SET state='processing', updated_at=?2
+             WHERE update_id=?1 AND state IN ('pending','retry_wait')",
+            params![update.update_id, now],
+        )?;
+        if changed != 1 {
+            bail!("Telegram update claim lost its state transition");
+        }
+        tx.commit()?;
+        update.state = "processing".to_string();
+        update.updated_at = now;
+        Ok(Some(update))
+    }
+
+    pub fn complete_telegram_update(&self, update_id: i64) -> Result<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            "UPDATE telegram_updates
+             SET state='completed', action_json=NULL, last_error=NULL, updated_at=?2
+             WHERE update_id=?1 AND state='processing'",
+            params![update_id, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_telegram_update(
+        &self,
+        update: &TelegramUpdateRecord,
+        error: &str,
+        retryable: bool,
+    ) -> Result<()> {
+        const BACKOFF: [i64; 8] = [1, 5, 30, 120, 600, 1800, 3600, 7200];
+        let attempts = update.attempts.saturating_add(1);
+        let state = if update.kind == "mutation" {
+            "needs_review"
+        } else if retryable && attempts < 12 {
+            "retry_wait"
+        } else {
+            "dead_letter"
+        };
+        let delay = BACKOFF[(update.attempts as usize).min(BACKOFF.len() - 1)];
+        let now = now_unix();
+        let conn = self.connection()?;
+        conn.execute(
+            "UPDATE telegram_updates SET state=?2, attempts=?3, next_attempt=?4,
+                    last_error=?5, updated_at=?6
+             WHERE update_id=?1 AND state='processing'",
+            params![
+                update.update_id,
+                state,
+                i64::from(attempts),
+                now.saturating_add(delay),
+                truncate(error, 2000),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read-only commands are safe to replay. Mutating updates interrupted mid-handler must be
+    /// reviewed because the external effect may have happened before the crash.
+    pub fn recover_telegram_updates(&self) -> Result<(u64, u64)> {
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let replayed = tx.execute(
+            "UPDATE telegram_updates SET state='pending', next_attempt=0,
+                    last_error='worker interrupted before completion', updated_at=?1
+             WHERE state='processing' AND kind='read_only'",
+            params![now],
+        )?;
+        let review = tx.execute(
+            "UPDATE telegram_updates SET state='needs_review',
+                    last_error='mutation interrupted; external outcome requires review', updated_at=?1
+             WHERE state='processing' AND kind='mutation'",
+            params![now],
+        )?;
+        tx.commit()?;
+        Ok((replayed as u64, review as u64))
+    }
+
+    pub fn unresolved_telegram_updates(&self, limit: usize) -> Result<Vec<TelegramUpdateRecord>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT update_id, kind, action_json, state, attempts, next_attempt,
+                    last_error, created_at, updated_at
+             FROM telegram_updates WHERE state!='completed'
+             ORDER BY CASE state
+               WHEN 'needs_review' THEN 0 WHEN 'dead_letter' THEN 1 WHEN 'interrupted' THEN 2
+               WHEN 'retry_wait' THEN 3 WHEN 'processing' THEN 4 ELSE 5 END,
+               update_id LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], telegram_update_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read Telegram update queue")
+    }
+
+    pub fn telegram_update_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*) FROM telegram_updates GROUP BY state ORDER BY state",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("count Telegram updates")
+    }
+
+    pub fn set_telegram_transport_status(&self, status: &TelegramTransportStatus) -> Result<()> {
+        if !matches!(status.mode.as_str(), "polling" | "webhook") {
+            bail!("unsupported Telegram update mode {:?}", status.mode);
+        }
+        let remote_pending = i64::try_from(status.remote_pending)
+            .context("Telegram remote pending count exceeds SQLite range")?;
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO telegram_transport_status
+             (singleton, mode, receiver_state, registration_state, last_success_at,
+              last_update_at, last_error_at, last_error, remote_pending, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(singleton) DO UPDATE SET
+               mode=excluded.mode,
+               receiver_state=excluded.receiver_state,
+               registration_state=excluded.registration_state,
+               last_success_at=excluded.last_success_at,
+               last_update_at=excluded.last_update_at,
+               last_error_at=excluded.last_error_at,
+               last_error=excluded.last_error,
+               remote_pending=excluded.remote_pending,
+               updated_at=excluded.updated_at",
+            params![
+                status.mode,
+                status.receiver_state,
+                status.registration_state,
+                status.last_success_at,
+                status.last_update_at,
+                status.last_error_at,
+                status
+                    .last_error
+                    .as_deref()
+                    .map(|value| truncate(value, 2000)),
+                remote_pending,
+                if status.updated_at > 0 {
+                    status.updated_at
+                } else {
+                    now_unix()
+                }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn telegram_transport_status(&self) -> Result<Option<TelegramTransportStatus>> {
+        let conn = self.connection()?;
+        conn.query_row(
+            "SELECT mode, receiver_state, registration_state, last_success_at,
+                    last_update_at, last_error_at, last_error, remote_pending, updated_at
+             FROM telegram_transport_status WHERE singleton=1",
+            [],
+            |row| {
+                let remote_pending = row.get::<_, i64>(7)?;
+                Ok(TelegramTransportStatus {
+                    mode: row.get(0)?,
+                    receiver_state: row.get(1)?,
+                    registration_state: row.get(2)?,
+                    last_success_at: row.get(3)?,
+                    last_update_at: row.get(4)?,
+                    last_error_at: row.get(5)?,
+                    last_error: row.get(6)?,
+                    remote_pending: u64::try_from(remote_pending).unwrap_or(0),
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .context("read Telegram transport status")
+    }
+
     /// Stop automatic reconciliation without touching qBittorrent or any filesystem path.
     pub fn cancel_archive_job(&self, hash: &str) -> Result<bool> {
-        let conn = self.connection()?;
-        let changed = conn.execute(
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE archive_jobs
              SET state='cancelled', attempts=0, next_attempt=0, last_error=NULL, updated_at=?2
              WHERE hash=?1 AND state IN ('planned', 'detached', 'optimized')",
             params![hash, now_unix()],
         )?;
+        if changed == 1 {
+            tx.execute(
+                "DELETE FROM archive_destination_reservations WHERE hash=?1",
+                params![hash],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -1906,6 +2734,20 @@ impl StateStore {
              WHERE state IN ('completed', 'cancelled') AND updated_at < ?1",
             params![quarter_ago],
         )?;
+        removed += tx.execute(
+            "DELETE FROM archive_job_events WHERE created_at < ?1",
+            params![month_ago],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM telegram_updates
+             WHERE state='completed' AND updated_at < ?1",
+            params![now.saturating_sub(7 * 24 * 60 * 60)],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM telegram_updates
+             WHERE state IN ('dead_letter','interrupted','needs_review') AND updated_at < ?1",
+            params![month_ago],
+        )?;
         tx.commit()?;
         Ok(removed as u64)
     }
@@ -2024,6 +2866,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
            target_snapshot_json TEXT NOT NULL DEFAULT '{}',
            attempts INTEGER NOT NULL DEFAULT 0,
            next_attempt INTEGER NOT NULL DEFAULT 0,
+           layout_version INTEGER NOT NULL DEFAULT 1,
+           display_name TEXT NOT NULL DEFAULT '',
            created_at INTEGER NOT NULL,
            updated_at INTEGER NOT NULL
          );
@@ -2086,10 +2930,32 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         "next_attempt",
         "next_attempt INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "layout_version",
+        "layout_version INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(
+        &tx,
+        "archive_jobs",
+        "display_name",
+        "display_name TEXT NOT NULL DEFAULT ''",
+    )?;
 
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS archive_jobs_ready
            ON archive_jobs(state, next_attempt, created_at);
+         CREATE TABLE IF NOT EXISTS archive_destination_reservations (
+           reservation_key TEXT PRIMARY KEY,
+           hash TEXT NOT NULL UNIQUE,
+           job_id TEXT NOT NULL UNIQUE,
+           destination TEXT NOT NULL,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS archive_destination_reservations_destination
+           ON archive_destination_reservations(destination);
          CREATE TABLE IF NOT EXISTS torrent_library_assignments (
            hash TEXT PRIMARY KEY,
            library_id TEXT NOT NULL,
@@ -2127,7 +2993,105 @@ fn migrate(conn: &mut Connection) -> Result<()> {
            entry_count INTEGER NOT NULL DEFAULT 0,
            snapshot_revision INTEGER NOT NULL DEFAULT 0,
            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS archive_candidates (
+           hash TEXT PRIMARY KEY,
+           name TEXT NOT NULL,
+           library_id TEXT,
+           status TEXT NOT NULL,
+           operation TEXT NOT NULL,
+           detail TEXT,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS archive_activity (
+           hash TEXT PRIMARY KEY,
+           job_id TEXT,
+           name TEXT NOT NULL,
+           library_id TEXT,
+           phase TEXT,
+           operation TEXT NOT NULL,
+           status TEXT NOT NULL,
+           detail TEXT,
+           progress_current INTEGER,
+           progress_total INTEGER,
+           progress_unit TEXT,
+           current_item TEXT,
+           started_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS archive_activity_status
+           ON archive_activity(status, updated_at);
+         CREATE TABLE IF NOT EXISTS archive_job_events (
+           id TEXT PRIMARY KEY,
+           hash TEXT NOT NULL,
+           job_id TEXT,
+           phase TEXT,
+           operation TEXT NOT NULL,
+           level TEXT NOT NULL,
+           message TEXT NOT NULL,
+           progress_current INTEGER,
+           progress_total INTEGER,
+           progress_unit TEXT,
+           created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS archive_job_events_hash
+           ON archive_job_events(hash, created_at DESC);
+         CREATE INDEX IF NOT EXISTS archive_job_events_operation
+           ON archive_job_events(operation, created_at DESC, hash);
+         CREATE TABLE IF NOT EXISTS telegram_updates (
+           update_id INTEGER PRIMARY KEY,
+           kind TEXT NOT NULL CHECK(kind IN ('read_only','mutation')),
+           action_json TEXT,
+           state TEXT NOT NULL,
+           attempts INTEGER NOT NULL DEFAULT 0,
+           next_attempt INTEGER NOT NULL DEFAULT 0,
+           last_error TEXT,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS telegram_updates_ready
+           ON telegram_updates(state, next_attempt, update_id);
+         CREATE TABLE IF NOT EXISTS telegram_transport_status (
+           singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+           mode TEXT NOT NULL,
+           receiver_state TEXT NOT NULL,
+           registration_state TEXT NOT NULL,
+           last_success_at INTEGER,
+           last_update_at INTEGER,
+           last_error_at INTEGER,
+           last_error TEXT,
+           remote_pending INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL
          );",
+    )?;
+    // Terminal jobs deliberately release their reservation: the existing filesystem/remote path
+    // remains the conflict authority, while a cancelled unpublished target may be reused. Repair
+    // old/partial development databases before backfilling pre-reservation unfinished jobs. When
+    // historical rows collide, INSERT OR IGNORE deterministically gives the oldest job ownership;
+    // every other job will fail closed at its next destructive boundary.
+    tx.execute(
+        "DELETE FROM archive_destination_reservations
+         WHERE NOT EXISTS (
+           SELECT 1 FROM archive_jobs j
+           WHERE j.hash=archive_destination_reservations.hash
+             AND j.id=archive_destination_reservations.job_id
+             AND j.destination=archive_destination_reservations.destination
+             AND j.state NOT IN ('completed','cancelled')
+         )",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO archive_destination_reservations
+           (reservation_key, hash, job_id, destination, created_at, updated_at)
+         SELECT 'legacy-destination:' || destination, hash, id, destination,
+                created_at, updated_at
+         FROM archive_jobs j
+         WHERE j.state NOT IN ('completed','cancelled')
+           AND NOT EXISTS (
+             SELECT 1 FROM archive_destination_reservations r WHERE r.hash=j.hash
+           )
+         ORDER BY created_at, id",
+        [],
     )?;
     tx.execute(
         "INSERT INTO metadata(key, value) VALUES ('schema_version', ?1)
@@ -2163,6 +3127,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
 fn archive_job_from_row(row: &Row<'_>) -> rusqlite::Result<ArchiveJobRecord> {
     let catalog_revision = row.get::<_, i64>(11)?;
     let attempts = row.get::<_, i64>(15)?;
+    let layout_version = row.get::<_, i64>(17)?;
     Ok(ArchiveJobRecord {
         id: row.get(0)?,
         hash: row.get(1)?,
@@ -2181,7 +3146,115 @@ fn archive_job_from_row(row: &Row<'_>) -> rusqlite::Result<ArchiveJobRecord> {
         target_snapshot_json: row.get(14)?,
         attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
         next_attempt: row.get(16)?,
+        layout_version: u32::try_from(layout_version).unwrap_or(1),
+        display_name: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
     })
+}
+
+fn progress_from_row(
+    row: &Row<'_>,
+    current_index: usize,
+    total_index: usize,
+    unit_index: usize,
+) -> rusqlite::Result<Option<ArchiveProgress>> {
+    let current = row.get::<_, Option<i64>>(current_index)?;
+    let total = row.get::<_, Option<i64>>(total_index)?;
+    let unit = row.get::<_, Option<String>>(unit_index)?;
+    Ok(match (current, total, unit) {
+        (Some(current), Some(total), Some(unit)) => Some(ArchiveProgress {
+            current: u64::try_from(current).unwrap_or(0),
+            total: u64::try_from(total).unwrap_or(0),
+            unit,
+        }),
+        _ => None,
+    })
+}
+
+fn archive_activity_from_row(row: &Row<'_>) -> rusqlite::Result<ArchiveActivity> {
+    Ok(ArchiveActivity {
+        hash: row.get(0)?,
+        job_id: row.get(1)?,
+        name: row.get(2)?,
+        library_id: row.get(3)?,
+        phase: row.get(4)?,
+        operation: row.get(5)?,
+        status: row.get(6)?,
+        detail: row.get(7)?,
+        progress: progress_from_row(row, 8, 9, 10)?,
+        current_item: row.get(11)?,
+        started_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn archive_event_from_row(row: &Row<'_>) -> rusqlite::Result<ArchiveEvent> {
+    Ok(ArchiveEvent {
+        id: row.get(0)?,
+        hash: row.get(1)?,
+        job_id: row.get(2)?,
+        phase: row.get(3)?,
+        operation: row.get(4)?,
+        level: row.get(5)?,
+        message: row.get(6)?,
+        progress: progress_from_row(row, 7, 8, 9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn telegram_update_from_row(row: &Row<'_>) -> rusqlite::Result<TelegramUpdateRecord> {
+    let action_json = row.get::<_, Option<String>>(2)?;
+    let attempts = row.get::<_, i64>(4)?;
+    Ok(TelegramUpdateRecord {
+        update_id: row.get(0)?,
+        kind: row.get(1)?,
+        action: action_json
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or(serde_json::Value::Null),
+        state: row.get(3)?,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        next_attempt: row.get(5)?,
+        last_error: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn validate_archive_activity(activity: &ArchiveActivity) -> Result<()> {
+    if activity.hash.is_empty() || activity.name.is_empty() {
+        bail!("archive activity requires a hash and display name");
+    }
+    validate_archive_operation(&activity.operation)?;
+    validate_activity_status(&activity.status)?;
+    if let Some(progress) = &activity.progress {
+        if progress.unit.is_empty() || progress.current > progress.total {
+            bail!("archive progress must have a unit and cannot exceed its total");
+        }
+    }
+    Ok(())
+}
+
+fn validate_archive_operation(operation: &str) -> Result<()> {
+    if operation.is_empty()
+        || operation.len() > 64
+        || !operation
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        bail!("invalid archive operation {operation:?}");
+    }
+    Ok(())
+}
+
+fn validate_activity_status(status: &str) -> Result<()> {
+    if !matches!(
+        status,
+        "waiting" | "queued" | "running" | "retry_wait" | "blocked"
+    ) {
+        bail!("unsupported archive activity status {status:?}");
+    }
+    Ok(())
 }
 
 fn ensure_archive_target_mutable(conn: &Connection, hash: &str) -> Result<()> {
@@ -2328,8 +3401,30 @@ fn legacy_route_source() -> String {
     LEGACY_ROUTE_SOURCE.to_string()
 }
 
+fn legacy_archive_layout_version() -> u32 {
+    1
+}
+
 fn empty_json_object() -> String {
     "{}".to_string()
+}
+
+fn archive_state_holds_destination(state: &str) -> bool {
+    !matches!(state, "completed" | "cancelled")
+}
+
+fn legacy_archive_destination_reservation_key(destination: &str) -> String {
+    format!("legacy-destination:{destination}")
+}
+
+fn validate_archive_destination_reservation(key: &str, destination: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+        bail!("archive destination reservation key is empty, oversized, or contains controls");
+    }
+    if destination.is_empty() || destination.chars().any(|ch| ch == '\0') {
+        bail!("archive destination reservation requires a non-empty NUL-free destination");
+    }
+    Ok(())
 }
 
 fn now_unix() -> i64 {
@@ -2362,6 +3457,19 @@ fn set_private_permissions(_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn destination_reservation_key(store: &StateStore, hash: &str) -> Option<String> {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT reservation_key FROM archive_destination_reservations WHERE hash=?1",
+                params![hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
     fn archive_job(hash: &str, state: ArchiveJobState) -> ArchiveJobRecord {
         ArchiveJobRecord {
             id: format!("job-{}", hash.get(..8).unwrap_or(hash)),
@@ -2381,6 +3489,10 @@ mod tests {
             target_snapshot_json: "{}".to_string(),
             attempts: 0,
             next_attempt: 0,
+            layout_version: 2,
+            display_name: hash.to_string(),
+            created_at: 0,
+            updated_at: 0,
         }
     }
 
@@ -2398,6 +3510,127 @@ mod tests {
         assert_eq!(events.len(), 1);
         store.retry_hook_event(&events[0], "temporary", 12).unwrap();
         assert!(store.pending_hook_events(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_activity_events_and_candidates_are_bounded_and_queryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let hash = "a".repeat(40);
+        store
+            .set_archive_activity(&ArchiveActivity {
+                hash: hash.clone(),
+                job_id: Some("job-1".to_string()),
+                name: "Example".to_string(),
+                library_id: Some("local-main".to_string()),
+                phase: Some("detached".to_string()),
+                operation: "faststart_remux".to_string(),
+                status: "running".to_string(),
+                detail: None,
+                progress: Some(ArchiveProgress {
+                    current: 1,
+                    total: 2,
+                    unit: "files".to_string(),
+                }),
+                current_item: Some("video.mp4".to_string()),
+                started_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+        assert_eq!(store.archive_activities(10).unwrap().len(), 1);
+        for index in 0..(ARCHIVE_EVENT_LIMIT_PER_JOB + 5) {
+            store
+                .record_archive_event(&ArchiveEvent {
+                    id: format!("event-{index:04}"),
+                    hash: hash.clone(),
+                    job_id: Some("job-1".to_string()),
+                    phase: Some("detached".to_string()),
+                    operation: "faststart_remux".to_string(),
+                    level: "info".to_string(),
+                    message: format!("file {index}"),
+                    progress: None,
+                    created_at: index,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.archive_events(Some(&hash), 1_000).unwrap().len(),
+            ARCHIVE_EVENT_LIMIT_PER_JOB as usize
+        );
+        for (id, event_hash, operation, created_at) in [
+            ("complete-a-1", hash.as_str(), "complete", 1_001),
+            ("complete-a-2", hash.as_str(), "complete", 1_002),
+            ("complete-b", "bbbb", "complete", 1_003),
+            ("complete-old", "cccc", "complete", 999),
+            ("verify-b", "bbbb", "local_verify", 1_004),
+        ] {
+            store
+                .record_archive_event(&ArchiveEvent {
+                    id: id.to_string(),
+                    hash: event_hash.to_string(),
+                    job_id: None,
+                    phase: Some("completed".to_string()),
+                    operation: operation.to_string(),
+                    level: "info".to_string(),
+                    message: id.to_string(),
+                    progress: None,
+                    created_at,
+                })
+                .unwrap();
+        }
+        assert_eq!(store.recent_archive_completion_count(1_000).unwrap(), 2);
+        store
+            .replace_archive_candidates(&[ArchiveCandidate {
+                hash: hash.clone(),
+                name: "Example".to_string(),
+                library_id: Some("local-main".to_string()),
+                status: "waiting".to_string(),
+                operation: "waiting_codec".to_string(),
+                detail: Some("probe pending".to_string()),
+                updated_at: 100,
+            }])
+            .unwrap();
+        assert_eq!(store.archive_candidates(10).unwrap().len(), 1);
+        store.clear_archive_activity(&hash).unwrap();
+        assert!(store.archive_activities(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn telegram_update_queue_is_deduplicated_and_crash_safe_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let updates = [
+            TelegramUpdateInput {
+                update_id: 1,
+                kind: "read_only".to_string(),
+                action: serde_json::json!({"data":"/status"}),
+            },
+            TelegramUpdateInput {
+                update_id: 2,
+                kind: "mutation".to_string(),
+                action: serde_json::json!({"data":"tm:start:abc"}),
+            },
+        ];
+        assert_eq!(
+            store.enqueue_telegram_updates(&updates, Some(3)).unwrap(),
+            2
+        );
+        assert_eq!(
+            store.enqueue_telegram_updates(&updates, Some(3)).unwrap(),
+            0
+        );
+        assert_eq!(store.telegram_offset().unwrap(), 3);
+        let first = store.claim_next_telegram_update().unwrap().unwrap();
+        assert_eq!(first.update_id, 1);
+        let second = store.claim_next_telegram_update().unwrap().unwrap();
+        assert_eq!(second.update_id, 2);
+        assert_eq!(store.recover_telegram_updates().unwrap(), (1, 1));
+        let replay = store.claim_next_telegram_update().unwrap().unwrap();
+        assert_eq!(replay.update_id, 1);
+        store.complete_telegram_update(replay.update_id).unwrap();
+        let unresolved = store.unresolved_telegram_updates(10).unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].state, "needs_review");
     }
 
     #[test]
@@ -2586,6 +3819,177 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("state detaching"));
         assert!(error.to_string().contains("target is immutable"));
+    }
+
+    #[test]
+    fn archive_destination_reservation_create_replan_and_terminal_release_are_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let first_hash = "1".repeat(40);
+        let second_hash = "2".repeat(40);
+        let mut first = archive_job(&first_hash, ArchiveJobState::Planned);
+        let mut second = archive_job(&second_hash, ArchiveJobState::Planned);
+        first.destination = "/library/LULU-277".to_string();
+        second.destination = "/other-mount/LULU-277".to_string();
+
+        assert_eq!(
+            store
+                .create_archive_job_with_reservation(&first, "rclone:shared/LULU-277")
+                .unwrap(),
+            ArchiveJobCreateOutcome::Created
+        );
+        assert_eq!(
+            store
+                .create_archive_job_with_reservation(&second, "rclone:shared/LULU-277")
+                .unwrap(),
+            ArchiveJobCreateOutcome::DestinationReserved
+        );
+        assert!(store.archive_job(&second_hash).unwrap().is_none());
+
+        assert_eq!(
+            store
+                .create_archive_job_with_reservation(&second, "rclone:shared/LULU-277-1")
+                .unwrap(),
+            ArchiveJobCreateOutcome::Created
+        );
+        let mut conflicting_replan = second.clone();
+        conflicting_replan.destination = "/other-mount/LULU-277".to_string();
+        assert_eq!(
+            store
+                .replan_archive_job_with_reservation(&conflicting_replan, "rclone:shared/LULU-277")
+                .unwrap(),
+            ArchiveJobReplanOutcome::DestinationReserved
+        );
+        assert_eq!(
+            store
+                .archive_job(&second_hash)
+                .unwrap()
+                .unwrap()
+                .destination,
+            second.destination
+        );
+        assert_eq!(
+            destination_reservation_key(&store, &second_hash).as_deref(),
+            Some("rclone:shared/LULU-277-1")
+        );
+
+        assert!(store.cancel_archive_job(&first_hash).unwrap());
+        assert!(destination_reservation_key(&store, &first_hash).is_none());
+        assert_eq!(
+            store
+                .replan_archive_job_with_reservation(&conflicting_replan, "rclone:shared/LULU-277")
+                .unwrap(),
+            ArchiveJobReplanOutcome::Replanned
+        );
+
+        let completed_hash = "3".repeat(40);
+        let mut completed = archive_job(&completed_hash, ArchiveJobState::Cleaning);
+        completed.destination = "/library/completed".to_string();
+        store
+            .create_archive_job_with_reservation(&completed, "local:completed")
+            .unwrap();
+        assert!(store
+            .transition_archive_state(
+                &completed_hash,
+                ArchiveJobState::Cleaning,
+                ArchiveJobState::Completed,
+            )
+            .unwrap());
+        assert!(destination_reservation_key(&store, &completed_hash).is_none());
+    }
+
+    #[test]
+    fn archive_destination_reservation_survives_restart_and_gates_detach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let hash = "4".repeat(40);
+        let job = archive_job(&hash, ArchiveJobState::Planned);
+        {
+            let store = StateStore::open(&path).unwrap();
+            assert_eq!(
+                store
+                    .create_archive_job_with_reservation(&job, "local:restart")
+                    .unwrap(),
+                ArchiveJobCreateOutcome::Created
+            );
+        }
+
+        let store = StateStore::open(&path).unwrap();
+        let persisted = store.archive_job(&hash).unwrap().unwrap();
+        assert_eq!(
+            destination_reservation_key(&store, &hash).as_deref(),
+            Some("local:restart")
+        );
+        assert!(store
+            .ensure_archive_destination_reservation(&persisted, "local:restart")
+            .unwrap());
+        assert!(store
+            .claim_archive_detach(&hash, "local-main", "digest", "global", 0)
+            .unwrap());
+    }
+
+    #[test]
+    fn concurrent_archive_planners_cannot_reserve_one_destination_twice() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateStore::open(&path).unwrap());
+        let barrier = Arc::new(Barrier::new(3));
+        let mut threads = Vec::new();
+        for (digit, id) in [('5', "first"), ('6', "second")] {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let store = StateStore::open(&path).unwrap();
+                let mut job = archive_job(&digit.to_string().repeat(40), ArchiveJobState::Planned);
+                job.id = id.to_string();
+                job.destination = "/library/LULU-277".to_string();
+                barrier.wait();
+                store
+                    .create_archive_job_with_reservation(&job, "local:LULU-277")
+                    .unwrap()
+            }));
+        }
+        barrier.wait();
+        let outcomes = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == ArchiveJobCreateOutcome::Created)
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| { **outcome == ArchiveJobCreateOutcome::DestinationReserved })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn archive_job_id_collision_rolls_back_its_destination_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let mut existing = archive_job(&"7".repeat(40), ArchiveJobState::Completed);
+        existing.id = "same-job-id".to_string();
+        store.create_archive_job(&existing).unwrap();
+
+        let hash = "8".repeat(40);
+        let mut candidate = archive_job(&hash, ArchiveJobState::Planned);
+        candidate.id = existing.id;
+        let error = store
+            .create_archive_job_with_reservation(&candidate, "local:must-rollback")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("UNIQUE constraint failed"));
+        assert!(store.archive_job(&hash).unwrap().is_none());
+        assert!(destination_reservation_key(&store, &hash).is_none());
     }
 
     #[test]

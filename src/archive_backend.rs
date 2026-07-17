@@ -45,6 +45,10 @@ pub struct RcloneTargetSnapshot {
     pub catalog_revision: u64,
     pub mount_path: PathBuf,
     pub remote_root: String,
+    /// Remote-only transaction workspace. This must be outside `remote_root` while using the
+    /// same named rclone remote, so an incomplete upload is never visible in the media library.
+    #[serde(default)]
+    pub remote_workspace_root: String,
     pub rclone_binary: PathBuf,
     pub rclone_config: PathBuf,
 }
@@ -132,6 +136,10 @@ pub struct VerifiedRcloneMount {
 /// retained output while both pipes must continue to be drained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RcloneCommand {
+    /// Stable transaction step used by status consumers. This is intentionally separate from the
+    /// diagnostic description so wording changes do not break monitoring integrations.
+    pub operation: RcloneOperation,
+    pub description: String,
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub timeout: Duration,
@@ -146,6 +154,127 @@ pub struct RcloneCommandOutput {
     pub exit_code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RcloneOperation {
+    Probe,
+    StagingPrepare,
+    StagingUpload,
+    StagingVerify,
+    Claim,
+    FinalCopy,
+    FinalVerify,
+    CompletionMarker,
+    StagingCleanup,
+    Command,
+}
+
+impl RcloneOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "rclone_probe",
+            Self::StagingPrepare => "rclone_staging_prepare",
+            Self::StagingUpload => "rclone_staging_upload",
+            Self::StagingVerify => "rclone_staging_verify",
+            Self::Claim => "rclone_claim",
+            Self::FinalCopy => "rclone_final_copy",
+            Self::FinalVerify => "rclone_final_verify",
+            Self::CompletionMarker => "rclone_completion_marker",
+            Self::StagingCleanup => "rclone_staging_cleanup",
+            Self::Command => "rclone_command",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RcloneEventStatus {
+    Running,
+    Completed,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcloneEvent {
+    pub operation: RcloneOperation,
+    pub status: RcloneEventStatus,
+    pub description: String,
+    pub exit_code: Option<i32>,
+    pub detail: Option<String>,
+}
+
+pub trait RcloneEventObserver: Send + Sync {
+    fn observe(&self, event: &RcloneEvent);
+}
+
+impl<F> RcloneEventObserver for F
+where
+    F: Fn(&RcloneEvent) + Send + Sync,
+{
+    fn observe(&self, event: &RcloneEvent) {
+        self(event);
+    }
+}
+
+/// A runner adapter that turns every actual process invocation into lifecycle events. It is
+/// generic so observers may safely borrow the caller's state store for one synchronous archive.
+pub struct ObservedRcloneCommandRunner<R, O> {
+    inner: R,
+    observer: O,
+}
+
+impl<R, O> ObservedRcloneCommandRunner<R, O> {
+    pub fn new(inner: R, observer: O) -> Self {
+        Self { inner, observer }
+    }
+
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
+}
+
+impl<R, O> RcloneCommandRunner for ObservedRcloneCommandRunner<R, O>
+where
+    R: RcloneCommandRunner,
+    O: RcloneEventObserver,
+{
+    fn run(&self, command: &RcloneCommand) -> Result<RcloneCommandOutput> {
+        self.observer.observe(&RcloneEvent {
+            operation: command.operation,
+            status: RcloneEventStatus::Running,
+            description: command.description.clone(),
+            exit_code: None,
+            detail: None,
+        });
+        match self.inner.run(command) {
+            Ok(output) => {
+                self.observer.observe(&RcloneEvent {
+                    operation: command.operation,
+                    status: if output.success {
+                        RcloneEventStatus::Completed
+                    } else {
+                        RcloneEventStatus::Error
+                    },
+                    description: command.description.clone(),
+                    exit_code: output.exit_code,
+                    detail: (!output.success)
+                        .then(|| "rclone command exited unsuccessfully".to_string()),
+                });
+                Ok(output)
+            }
+            Err(error) => {
+                self.observer.observe(&RcloneEvent {
+                    operation: command.operation,
+                    status: RcloneEventStatus::Error,
+                    description: command.description.clone(),
+                    exit_code: None,
+                    detail: Some("rclone command could not run".to_string()),
+                });
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Injectable command boundary. Implementations must execute `program` directly, never via a
@@ -221,6 +350,20 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         &self.options
     }
 
+    pub fn with_observer<O>(
+        self,
+        observer: O,
+    ) -> RcloneArchiveBackend<ObservedRcloneCommandRunner<R, O>>
+    where
+        O: RcloneEventObserver,
+    {
+        RcloneArchiveBackend {
+            target: self.target,
+            options: self.options,
+            runner: ObservedRcloneCommandRunner::new(self.runner, observer),
+        }
+    }
+
     /// Read-only readiness probe used before qBittorrent is detached.
     pub fn check_ready(&self) -> Result<VerifiedRcloneMount> {
         if !self.target.rclone_binary.is_file() {
@@ -258,7 +401,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     }
 
     /// Create and remove a unique zero-byte object to prove the selected remote is writable.
-    /// The hidden staging directory is retained for normal archive transactions.
+    /// The configured external workspace is retained for normal archive transactions.
     pub fn check_writable(&self, probe_id: &str) -> Result<()> {
         if probe_id.is_empty()
             || !probe_id
@@ -268,7 +411,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             bail!("rclone write probe id contains unsupported characters");
         }
         self.check_ready()?;
-        let staging_root = remote_child(&self.target.remote_root, STAGING_DIRECTORY);
+        let staging_root = effective_remote_workspace_root(&self.target);
         self.ensure_remote_directory(&staging_root)?;
         let probe = remote_child(&staging_root, &format!(".write-probe-{probe_id}"));
         let output = self.run(
@@ -298,10 +441,18 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     ) -> Result<RcloneArchiveResult> {
         let paths = RemoteTransactionPaths::new(&self.target, request)?;
 
-        self.ensure_remote_directory(&paths.final_parent)?;
-        if self.remote_exists(&paths.final_path, &paths.final_parent)? {
+        self.ensure_remote_directory_as(RcloneOperation::Claim, &paths.final_parent)?;
+        if self.remote_exists_as(
+            RcloneOperation::Claim,
+            &paths.final_path,
+            &paths.final_parent,
+        )? {
             if self
-                .read_optional_marker(&paths.final_marker, &paths.final_path)?
+                .read_optional_marker_as(
+                    &paths.final_marker,
+                    &paths.final_path,
+                    RcloneOperation::CompletionMarker,
+                )?
                 .is_some()
             {
                 self.verify_committed(request, &paths)?;
@@ -330,10 +481,14 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
 
         self.copy_staging_payload(&paths)?;
         self.check_remote_payload(&paths.staging_path, &paths.final_path)?;
-        self.verify_remote_summary(&paths.final_path, &request.manifest)?;
+        self.verify_remote_summary_as(
+            RcloneOperation::FinalVerify,
+            &paths.final_path,
+            &request.manifest,
+        )?;
         if request.source_path.exists() {
             let source = source_description(request)?;
-            self.check_payload(&source, &paths.final_path)?;
+            self.check_payload_as(RcloneOperation::FinalVerify, &source, &paths.final_path)?;
         }
         self.require_matching_marker(
             &paths.final_claim,
@@ -370,9 +525,17 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         };
 
         self.ensure_remote_directory(&paths.staging_root)?;
-        let staging_exists = self.remote_exists(&paths.staging_path, &paths.staging_root)?;
+        let staging_exists = self.remote_exists_as(
+            RcloneOperation::StagingPrepare,
+            &paths.staging_path,
+            &paths.staging_root,
+        )?;
         let marker = if staging_exists {
-            self.read_optional_marker(&paths.staging_marker, &paths.staging_path)?
+            self.read_optional_marker_as(
+                &paths.staging_marker,
+                &paths.staging_path,
+                RcloneOperation::StagingVerify,
+            )?
         } else {
             None
         };
@@ -394,13 +557,18 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             None => {}
         }
 
-        self.verify_remote_summary(&paths.staging_path, &request.manifest)?;
+        self.verify_remote_summary_as(
+            RcloneOperation::StagingVerify,
+            &paths.staging_path,
+            &request.manifest,
+        )?;
         if marker.is_none() {
-            self.upload_and_verify_marker(
+            self.upload_and_verify_marker_as(
                 request,
                 paths,
                 &paths.staging_marker,
                 MarkerKind::Completion,
+                RcloneOperation::StagingVerify,
             )?;
         }
         Ok(())
@@ -411,9 +579,17 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
     ) -> Result<FinalClaimDisposition> {
-        if self.remote_exists(&paths.final_path, &paths.final_parent)? {
+        if self.remote_exists_as(
+            RcloneOperation::Claim,
+            &paths.final_path,
+            &paths.final_parent,
+        )? {
             if self
-                .read_optional_marker(&paths.final_marker, &paths.final_path)?
+                .read_optional_marker_as(
+                    &paths.final_marker,
+                    &paths.final_path,
+                    RcloneOperation::CompletionMarker,
+                )?
                 .is_some()
             {
                 self.verify_committed(request, paths)?;
@@ -437,7 +613,8 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
 
         // If another actor populated the path during the claim race, do not merge into it. A
         // matching claim with zero payload is the ownership proof for a newly-created final.
-        self.verify_remote_summary(
+        self.verify_remote_summary_as(
+            RcloneOperation::Claim,
             &paths.final_path,
             &RcloneManifestSnapshot {
                 digest_sha256: request.manifest.digest_sha256.clone(),
@@ -484,6 +661,15 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     }
 
     fn check_payload(&self, source: &SourceDescription, destination: &str) -> Result<()> {
+        self.check_payload_as(RcloneOperation::StagingVerify, source, destination)
+    }
+
+    fn check_payload_as(
+        &self,
+        operation: RcloneOperation,
+        source: &SourceDescription,
+        destination: &str,
+    ) -> Result<()> {
         let mut args = vec![OsString::from("check")];
         let file_list = match source {
             SourceDescription::Directory { path } => {
@@ -511,7 +697,7 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         };
         args.push(OsString::from("--size-only"));
         args.push(OsString::from("--one-way"));
-        let output = self.run("verify uploaded payload", args, true)?;
+        let output = self.run_as(operation, "verify uploaded payload", args, true)?;
         // Keep the exact file list alive until the synchronous child has exited.
         drop(file_list);
         self.require_success("verify uploaded payload", output)
@@ -550,6 +736,21 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         destination: &str,
         kind: MarkerKind,
     ) -> Result<()> {
+        let operation = match kind {
+            MarkerKind::Claim => RcloneOperation::Claim,
+            MarkerKind::Completion => RcloneOperation::CompletionMarker,
+        };
+        self.upload_and_verify_marker_as(request, paths, destination, kind, operation)
+    }
+
+    fn upload_and_verify_marker_as(
+        &self,
+        request: &RcloneArchiveRequest,
+        paths: &RemoteTransactionPaths,
+        destination: &str,
+        kind: MarkerKind,
+        stable_operation: RcloneOperation,
+    ) -> Result<()> {
         let marker = CompletionMarker::new(kind, request, paths);
         let mut marker_bytes = serde_json::to_vec(&marker)?;
         marker_bytes.push(b'\n');
@@ -558,7 +759,8 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             MarkerKind::Completion => "upload archive completion marker",
         };
         let temporary = TemporaryInput::create(kind.file_stem(), &marker_bytes)?;
-        let output = self.run(
+        let output = self.run_as(
+            stable_operation,
             operation,
             vec![
                 OsString::from("copyto"),
@@ -570,8 +772,15 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         )?;
         self.require_success(operation, output)?;
         let parent = remote_parent(destination).context("archive marker has no remote parent")?;
-        self.require_matching_marker(destination, &parent, kind, request, paths)
-            .with_context(|| format!("{} disappeared or changed after upload", kind.label()))
+        self.require_matching_marker_as(
+            destination,
+            &parent,
+            kind,
+            request,
+            paths,
+            stable_operation,
+        )
+        .with_context(|| format!("{} disappeared or changed after upload", kind.label()))
     }
 
     fn require_matching_marker(
@@ -582,8 +791,24 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
     ) -> Result<()> {
+        let operation = match kind {
+            MarkerKind::Claim => RcloneOperation::Claim,
+            MarkerKind::Completion => RcloneOperation::CompletionMarker,
+        };
+        self.require_matching_marker_as(marker, parent, kind, request, paths, operation)
+    }
+
+    fn require_matching_marker_as(
+        &self,
+        marker: &str,
+        parent: &str,
+        kind: MarkerKind,
+        request: &RcloneArchiveRequest,
+        paths: &RemoteTransactionPaths,
+        operation: RcloneOperation,
+    ) -> Result<()> {
         let marker = self
-            .read_optional_marker(marker, parent)?
+            .read_optional_marker_as(marker, parent, operation)?
             .with_context(|| format!("{} is missing", kind.label()))?;
         ensure_marker_matches(&marker, kind, request, paths)
     }
@@ -616,19 +841,28 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         // plus independent remote count/size check is the recovery proof.
         if request.source_path.exists() {
             let source = source_description(request)?;
-            self.check_payload(&source, &paths.final_path)?;
+            self.check_payload_as(RcloneOperation::FinalVerify, &source, &paths.final_path)?;
         }
         Ok(())
     }
 
     fn verify_remote_summary(&self, remote: &str, expected: &RcloneManifestSnapshot) -> Result<()> {
+        self.verify_remote_summary_as(RcloneOperation::FinalVerify, remote, expected)
+    }
+
+    fn verify_remote_summary_as(
+        &self,
+        operation: RcloneOperation,
+        remote: &str,
+        expected: &RcloneManifestSnapshot,
+    ) -> Result<()> {
         let mut args = vec![
             OsString::from("size"),
             OsString::from(remote),
             OsString::from("--json"),
         ];
         push_reserved_marker_excludes(&mut args);
-        let output = self.run("verify remote manifest summary", args, false)?;
+        let output = self.run_as(operation, "verify remote manifest summary", args, false)?;
         let output = self.require_success_output("verify remote manifest summary", output)?;
         let actual: RemoteSize = serde_json::from_slice(&output.stdout)
             .context("parse sanitized rclone size response")?;
@@ -644,15 +878,30 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         Ok(())
     }
 
-    fn read_optional_marker(&self, marker: &str, parent: &str) -> Result<Option<CompletionMarker>> {
-        if !self.remote_exists(marker, parent)? {
+    fn read_optional_marker_as(
+        &self,
+        marker: &str,
+        parent: &str,
+        operation: RcloneOperation,
+    ) -> Result<Option<CompletionMarker>> {
+        if !self.remote_exists_as(operation, marker, parent)? {
             return Ok(None);
         }
-        self.read_marker_contents(marker).map(Some)
+        self.read_marker_contents_as(marker, operation).map(Some)
     }
 
+    #[cfg(test)]
     fn read_marker_contents(&self, marker: &str) -> Result<CompletionMarker> {
-        let output = self.run(
+        self.read_marker_contents_as(marker, RcloneOperation::FinalVerify)
+    }
+
+    fn read_marker_contents_as(
+        &self,
+        marker: &str,
+        operation: RcloneOperation,
+    ) -> Result<CompletionMarker> {
+        let output = self.run_as(
+            operation,
             "read archive marker",
             vec![
                 OsString::from("cat"),
@@ -674,7 +923,11 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         request: &RcloneArchiveRequest,
         paths: &RemoteTransactionPaths,
     ) {
-        let exists = match self.remote_exists(&paths.staging_path, &paths.staging_root) {
+        let exists = match self.remote_exists_as(
+            RcloneOperation::StagingCleanup,
+            &paths.staging_path,
+            &paths.staging_root,
+        ) {
             Ok(exists) => exists,
             Err(error) => {
                 warn!(
@@ -689,12 +942,13 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
         if !exists {
             return;
         }
-        if let Err(error) = self.require_matching_marker(
+        if let Err(error) = self.require_matching_marker_as(
             &paths.staging_marker,
             &paths.staging_path,
             MarkerKind::Completion,
             request,
             paths,
+            RcloneOperation::StagingCleanup,
         ) {
             warn!(
                 library = %self.target.library_id,
@@ -731,11 +985,16 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     }
 
     fn ensure_remote_directory(&self, remote: &str) -> Result<()> {
+        self.ensure_remote_directory_as(RcloneOperation::StagingPrepare, remote)
+    }
+
+    fn ensure_remote_directory_as(&self, operation: RcloneOperation, remote: &str) -> Result<()> {
         // A named remote root already exists conceptually and `mkdir remote:` is not useful.
         if remote == self.target.remote_root.trim_end_matches('/') {
             return Ok(());
         }
-        let output = self.run(
+        let output = self.run_as(
+            operation,
             "create remote directory",
             vec![OsString::from("mkdir"), OsString::from(remote)],
             false,
@@ -746,7 +1005,17 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
     /// A failed stat is considered "not found" only when a separate stat of the known parent
     /// succeeds. This prevents network/auth failures from being mistaken for an empty path.
     fn remote_exists(&self, remote: &str, known_parent: &str) -> Result<bool> {
-        let output = self.run(
+        self.remote_exists_as(RcloneOperation::Probe, remote, known_parent)
+    }
+
+    fn remote_exists_as(
+        &self,
+        operation: RcloneOperation,
+        remote: &str,
+        known_parent: &str,
+    ) -> Result<bool> {
+        let output = self.run_as(
+            operation,
             "probe remote path",
             vec![
                 OsString::from("lsjson"),
@@ -759,7 +1028,8 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             return Ok(true);
         }
 
-        let parent = self.run(
+        let parent = self.run_as(
+            operation,
             "probe remote parent",
             vec![
                 OsString::from("lsjson"),
@@ -776,6 +1046,21 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
 
     fn run(
         &self,
+        operation: &str,
+        args: Vec<OsString>,
+        include_low_io_limits: bool,
+    ) -> Result<RcloneCommandOutput> {
+        self.run_as(
+            inferred_rclone_operation(operation),
+            operation,
+            args,
+            include_low_io_limits,
+        )
+    }
+
+    fn run_as(
+        &self,
+        stable_operation: RcloneOperation,
         operation: &str,
         mut args: Vec<OsString>,
         include_low_io_limits: bool,
@@ -797,6 +1082,8 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
             ));
         }
         let invocation = RcloneCommand {
+            operation: stable_operation,
+            description: operation.to_string(),
             program: self.target.rclone_binary.clone(),
             args,
             timeout: Duration::from_secs(self.options.command_timeout_secs),
@@ -853,6 +1140,27 @@ impl<R: RcloneCommandRunner> RcloneArchiveBackend<R> {
                 self.target.remote_root.as_str(),
             ],
         )
+    }
+}
+
+fn inferred_rclone_operation(description: &str) -> RcloneOperation {
+    match description {
+        "probe remote root"
+        | "probe remote path"
+        | "probe remote parent"
+        | "create remote write probe"
+        | "remove remote write probe" => RcloneOperation::Probe,
+        "create remote directory" => RcloneOperation::StagingPrepare,
+        "upload payload" => RcloneOperation::StagingUpload,
+        "verify uploaded payload" => RcloneOperation::StagingVerify,
+        "upload archive claim marker" => RcloneOperation::Claim,
+        "copy claimed remote payload" => RcloneOperation::FinalCopy,
+        "verify copied remote payload"
+        | "verify remote manifest summary"
+        | "read archive marker" => RcloneOperation::FinalVerify,
+        "upload archive completion marker" => RcloneOperation::CompletionMarker,
+        "remove committed remote staging" => RcloneOperation::StagingCleanup,
+        _ => RcloneOperation::Command,
     }
 }
 
@@ -946,7 +1254,7 @@ impl RemoteTransactionPaths {
         };
         let final_claim = remote_child(&final_path, CLAIM_MARKER);
         let final_marker = remote_child(&final_path, COMPLETION_MARKER);
-        let staging_root = remote_child(&target.remote_root, STAGING_DIRECTORY);
+        let staging_root = effective_remote_workspace_root(target);
         let staging_key = staging_key(target, request, &final_relative);
         let staging_path = remote_child(&staging_root, &staging_key);
         let staging_marker = remote_child(&staging_path, COMPLETION_MARKER);
@@ -1219,10 +1527,43 @@ fn validate_target(target: &RcloneTargetSnapshot) -> Result<()> {
     if target.rclone_config.as_os_str().is_empty() {
         bail!("rclone config path may not be empty");
     }
-    let (remote_name, _) = target
-        .remote_root
+    let (remote_name, remote_path) = validate_named_remote(&target.remote_root, "remote root")?;
+    // Empty is accepted only for recovery of layout-v1 job snapshots. New catalog-v2 libraries
+    // always persist an explicit external remote workspace.
+    if target.remote_workspace_root.is_empty() {
+        return Ok(());
+    }
+    let (workspace_name, workspace_path) =
+        validate_named_remote(&target.remote_workspace_root, "remote workspace root")?;
+    if remote_name != workspace_name {
+        bail!("rclone remote workspace must use the same named remote as the media root");
+    }
+    let remote_path = Path::new(remote_path);
+    let workspace_path = Path::new(workspace_path);
+    if remote_path == workspace_path
+        || remote_path.starts_with(workspace_path)
+        || workspace_path.starts_with(remote_path)
+    {
+        bail!("rclone remote workspace must not overlap the media root");
+    }
+    Ok(())
+}
+
+fn effective_remote_workspace_root(target: &RcloneTargetSnapshot) -> String {
+    if target.remote_workspace_root.is_empty() {
+        remote_child(&target.remote_root, STAGING_DIRECTORY)
+    } else {
+        target
+            .remote_workspace_root
+            .trim_end_matches('/')
+            .to_string()
+    }
+}
+
+fn validate_named_remote<'a>(value: &'a str, label: &str) -> Result<(&'a str, &'a str)> {
+    let (remote_name, path) = value
         .split_once(':')
-        .context("rclone remote root must be a named remote such as Google:media")?;
+        .with_context(|| format!("rclone {label} must be a named remote such as Google:media"))?;
     let mut remote_name_bytes = remote_name.bytes();
     if !remote_name_bytes
         .next()
@@ -1232,10 +1573,18 @@ fn validate_target(target: &RcloneTargetSnapshot) -> Result<()> {
     {
         bail!("rclone remote root must use a safe named remote");
     }
-    if target.remote_root.chars().any(char::is_control) {
-        bail!("rclone remote root contains a control character");
+    if value.chars().any(char::is_control) {
+        bail!("rclone {label} contains a control character");
     }
-    Ok(())
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
+    {
+        bail!("rclone {label} contains an unsafe path");
+    }
+    Ok((remote_name, path))
 }
 
 fn validate_options(options: &RcloneArchiveOptions) -> Result<()> {
@@ -1437,6 +1786,7 @@ mod tests {
             catalog_revision: 7,
             mount_path: PathBuf::from("/mnt/cloud"),
             remote_root: "Google:media".to_string(),
+            remote_workspace_root: "Google:qb-manager-archive/cloud-google".to_string(),
             rclone_binary: PathBuf::from("/usr/bin/rclone"),
             rclone_config: PathBuf::from("/run/secrets/rclone.conf"),
         }
@@ -1595,6 +1945,59 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--multi-thread-streams", "1"]));
+    }
+
+    #[test]
+    fn observed_runner_reports_success_nonzero_exit_and_runner_error() {
+        struct ErrorRunner;
+        impl RcloneCommandRunner for ErrorRunner {
+            fn run(&self, _command: &RcloneCommand) -> Result<RcloneCommandOutput> {
+                bail!("synthetic runner failure")
+            }
+        }
+
+        let command = RcloneCommand {
+            operation: RcloneOperation::FinalCopy,
+            description: "copy payload".to_string(),
+            program: PathBuf::from("/usr/bin/rclone"),
+            args: vec![OsString::from("copy")],
+            timeout: Duration::from_secs(1),
+            stdout_limit_bytes: 1024,
+            stderr_limit_bytes: 1024,
+        };
+        let events = Mutex::new(Vec::new());
+        {
+            let runner = ObservedRcloneCommandRunner::new(
+                QueueRunner::new(vec![success(Vec::new()), missing()]),
+                |event: &RcloneEvent| events.lock().unwrap().push(event.clone()),
+            );
+            assert!(runner.run(&command).unwrap().success);
+            assert!(!runner.run(&command).unwrap().success);
+        }
+        {
+            let runner = ObservedRcloneCommandRunner::new(ErrorRunner, |event: &RcloneEvent| {
+                events.lock().unwrap().push(event.clone());
+            });
+            assert!(runner.run(&command).is_err());
+        }
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.status).collect::<Vec<_>>(),
+            [
+                RcloneEventStatus::Running,
+                RcloneEventStatus::Completed,
+                RcloneEventStatus::Running,
+                RcloneEventStatus::Error,
+                RcloneEventStatus::Running,
+                RcloneEventStatus::Error,
+            ]
+        );
+        assert_eq!(events[3].exit_code, Some(3));
+        assert_eq!(events[5].exit_code, None);
+        assert!(events
+            .iter()
+            .all(|event| event.operation == RcloneOperation::FinalCopy));
     }
 
     #[test]
@@ -1758,16 +2161,20 @@ mod tests {
             success(marker_bytes(MarkerKind::Completion, &request, &paths)),
             success(Vec::new()), // purge staging
         ]);
+        let events = Mutex::new(Vec::new());
         let backend =
             RcloneArchiveBackend::with_runner(target(), RcloneArchiveOptions::default(), runner)
-                .unwrap();
+                .unwrap()
+                .with_observer(|event: &RcloneEvent| {
+                    events.lock().unwrap().push(event.clone());
+                });
 
         let result = backend.archive_after_mount_verified(&request).unwrap();
         assert_eq!(result.disposition, RcloneCommitDisposition::Committed);
-        assert!(backend.runner.outputs.lock().unwrap().is_empty());
+        assert!(backend.runner.inner().outputs.lock().unwrap().is_empty());
         assert!(root.path().join("one.mkv").is_file());
         assert!(root.path().join("two.srt").is_file());
-        let commands = backend.runner.commands.lock().unwrap();
+        let commands = backend.runner.inner().commands.lock().unwrap();
         assert!(!commands
             .iter()
             .any(|command| command.args.first().and_then(|arg| arg.to_str()) == Some("moveto")));
@@ -1822,6 +2229,35 @@ mod tests {
                 Some("copy" | "copyto")
             )
         }));
+
+        let events = events.lock().unwrap();
+        for command in commands.iter() {
+            let lifecycle = events
+                .iter()
+                .filter(|event| {
+                    event.operation == command.operation && event.description == command.description
+                })
+                .map(|event| event.status)
+                .collect::<Vec<_>>();
+            assert!(lifecycle.contains(&RcloneEventStatus::Running));
+            assert!(lifecycle.contains(&RcloneEventStatus::Completed));
+        }
+        let operations = events
+            .iter()
+            .map(|event| event.operation)
+            .collect::<std::collections::HashSet<_>>();
+        for operation in [
+            RcloneOperation::StagingPrepare,
+            RcloneOperation::StagingUpload,
+            RcloneOperation::StagingVerify,
+            RcloneOperation::Claim,
+            RcloneOperation::FinalCopy,
+            RcloneOperation::FinalVerify,
+            RcloneOperation::CompletionMarker,
+            RcloneOperation::StagingCleanup,
+        ] {
+            assert!(operations.contains(&operation), "missing {operation:?}");
+        }
     }
 
     #[test]
@@ -1983,7 +2419,7 @@ mod tests {
         assert_eq!(first.staging_path, second.staging_path);
         assert!(first
             .staging_path
-            .starts_with("Google:media/.qb-manager-staging/"));
+            .starts_with("Google:qb-manager-archive/cloud-google/"));
         assert_eq!(first.final_path, "Google:media/Movies/Example");
 
         let mut unsafe_request = request(PathBuf::from("/downloads/example"));
@@ -2015,5 +2451,16 @@ mod tests {
             target.remote_root = unsafe_root.to_string();
             assert!(validate_target(&target).is_err());
         }
+    }
+
+    #[test]
+    fn target_requires_external_workspace_on_the_same_named_remote() {
+        let mut different_remote = target();
+        different_remote.remote_workspace_root = "Other:qb-manager-archive".to_string();
+        assert!(validate_target(&different_remote).is_err());
+
+        let mut nested = target();
+        nested.remote_workspace_root = "Google:media/.workspace".to_string();
+        assert!(validate_target(&nested).is_err());
     }
 }

@@ -44,9 +44,10 @@ sudo apt-get install rclone
 
 The installer creates a locked-down service user, installs `qb-manager` plus the `qb` symlink,
 creates the starter main configuration when absent, creates the starter catalog only with a newly
-created state directory, and installs the unit. It deliberately does not start the service. On an
-upgrade it preserves ownership and modes of an existing state directory/catalog, and refuses
-symlinked or non-regular installation targets instead of following them as root.
+created state directory, and installs the unit. It deliberately does not start the service. On a
+same-major upgrade it preserves ownership and modes of an existing state directory/catalog, and
+refuses symlinked or non-regular installation targets instead of following them as root.
+`install.sh` refuses cross-major/state migration; use the atomic helper below for 1.x to 2.x.
 
 ### Prepare credentials
 
@@ -68,10 +69,14 @@ sudo chmod 0640 /etc/qb-manager/config.yaml
 
 Regenerate a Telegram bot token with BotFather; it cannot be rotated through this application.
 
-Grant the service user traversal and read/write access to only the configured download, archive,
-state, and audit locations. Group ACLs are usually preferable to changing ownership of a qB share:
+Create external workspaces before validation. They must not overlap any download or media root.
+The local-library workspace must be on the same filesystem as its media root; an rclone local
+workspace may use private state storage. Grant the service user access only where needed:
 
 ```bash
+sudo install -d -m 0700 -o qb-manager -g qb-manager \
+  /srv/media/.qb-manager-archive/local-main \
+  /var/lib/qb-manager/archive/cloud-main
 sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/qbittorrent/downloads
 sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/media/local
 ```
@@ -101,7 +106,7 @@ The local library is the initial global target; the cloud mount is host-managed 
 credentials for writes:
 
 ```yaml
-catalog_version: 1
+catalog_version: 2
 revision: 1
 assignment_epoch: 0
 active_library: local-main
@@ -110,6 +115,7 @@ libraries:
     name: Local library
     kind: local
     root: /srv/media/local
+    workspace_root: /srv/media/.qb-manager-archive/local-main
     enabled: true
     archive_enabled: true
     index_interval_secs: 1800
@@ -118,6 +124,8 @@ libraries:
     kind: rclone_mount
     mount_path: /srv/rclone/cloud
     remote_root: "cloud:Media"
+    workspace_root: /var/lib/qb-manager/archive/cloud-main
+    remote_workspace_root: "cloud:qb-manager-archive/cloud-main"
     rclone_config: /etc/qb-manager/credentials/rclone.conf
     rclone_binary: /usr/bin/rclone
     # Keep a new cloud library out of routing and indexing until all checks below pass.
@@ -153,9 +161,47 @@ sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-mai
 ```
 
 `lib check <id>` checks a selected disabled entry. `--write-test` creates and removes a probe only
-when `archive_enabled` is true; keeping `enabled` false until the probe succeeds prevents the
+when `archive_enabled` is true. Local probes occur only in `workspace_root`; remote probes occur
+only in `remote_workspace_root`, never inside a media tree. Keeping `enabled` false until the probe succeeds prevents the
 daemon from selecting the library. Enabling it does not make it the global target. Use one small
 canary assignment before considering `qb lib use cloud-main` or `qb lib use cloud-main --all`.
+
+Telegram defaults to polling and needs no inbound listener. Keep polling when the host has no
+public HTTPS name and certificate. Webhook mode must bind privately and sit behind a TLS reverse
+proxy; never publish port 8090 directly:
+
+```yaml
+notifications:
+  enabled: true
+  telegram:
+    update_mode: webhook
+    webhook:
+      public_url: https://qb.example.net/telegram/webhook
+      listen_addr: 127.0.0.1:8090
+      secret_token_file: /etc/qb-manager/credentials/telegram-webhook-secret
+```
+
+The secret file must contain 32-256 ASCII letters, digits, `_`, or `-` and follow the same
+credential ownership/mode rules as the bot token. A minimal nginx location on the TLS virtual host
+is:
+
+```nginx
+location = /telegram/webhook {
+    proxy_pass http://127.0.0.1:8090/telegram/webhook;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+}
+```
+
+Preserve Telegram's `X-Telegram-Bot-Api-Secret-Token` header (nginx does so by default). The
+receiver durably inserts a normalized update before HTTP 200 and returns 503 when SQLite/queue
+durability is unavailable. Registration, remote pending count, and local queue depth appear in
+`qb status`. A webhook-to-polling downgrade must not rely on the next startup to resolve transport
+ownership. While the current webhook daemon is still healthy, call Telegram `deleteWebhook` with
+`drop_pending_updates=false`, verify `getWebhookInfo.url` is empty, and only then change
+`update_mode: polling` and restart **only** qb-manager. Keep the bot token out of shell history and
+process arguments; use an authenticated administration client that reads the credential file.
 
 Mount the hook into the qB container, for example:
 
@@ -201,8 +247,9 @@ disk work but not qB synchronization, hook import, or callback ACK. On shutdown 
 the current phase and starts no next phase. Increasing a semaphore never creates concurrent
 cross-torrent archive workers.
 
-An rclone transaction first uploads a complete payload beneath
-`remote_root/.qb-manager-staging/`, then copies it to a claimed final path. Budget close to two
+An rclone transaction first copies and transforms the source in its external local workspace,
+uploads a complete payload beneath `remote_workspace_root`, then copies it to a claimed final path
+under `remote_root`. Budget close to two
 times the payload size on the remote during finalization, in addition to the retained local source.
 The staging purge occurs only after the final claim, payload checks, and completion marker succeed,
 and is best-effort; a failed purge can leave the hidden duplicate until an operator verifies and
@@ -269,7 +316,7 @@ The Compose file's RC tag is only a review default. For production, verify the r
 and set an immutable image reference in `deploy/.env`; do not deploy a floating tag:
 
 ```dotenv
-QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:1.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.0@sha256:VERIFIED_MANIFEST_DIGEST
 ```
 
 Inside the manager container, use paths matching its mounts:
@@ -303,13 +350,18 @@ Edit `deploy/state/libraries.yaml` for the container paths shown by
 active_library: local-main
 # Keep catalog_version, revision, assignment_epoch, and the `libraries:` key from the example.
 # local-main root: /media/local
+# local-main workspace_root: /media/.qb-manager-archive/local-main
 # cloud-main mount_path: /media/cloud
 # cloud-main remote_root: cloud:Media
+# cloud-main workspace_root: use a private writable bind outside /media/cloud
+# cloud-main remote_workspace_root: cloud:qb-manager-archive/cloud-main
 # cloud-main rclone_config: /run/credentials/rclone.conf
 # Keep cloud-main enabled/archive_enabled false until the mount/config/write checks pass.
 ```
 
-The Compose example mounts `/srv/media/local` read/write, imports the host's
+The Compose example mounts the common `/srv/media` filesystem at `/media` read/write so the local
+workspace-to-final rename does not cross separate bind-mount IDs; keep only intended library and
+workspace paths below that parent. It imports the host's
 `/srv/rclone/cloud` mount read-only with `rslave` propagation, and mounts the credentials directory
 read-only. It intentionally does not grant `/dev/fuse`, `CAP_SYS_ADMIN`, or mount privileges. Start
 and verify the host rclone mount first; use `findmnt -o TARGET,FSTYPE,PROPAGATION
@@ -345,7 +397,7 @@ Do not start the long-running service first. Run these as the exact service/cont
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml doctor
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib check
 sudo -u qb-manager qb --config /etc/qb-manager/config.yaml run --once --dry-run
-sudo -u qb-manager qb --config /etc/qb-manager/config.yaml status
+sudo -u qb-manager qb --config /etc/qb-manager/config.yaml status --once
 ```
 
 For Compose:
@@ -402,32 +454,74 @@ standard version first line, embedded commit, and ELF target. If `gh` is availab
 be verified before deployment:
 
 ```bash
-sha256sum -c qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz.sha256
-gh attestation verify qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz \
+sha256sum -c qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
   --repo OWNER/qb-manager
 ```
 
-For the first non-root migration, stop only qb-manager after switching safety to observe. Checkpoint
-and back up SQLite; make state/log/runtime paths `qb-manager:qb-manager` `0700`; keep config and
-credentials `root:qb-manager` `0640`; provision the shared hook as `2770`; copy a dedicated
-read-only rclone config outside `/root`; and update the catalog atomically. Remove any root-user
-unit override. The shipped unit keeps storage paths on their original mounts for atomic rename and
-adds `ProtectHome`, `PrivateDevices`, `ProtectProc`, and `ProcSubset` hardening.
+For 1.x to 2.x, first require the old binary to report observe and `quiescent=true`. Stop only
+qb-manager, checkpoint/integrity-check and back up SQLite plus config, catalog, runtime settings,
+units, links, and permissions. Create empty external local workspaces. As `qb-manager`, dry-run then
+apply `qb lib migrate-catalog`, supplying a local workspace for every archive-enabled library and a
+non-overlapping remote workspace for each archive-enabled rclone library. Use `--disable-archive`
+for a browse/index-only remote when no safe remote workspace can exist. Only after catalog v2 is
+durable may 2.x open SQLite and migrate schema v3 to v4. Still offline and as the service user, run
+`jobs list --json`, doctor, `lib check`, strict dry-run, and one-shot JSON status. Root is used only
+for directories, backups, symlinks, and systemd; config-loading commands run as root can fail
+credential ownership checks.
 
-The generic atomic helper verifies/stages/fsyncs the archive, switches safety to observe, requires
-quiescence, stops only qb-manager, checks and backs up SQLite/config/catalog/unit/link metadata,
-atomically switches `/opt/qb-manager/current`, starts under the service account, and rolls the
-symlink back on failure:
+The atomic helper enforces that ordering. Workspace mappings are whitespace-separated environment
+values in `ID=VALUE` form (values cannot contain whitespace or glob characters). It creates mapped
+local workspaces as `qb-manager:qb-manager 0700`. On any post-migration failure it restores the
+pre-migration config/catalog/runtime settings and database, removes new WAL/SHM, verifies integrity,
+then and only then may it restart the 1.x binary:
 
 ```bash
 sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
-  ./scripts/deploy-atomic.sh 1.0.0-rc.2 COMMIT_SHA_12 \
-  qb-manager-1.0.0-rc.2-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+  QB_MANAGER_CATALOG_WORKSPACES='local-main=/srv/media/.qb-manager-archive/local-main cloud-main=/var/lib/qb-manager/archive/cloud-main' \
+  QB_MANAGER_CATALOG_REMOTE_WORKSPACES='cloud-main=cloud:qb-manager-archive/cloud-main' \
+  ./scripts/deploy-atomic.sh 2.0.0-rc.1 COMMIT_SHA_12 \
+  qb-manager-2.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
 ```
 
-It waits for two 300-second observe maintenance cycles by default. Keep the RC in observe for
-those cycles, then switch to active and begin a continuous 24-hour soak. Any code/config change or
-qb-manager abnormal restart resets that clock. Verify idle five-minute average CPU `<1%` (target
+For a browse/index-only remote, omit its workspace mappings and add, for example,
+`QB_MANAGER_CATALOG_DISABLE_ARCHIVE='cloud-main'`. `QB_MANAGER_STATE_DB` and
+`QB_MANAGER_CATALOG_FILE`, when used, must exactly match the paths in the selected configuration.
+Never start the old binary against catalog v2 or schema v4. The pre-migration runtime-settings
+backup is intentionally taken after the observe transition, so an automatically restored old
+service remains in observe mode.
+
+After the backup is durable and before any catalog/database change, the helper atomically installs
+`/etc/systemd/system/qb-manager.service.d/99-qb-manager-deployment-inhibit.conf`. Its persistent
+`ConditionPathExists=/etc/qb-manager/.deployment-service-start-allowed` condition is tested with
+the old service still on v1/v3: with no allow file, a reboot, `Restart=`, dependency activation, or
+manual start cannot launch either binary. The allow file is created as `root:root 0600` only after
+`current` points to the candidate and the ingress marker below has been validated by that exact
+binary.
+
+Before the candidate daemon starts, the helper also creates the persistent root-owned
+`/etc/qb-manager/.deployment-ingress-gate.yaml` marker and requires the staged binary to report
+`deployment_ingress_gated: true`. A gated process is observe-only for its entire lifetime. It may
+refresh a read-only qB snapshot, but it does not create, watch, import, or delete the hook inbox;
+claim legacy codec/duplicate queues; start Telegram polling or webhook reception; acknowledge
+callbacks; execute queued updates; send startup/menu/poll notifications; or flush the notification
+outbox. The marker is under a root-owned non-writable directory and survives a host reboot, so the
+candidate-validation window remains fail-closed. Its release/commit and gated transport state are
+visible in `qb status --json` and the daemon journal. Together, the start inhibitor protects the
+offline migration and the ingress marker protects the running candidate.
+
+The helper waits for two 300-second gated observe cycles by default. After every rollback-relevant
+check and the deployment manifest are durable, it removes and fsyncs the allow file, stops only
+qb-manager, removes the ingress marker, crosses the explicit no-database-rollback commit boundary,
+then removes the exact inhibitor and starts a fresh ungated process. Any pre-commit failure first
+closes the allow condition and stops the candidate, restores v1/v3 data before old links, removes
+the ingress marker and exact inhibitor, reloads systemd, and confirms the prior service is active.
+Any post-commit failure stops qb-manager and preserves current/schema-v4 state; restoring the old
+database could lose already acknowledged ingress and is forbidden.
+
+Keep the RC in observe after those cycles, then switch to active and begin a continuous 24-hour
+soak. Any code/config change or qb-manager abnormal restart resets that clock. Verify idle
+five-minute average CPU `<1%` (target
 `<0.5%`), idle RSS `<32 MiB`, 24-hour peak `<128 MiB`, callback ACK `<1s`, no unresolved jobs, and
 an unchanged dependency baseline. A failed observe phase may restore the saved config/hook/unit and
 SQLite backup before restarting the prior symlink. After active creates a new archive job, do not
@@ -435,7 +529,7 @@ blindly restore SQLite; inspect its durable phase using [Recovery](recovery.md).
 
 After success, remove only upload/temp/failed release paths recorded by the deployment manifest.
 Retain the formal release, its RC, and one root-only backup for seven days. After seven clean days,
-remove the old pre-1.0 release, RC, old backup, and temporary ACL inventory; never clean Docker,
-media, rclone staging, credentials, mounts, or unrelated logs.
+remove superseded releases, RCs, old backups, and temporary ACL inventories; never clean Docker,
+media, archive workspaces, credentials, mounts, or unrelated logs.
 
 See [Recovery](recovery.md) before touching in-flight staging paths.

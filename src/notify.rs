@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
@@ -43,7 +44,7 @@ pub struct Notifier {
     bot_username: Arc<OnceLock<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallbackAction {
     pub id: String,
     pub data: String,
@@ -56,12 +57,26 @@ pub struct CallbackAction {
     pub document: Option<TelegramDocument>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramDocument {
     pub file_id: String,
     pub file_name: String,
     pub mime_type: String,
     pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramUpdateEnvelope {
+    pub update_id: i64,
+    pub action: CallbackAction,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelegramWebhookInfo {
+    pub url: String,
+    pub pending_update_count: u64,
+    pub last_error_date: Option<i64>,
+    pub last_error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +188,99 @@ impl Notifier {
 
     fn api_url(&self, method: &str) -> String {
         format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
+    }
+
+    pub async fn set_webhook(&self, public_url: &str, secret_token: &str) -> Result<()> {
+        let response = self
+            .client
+            .post(self.api_url("setWebhook"))
+            .json(&json!({
+                "url": public_url,
+                "secret_token": secret_token,
+                "allowed_updates": ["callback_query", "message"],
+                "max_connections": 1,
+                "drop_pending_updates": false
+            }))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram setWebhook: {}", error.without_url()))?;
+        self.require_telegram_ok(response, "setWebhook", &[secret_token])
+            .await
+    }
+
+    pub async fn delete_webhook(&self) -> Result<()> {
+        let response = self
+            .client
+            .post(self.api_url("deleteWebhook"))
+            .json(&json!({"drop_pending_updates":false}))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram deleteWebhook: {}", error.without_url()))?;
+        self.require_telegram_ok(response, "deleteWebhook", &[])
+            .await
+    }
+
+    pub async fn webhook_info(&self) -> Result<TelegramWebhookInfo> {
+        let response = self
+            .client
+            .post(self.api_url("getWebhookInfo"))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram getWebhookInfo: {}", error.without_url()))?;
+        let status = response.status();
+        let bytes = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram getWebhookInfo failed: HTTP {status}");
+        }
+        let value: Value = serde_json::from_slice(&bytes).context("parse getWebhookInfo")?;
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            bail!("Telegram getWebhookInfo was not accepted");
+        }
+        Ok(TelegramWebhookInfo {
+            url: value
+                .pointer("/result/url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            pending_update_count: value
+                .pointer("/result/pending_update_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            last_error_date: value
+                .pointer("/result/last_error_date")
+                .and_then(Value::as_i64),
+            last_error_message: value
+                .pointer("/result/last_error_message")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    async fn require_telegram_ok(
+        &self,
+        response: reqwest::Response,
+        operation: &str,
+        extra_secrets: &[&str],
+    ) -> Result<()> {
+        let status = response.status();
+        let body = read_text_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success()
+            || serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("ok").and_then(Value::as_bool))
+                != Some(true)
+        {
+            let mut secrets = vec![self.bot_token.as_str()];
+            secrets.extend_from_slice(extra_secrets);
+            bail!(
+                "Telegram {operation} failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&body, &secrets)
+            );
+        }
+        Ok(())
     }
 
     pub async fn download_management_document(
@@ -1071,13 +1179,25 @@ impl Notifier {
 
     /// Result-returning polling API used by the daemon so transport failures can be backed off.
     pub async fn try_poll_callbacks(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+        Ok(self
+            .try_poll_update_envelopes(offset)
+            .await?
+            .into_iter()
+            .map(|envelope| envelope.action)
+            .collect())
+    }
+
+    pub async fn try_poll_update_envelopes(
+        &self,
+        offset: &mut i64,
+    ) -> Result<Vec<TelegramUpdateEnvelope>> {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        self.poll_callbacks_inner(offset).await
+        self.poll_updates_inner(offset).await
     }
 
-    async fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+    async fn poll_updates_inner(&self, offset: &mut i64) -> Result<Vec<TelegramUpdateEnvelope>> {
         let url = self.api_url("getUpdates");
         let body = json!({
             "offset": *offset,
@@ -1115,98 +1235,116 @@ impl Notifier {
             if let Some(id) = upd.get("update_id").and_then(|x| x.as_i64()) {
                 *offset = id + 1;
             }
-            let (cq, is_message) = if let Some(value) = upd.get("callback_query") {
-                (value, false)
-            } else if let Some(value) = upd.get("message") {
-                (value, true)
-            } else {
-                continue;
-            };
-            let data = cq
-                .get(if is_message { "text" } else { "data" })
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let id = if is_message {
-                String::new()
-            } else {
-                cq.get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let chat_id = cq
-                .pointer(if is_message {
-                    "/chat/id"
-                } else {
-                    "/message/chat/id"
-                })
-                .and_then(|x| {
-                    x.as_i64()
-                        .map(|n| n.to_string())
-                        .or_else(|| x.as_str().map(|s| s.to_string()))
-                })
-                .unwrap_or_default();
-            let message_id = cq
-                .pointer(if is_message {
-                    "/message_id"
-                } else {
-                    "/message/message_id"
-                })
-                .and_then(|x| x.as_i64());
-            let from_user_id = cq
-                .pointer("/from/id")
-                .and_then(|value| value.as_i64())
-                .unwrap_or_default();
-            let from_username = cq
-                .pointer("/from/username")
+            if let Some(envelope) = self.parse_update(upd)? {
+                out.push(envelope);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse and authorize one Telegram update identically for polling and webhook transports.
+    pub fn parse_update(&self, update: &Value) -> Result<Option<TelegramUpdateEnvelope>> {
+        let update_id = update
+            .get("update_id")
+            .and_then(Value::as_i64)
+            .context("Telegram update is missing update_id")?;
+        if update_id < 0 {
+            bail!("Telegram update_id cannot be negative");
+        }
+        let (cq, is_message) = if let Some(value) = update.get("callback_query") {
+            (value, false)
+        } else if let Some(value) = update.get("message") {
+            (value, true)
+        } else {
+            return Ok(None);
+        };
+        let data = cq
+            .get(if is_message { "text" } else { "data" })
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = if is_message {
+            String::new()
+        } else {
+            cq.get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_string();
-            let chat_type = cq
-                .pointer(if is_message {
-                    "/chat/type"
-                } else {
-                    "/message/chat/type"
-                })
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let is_group = matches!(chat_type, "group" | "supergroup");
-            let document = if is_message {
-                cq.get("document").and_then(|value| {
-                    Some(TelegramDocument {
-                        file_id: value.get("file_id")?.as_str()?.to_string(),
-                        file_name: value
-                            .get("file_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        mime_type: value
-                            .get("mime_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        file_size: value
-                            .get("file_size")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(u64::MAX),
-                    })
-                })
+                .to_string()
+        };
+        let chat_id = cq
+            .pointer(if is_message {
+                "/chat/id"
             } else {
-                None
-            };
-            if !self.management_enabled && chat_id != self.chat_id {
-                warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
-                continue;
-            }
-            if !self.management_enabled
-                && !self.allowed_user_ids.is_empty()
-                && !self.allowed_user_ids.contains(&from_user_id)
-            {
-                warn!(from_user_id, "ignore callback from unauthorized user");
-                continue;
-            }
-            out.push(CallbackAction {
+                "/message/chat/id"
+            })
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .map(|number| number.to_string())
+                    .or_else(|| value.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let message_id = cq
+            .pointer(if is_message {
+                "/message_id"
+            } else {
+                "/message/message_id"
+            })
+            .and_then(Value::as_i64);
+        let from_user_id = cq
+            .pointer("/from/id")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        let from_username = cq
+            .pointer("/from/username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let chat_type = cq
+            .pointer(if is_message {
+                "/chat/type"
+            } else {
+                "/message/chat/type"
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_group = matches!(chat_type, "group" | "supergroup");
+        let document = is_message
+            .then(|| cq.get("document"))
+            .flatten()
+            .and_then(|value| {
+                Some(TelegramDocument {
+                    file_id: value.get("file_id")?.as_str()?.to_string(),
+                    file_name: value
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    mime_type: value
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    file_size: value
+                        .get("file_size")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX),
+                })
+            });
+        if !self.management_enabled && chat_id != self.chat_id {
+            warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
+            return Ok(None);
+        }
+        if !self.management_enabled
+            && !self.allowed_user_ids.is_empty()
+            && !self.allowed_user_ids.contains(&from_user_id)
+        {
+            warn!(from_user_id, "ignore callback from unauthorized user");
+            return Ok(None);
+        }
+        Ok(Some(TelegramUpdateEnvelope {
+            update_id,
+            action: CallbackAction {
                 id,
                 data,
                 message_id,
@@ -1216,9 +1354,8 @@ impl Notifier {
                 is_group,
                 is_message,
                 document,
-            });
-        }
-        Ok(out)
+            },
+        }))
     }
 
     pub async fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<()> {

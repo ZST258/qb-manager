@@ -2,10 +2,10 @@
 
 ## Supported versions
 
-The latest 1.x release receives security fixes. During the release-candidate period, fixes land in
-the newest 1.0 RC and are carried into the stable 1.x line; older 0.x versions are unsupported.
-The `main` branch may contain unreleased behavior but must retain config v2, catalog v1, and SQLite
-schema v3 compatibility throughout 1.x.
+The latest 2.x release receives security fixes. During the release-candidate period, fixes land in
+the newest 2.0 RC and are carried into the stable 2.x line; 0.x and 1.x are unsupported after the
+2.0 stable release. The 2.x compatibility surface is config v2, catalog v2, SQLite schema v4, and
+the documented meanings of existing status JSON fields; new fields may be additive.
 
 ## Reporting a vulnerability
 

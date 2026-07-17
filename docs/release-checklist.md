@@ -3,12 +3,12 @@
 [简体中文](release-checklist.zh-CN.md) · English
 
 This checklist is a hard gate. A failed security check, unresolved Critical/High finding, changed
-production dependency baseline, or missed soak target blocks promotion to stable 1.0.0.
+production dependency baseline, or missed soak target blocks promotion to stable 2.0.0.
 
 ## Repository and source gate
 
 - [ ] `Cargo.toml`, the qb-manager entry in `Cargo.lock`, the tag, CLI first version line, and the
-      Changelog heading are identical. Run `scripts/check-release.sh v1.0.0-rc.2`.
+      Changelog heading are identical. Run `scripts/check-release.sh v2.0.0-rc.1`.
 - [ ] The tag points at the reviewed `main` commit and cannot be moved or deleted.
 - [ ] `cargo fmt --all --check`, Clippy with `-D warnings`, all target/doc/integration tests, MSRV
       1.88.0, stable forward-compatibility, and the benchmark job pass.
@@ -38,8 +38,8 @@ production dependency baseline, or missed soak target blocks promotion to stable
       exist. The draft Release was created only after every artifact finished.
 - [ ] The workflow downloaded every uploaded asset again and verified checksums and SBOM bytes
       before publishing.
-- [ ] RC images have only the immutable RC tag. `1.0`, `1`, and `latest` move only after a stable
-      Release is published; production records the immutable `1.0.0@sha256:…` digest.
+- [ ] RC images have only the immutable RC tag. `2.0`, `2`, and `latest` move only after a stable
+      Release is published; production records the immutable `2.0.0@sha256:…` digest.
 
 ## Deployment and soak gate
 
@@ -48,10 +48,21 @@ production dependency baseline, or missed soak target blocks promotion to stable
       dependencies are healthy.
 - [ ] Switch safety to observe and verify the downloaded checksum, attestation, version, commit,
       and x86_64 GNU ELF before staging.
-- [ ] Stage and fsync the complete release under `/opt/qb-manager/releases/<version>-<commit>/`;
-      run its configuration check and strict dry-run before stopping anything.
+- [ ] Safely inspect, normalize, and fsync the complete release stage. Do not let a 2.x staged
+      binary load catalog v1 or schema v3 before the old service has stopped and backups exist.
 - [ ] Stop only `qb-manager.service`. Checkpoint/integrity-check SQLite and back up config, catalog,
       state, runtime settings, unit/drop-ins, hook, old binary, and an ownership/mode manifest.
+- [ ] Before any migration write, verify the persistent systemd start inhibitor is root-owned,
+      its allow file is absent, and a test start remains inactive with `ConditionResult=no`. Create
+      the allow file only after `current` is 2.x and that binary reports the matching persistent
+      ingress marker. At commit/rollback, close allow before stopping and preserve the documented
+      data → links → marker → inhibitor ordering.
+- [ ] For 1.x → 2.x, dry-run then apply `qb lib migrate-catalog` as `qb-manager`, providing an
+      external local workspace for every archive-enabled library and a non-overlapping remote
+      workspace for every archive-enabled rclone library. Disable archive for browse-only roots
+      that cannot satisfy the boundary. Then open SQLite through the supported v3 → v4 migration.
+- [ ] Still offline and as `qb-manager`, run staged `jobs list --json`, doctor, library check,
+      strict dry-run, and one-shot JSON status; require observe and `quiescent=true`.
 - [ ] Run as the `qb-manager` user. State/log directories are `0700`; config/credentials are
       `root:qb-manager 0640`; the hook inbox is `root:qb-manager 2770`; source/destination ACLs are
       precise and no service owns files that previously belonged to qBittorrent or the media
@@ -80,6 +91,8 @@ production dependency baseline, or missed soak target blocks promotion to stable
       temporary ACL manifests. Never clean media, Docker, rclone staging, credentials, mounts, or
       other services' logs.
 
-Rollback from observe stops only qb-manager, atomically restores the old symlink and backed-up
-qb-manager files, then starts the old service. Once active created a new archive job, inspect its
+Rollback from observe stops only qb-manager, atomically restores the old symlink plus pre-migration
+config, catalog, runtime settings, and SQLite database, removes the new WAL/SHM, verifies database
+integrity, then starts the old service. A 1.x binary must never be started against catalog v2 or
+schema v4. Once active created a new archive job, inspect its
 durable phase offline; never blindly restore an older database.

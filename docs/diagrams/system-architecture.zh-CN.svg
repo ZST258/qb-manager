@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="840" viewBox="0 0 1600 840" role="img" aria-labelledby="title desc">
-  <title id="title">qb-manager 1.0 四层系统架构</title>
+  <title id="title">qb-manager 2.0 四层系统架构</title>
   <desc id="desc">交互层、适配层、业务 worker 层和持久化/外部系统层。主循环持久化入队，单归档 worker 串行执行；Telegram callback 使用独立有界 executor。</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 Z" fill="#333333"/></marker>
@@ -28,8 +28,8 @@
     <rect class="node" x="480" y="460" width="280" height="60"/><text class="t" x="620" y="485"><tspan x="620">有界 callback executor</tspan><tspan x="620" dy="17">64 槽 / ACK ≤ 1 秒</tspan></text>
     <rect class="node" x="820" y="460" width="280" height="60"/><text class="t" x="960" y="485" font-weight="700"><tspan x="960">单归档 worker</tspan><tspan x="960" dy="17">detach → optimize → commit → clean</tspan></text>
     <rect class="node" x="1160" y="460" width="280" height="60"/><text class="t" x="1300" y="485"><tspan x="1300">共享低 IO 工作</tspan><tspan x="1300" dy="17">codec / duplicate / 媒体库索引</tspan></text>
-    <rect class="node" x="140" y="640" width="280" height="78" rx="18"/><text class="t" x="280" y="671"><tspan x="280">SQLite schema v3</tspan><tspan x="280" dy="17">归档 phase / action / outbox</tspan></text>
-    <rect class="node" x="480" y="640" width="280" height="78"/><text class="t" x="620" y="671"><tspan x="620">config v2 + catalog v1</tspan><tspan x="620" dy="17">runtime settings / 凭据文件</tspan></text>
+    <rect class="node" x="140" y="640" width="280" height="78" rx="18"/><text class="t" x="280" y="671"><tspan x="280">SQLite schema v4</tspan><tspan x="280" dy="17">归档 telemetry / Telegram 队列</tspan></text>
+    <rect class="node" x="480" y="640" width="280" height="78"/><text class="t" x="620" y="671"><tspan x="620">config v2 + catalog v2</tspan><tspan x="620" dy="17">runtime settings / 凭据文件</tspan></text>
     <rect class="node" x="820" y="640" width="280" height="78" rx="18"/><text class="t" x="960" y="671"><tspan x="960">qBittorrent + Telegram API</tspan><tspan x="960" dy="17">精确读取 / gated mutation</tspan></text>
     <rect class="node" x="1160" y="640" width="280" height="78" rx="18"/><text class="t" x="1300" y="671"><tspan x="1300">本地 / rclone 媒体</tspan><tspan x="1300" dy="17">ffprobe + ffmpeg 子进程</tspan></text>
   </g>
@@ -39,5 +39,5 @@
     <path class="edge" d="M420 490H820"/><rect x="565" y="476" width="110" height="18" fill="#f5f5f5"/><text class="q" x="620" y="489">durable queue</text>
     <path class="edge" d="M280 520V640"/><path class="edge" d="M620 520V590H960V640"/><path class="edge" d="M960 520V600H1300V640"/><path class="edge" d="M1300 520V640"/>
   </g>
-  <text class="c" x="800" y="800">图：qb-manager 1.0 四层系统架构</text>
+  <text class="c" x="800" y="800">图：qb-manager 2.0 四层系统架构</text>
 </svg>

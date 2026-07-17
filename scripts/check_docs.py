@@ -273,10 +273,10 @@ def validate_diagrams() -> None:
         "Single archive worker",
         "durable phase boundaries",
         "disk_io_concurrency = 1",
-        "Bounded queue (64)",
+        "SQLite queue (≤ 1024)",
         "单归档 worker",
         "durable phase 边界",
-        "有界队列（64）",
+        "SQLite 队列（≤ 1024）",
     ):
         if marker not in low_io:
             fail(f"low-I/O diagram is missing current worker/queue marker: {marker}")

@@ -10,20 +10,21 @@
 [可编辑 Draw.io 源文件](diagrams/system-architecture.drawio)
 
 Draw.io 可直接打开该源文件；两个页面都是使用内置形状与 Helvetica 的可编辑 mxGraph XML。
-建议图题/引用：“qb-manager 1.0 四层系统架构”，来源为本仓库
+建议图题/引用：“qb-manager 2.0 四层系统架构”，来源为本仓库
 `docs/diagrams/system-architecture.drawio`。
 
 ## 运行模型
 
 系统分为交互、适配、业务 worker、持久化/外部系统四层。qBittorrent 状态
 通过 Web API 增量同步或可选的 Docker 完成钩子 inbox 进入系统；媒体库定义来自
-`libraries.yaml`；任务、重试、操作、观察记录和通知 outbox 保存在 SQLite WAL 中。本地归档
-使用文件系统操作，云归档则直接通过 rclone CLI 写入，而不是通过 FUSE 挂载写入。
+`libraries.yaml`；任务、重试、操作、观察、归档 activity/event、规范化 Telegram update 和通知
+outbox 保存在 SQLite WAL 中。所有归档变换都在外部本地 workspace 中进行；本地库只接收
+一次最终文件系统发布，云库则通过 rclone CLI 而非 FUSE 发布。
 
 qB 快照通常每 15 秒刷新一次，完整维护通常每五分钟执行一次。完成钩子可唤醒轻量处理，
 但它只是分析提示，不是归档授权。主循环只校验候选并持久化入队，单归档 worker 在共享磁盘
-permit 下负责 detach 到 cleanup。Telegram `getUpdates`、64 项 callback executor 与 outbox
-均为独立任务；callback 入队后一秒内确认，不会排在归档 IO 之后。
+permit 下负责 detach 到 cleanup。Telegram polling 或私有 webhook receiver 只负责规范化并持久化
+update，单 executor 消费该队列，outbox 另为独立任务；归档 IO 不会阻塞 update 接收。
 
 ## 模块边界
 
@@ -36,9 +37,9 @@ permit 下负责 detach 到 cleanup。Telegram `getUpdates`、64 项 callback ex
 | `automation` | 失败关闭的新任务标签与按完整哈希复核的强制启动归一化 |
 | `runtime_settings` | 类型化热更新白名单、加锁原子覆盖与脱敏查询 |
 | `hooks` | 原子 inbox 监听、校验、SQLite 导入、重试和隔离 |
-| `state` | SQLite 迁移、实例锁、重试、outbox、观察、操作、指定和归档任务 |
-| `archive` | 资格、路由认领、不可变任务状态、脱离、优化、后端提交和清理 |
-| `archive_backend` | rclone 暂存、claim/完成标记、校验和有界子进程执行 |
+| `state` | SQLite 迁移、实例锁、归档 telemetry、Telegram update 队列、重试、outbox、操作、指定和 job |
+| `archive` | 资格、源/workspace 身份冻结、脱离、workspace 变换、发布和清理 |
+| `archive_backend` | 本地不覆盖发布、rclone 远端 workspace、claim/完成标记、校验和有界子进程 |
 | `notify` / `telegram_actions` | 本地化转义 HTML、传输、授权、确认和破坏性操作实时复核 |
 | `telegram_management` / `torrent_control` | 单 Admin 群组审批、现代控制卡片、必需标签任务命令和最终实时复核 |
 | `codec` / `faststart` | 有界媒体探测和可选的无转码重封装 |
@@ -54,7 +55,7 @@ permit 下负责 detach 到 cleanup。Telegram `getUpdates`、64 项 callback ex
 
 [可编辑 Draw.io 源文件](diagrams/library-routing.drawio)
 
-v2 主配置指向独立维护的 `libraries.yaml`。CLI 写入方获取 catalog 排它锁，校验完整替换内容，
+v2 主配置指向独立维护的 catalog-v2 `libraries.yaml`。CLI 写入方获取 catalog 排它锁，校验完整替换内容，
 再以 `write + fsync + rename` 发布；手工替换无效时，运行时重载会继续使用上次有效快照。
 每个条目有稳定 ID，以及 `local` 或 `rclone_mount` 后端。
 
@@ -100,22 +101,24 @@ planned → detaching → detached → optimized → committed → cleaning → 
 
 1. 解析选定媒体库，检查启用状态/健康和目标冲突，捕获准确 qB 文件清单，要求至少存在一个
    会保留且优先级不为 `0` 的文件，再持久化 `planned`。冲突策略可以失败或选择后缀，但绝不
-   合并目录树。canonical 后直接位于下载根的普通文件会获得纯编号/源 stem 包装目录，媒体
-   basename 保持不变；嵌套文件和目录任务继续使用常规 organizer 命名。
-2. 预检前校验实时哈希、管理标签、停止做种状态和源路径，执行后端专属预检，再在最后安全点
+   合并目录树。下载根单文件、嵌套文件和目录任务统一使用纯番号/源名称回退包装目录，不追加
+   hash，并保留媒体 basename；媒体库已有内容不会被重命名。
+2. 预检前校验并冻结实时源身份、外部 workspace/root 身份、管理标签、停止做种状态和
+   源路径。预检可创建并移除精确 workspace probe，但不创建 job payload，也不探测媒体库根。再在最后安全点
    重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；只有后续
    精确查询证明哈希消失后才记录 `detached`。
-3. 仅在路径、类型、大小和身份校验后，删除清单中低于 `rules.min_file_size_mb` 的文件并移除
-   空目录；随后执行条件式 Faststart，并记录 `optimized`。
-4. 持久化捕获优化后布局与清理身份，提交前要求 qB 中不存在准确哈希，再执行固定的本地或
-   rclone 后端。
+3. 把未变更的冻结源复制到 `<workspace_root>/<job-id>/payload`，验证完整布局。只从该副本
+   删除清单中低于 `rules.min_file_size_mb` 的文件，移除空目录，再只在其中执行条件式
+   Faststart，验证并记录 `optimized`。
+4. 持久化优化后布局，发布前要求 qB 中不存在准确哈希，再执行固定的本地或 rclone
+   后端。在此步之前媒体库从未被写入。
 5. 目标得到持久化证明后记录 `committed`，再次校验目标、重复准确 qB 不存在检查，认领
    `cleaning`，只删除授权的源条目，最后记录 `completed`。
 
 归档时的小文件删除独立于 `skip_small_files.enabled`。该开关只控制下载期间把 qB 文件优先级
 设为零。detach 前，如果清单中没有任何大小不低于 `rules.min_file_size_mb` 且优先级不为 `0`
 的文件，系统会拒绝归档并把 torrent 留在 qB；如需归档清理保留所有文件，应把阈值设为 `0`。
-Faststart 仅在
+删除和 Faststart 变换只在外部 workspace 中运行，不会在下载或媒体库树中运行。Faststart 仅在
 `enabled`、`on_archive` 和持久化 `codec_ok` 门禁均为真，且配置扩展名需要 moov 位置、轨道
 映射或时间戳处理时运行（`only_if_needed: false` 也会强制处理）。启用编码检查时，只有 `ok`
 结果会打开该任务门禁；禁用编码检查则会让它为真。Faststart 使用 stream copy，不会转码。默认
@@ -126,8 +129,8 @@ Faststart 仅在
 ### qB 实时检查与恢复
 
 正常首次处理会在 detach 认领前立即执行最后一次实时 GET。delete 返回 2xx 并不能证明任务
-已消失；必须立即精确 GET 且没有匹配哈希，才能进入 `detached` 或执行任何归档文件系统修改。
-哈希仍存在、查询错误或超时都会让 job 保持 `detaching` 并保留源。恢复使用相同的失败关闭
+已消失；必须立即精确 GET 且没有匹配哈希，才能进入 `detached` 或创建外部 job workspace。
+哈希仍存在、查询错误或超时都会让 job 保持 `detaching`，保留源并且不触碰媒体库根。恢复使用相同的失败关闭
 规则：
 
 - 中断于 `detaching` 的任务会查询 qB：哈希仍存在则退回 `planned`，不存在才进入
@@ -145,13 +148,14 @@ Faststart 仅在
 
 ### 本地后端
 
-任务会绑定规范化媒体库根、优化后的“路径+长度”布局，以及可用时的 Unix device/inode
-身份。任务专属 claim 与内部/最终标记可防止系统接管无关的暂存或目标目录树。
+任务会绑定规范化媒体库与 workspace 根、其挂载身份、冻结源和优化后的“路径+长度”布局。
+Unix 上的源/根身份包含 device、inode、纳秒 mtime/ctime、mode、路径和长度。workspace 必须位于所有下载/媒体库根之外，并与选定
+本地媒体库在同一文件系统。
 
-同一文件系统上，源会被重命名到任务暂存，再把暂存重命名为最终目标。因此原源路径通常在
-提交期间已经消失；后续源清理通常只是通过校验的空操作，并不是第二次删除完整源目录树。
-跨文件系统时，qb-manager 会检查空间、复制到目标侧暂存、同步并校验目录树，再把暂存重命名
-到最终目标；只有通过 committed/实时 qB 门禁后，才删除仍存在且属于清单的源。
+变换前总是先把原源复制到 job 专属 workspace。复制、清理、Faststart 和验证完成后，Linux
+`renameat2(RENAME_NOREPLACE)` 把 workspace payload 直接移到最终目标。这是唯一一次媒体库根写入；
+已有目标绝不覆盖或合并。只有通过 committed/实时 qB 门禁后，才按身份删除仍存在的原源
+并清理空 workspace job 目录。
 
 本地标记包含完整的相对路径/长度和目录布局，并把它绑定到捕获的清理身份；它不会计算媒体
 字节哈希，因此无法证明同长度内容未损坏。
@@ -159,10 +163,12 @@ Faststart 仅在
 ### rclone 后端
 
 云端数据通过 rclone CLI 直接写入捕获的 remote。配置的挂载点只用于挂载健康检查和媒体
-访问；搜索与重复索引同样通过 rclone CLI 读取媒体库当前配置的 `remote_root`。后端上传到
-任务唯一暂存，以 `rclone check --size-only` 比较源与暂存，核对聚合文件数/字节数，创建不可变最终
+访问；搜索与重复索引同样通过 rclone CLI 读取媒体库当前配置的 `remote_root`。后端把优化后
+本地 workspace 上传到不重叠的 `remote_workspace_root` 下任务唯一树，以 `rclone check
+--size-only` 比较 workspace 与暂存，核对聚合文件数/字节数，创建不可变最终
 claim，把暂存复制到最终远端路径，校验暂存/最终目标（源仍存在时还会再次与源比较），最后
-才写完成标记。提交后的暂存清理属于 best effort。
+才写完成标记。云提供商的 remote-to-remote 最终 copy 不作原子性假设；claim/completion marker
+用于区分部分发布与已提交。提交后的远端/本地 workspace 清理属于 best effort。
 
 恢复证据消失时，校验强度会变化：
 
@@ -189,14 +195,14 @@ worker 按 durable job 处理；系统刻意不建立 torrent worker 池。`LIMI
 rclone 事务内，媒体库的 `transfers`、`checkers` 和 `multi_thread_streams` 控制 rclone，
 默认分别为 `1`、`2`、`1`。因此默认策略优先保证机械盘负载可预测，而不是最大吞吐量。
 
-长时间 rclone 或跨文件系统事务会延迟后续归档及其它需要共享磁盘 permit 的工作，但 qB
-快照刷新、过滤后的 Hook 导入、死种检查、Telegram 轮询、callback 执行和 outbox 仍继续。
-停机时先停止接收 callback，worker 在 durable phase 边界退出。
+长时间 rclone 或 workspace 复制会延迟后续归档及其它需要共享磁盘 permit 的工作，但 qB
+快照刷新、过滤后的 Hook 导入、死种检查、Telegram update 接收/执行和 outbox 仍继续。
+停机时先停止 receiver，worker 在 durable phase 边界退出。
 
 其它低 IO 边界包括：带全量刷新回退的 qB 增量同步、SQLite 每批 128 个 code 的定向媒体库
 查询、每轮一次状态文件保存、只保留 64 条诊断的后台 codec probe、磁盘/探测信号量、
 ffprobe/remux 截止时间、有界 rclone stdout/stderr 捕获，
-以及使用 1 MiB 缓冲和 `fsync` 的目标侧跨文件系统暂存复制。
+以及使用 1 MiB 缓冲和 `fsync` 的冻结源到外部 workspace 复制。
 
 对于 2 vCPU、6 GiB 内存、机械盘服务器，建议先保持 `disk_io_concurrency`、
 `probe_concurrency` 和 `remux_concurrency` 都为 `1`，有测量数据后再修改。
@@ -239,5 +245,5 @@ stale 提案都不会产生重复 qB 写入。目标提案会保存完整哈希�
   绝不合并。
 - 任何破坏性 callback 都不会直接调用 `remove_dir_all`。
 - 源清理假设最后检查后没有对抗性进程竞速替换路径。正常并发变更会通过类型、长度、路径和
-  可用时的 device/inode 检查阻断，但最后一次元数据检查到 unlink 的窗口不是抵御恶意 rename
+  可用时的 device/inode、纳秒 mtime/ctime 与 mode 检查阻断；复制/发布 mode 会清除特殊位。但最后一次元数据检查到 unlink 的窗口不是抵御恶意 rename
   的安全边界。
