@@ -5,19 +5,24 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    groups:
-      rust-dependencies:
-        patterns:
-          - "*"
-
+    ignore:
+      - dependency-name: rusqlite
+        versions: [">= 0.38"]
+      - dependency-name: sha2
+        versions: [">= 0.11"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 5
-
+    ignore:
+      # This tag selects the compiler under test, not the action implementation.
+      - dependency-name: dtolnay/rust-toolchain
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    open-pull-requests-limit: 3
+    ignore:
+      # The builder image is intentionally pinned to the project's MSRV.
+      - dependency-name: rust
