@@ -571,7 +571,7 @@ fn validate_remote_root(remote_root: &str, id: &str) -> Result<()> {
     if remote_root.trim() != remote_root || remote_root.is_empty() {
         bail!("library {id} remote_root is required and must not have surrounding whitespace");
     }
-    let Some((remote, _path)) = remote_root.split_once(':') else {
+    let Some((remote, path)) = remote_root.split_once(':') else {
         bail!("library {id} remote_root must use rclone remote:path syntax");
     };
     let mut bytes = remote.bytes();
@@ -586,6 +586,16 @@ fn validate_remote_root(remote_root: &str, id: &str) -> Result<()> {
     }
     if remote_root.chars().any(char::is_control) {
         bail!("library {id} remote_root must not contain control characters");
+    }
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
+    {
+        bail!(
+            "library {id} remote_root path must be relative and must not contain traversal components"
+        );
     }
     Ok(())
 }
@@ -632,8 +642,12 @@ fn private_mode(_metadata: Option<&fs::Metadata>) -> u32 {
 #[cfg(unix)]
 fn set_private_permissions(path: &Path, metadata: Option<&fs::Metadata>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(private_mode(metadata)))
-        .with_context(|| format!("set private permissions on {}", path.display()))
+    let desired = private_mode(metadata);
+    if fs::metadata(path)?.permissions().mode() & 0o777 != desired {
+        fs::set_permissions(path, fs::Permissions::from_mode(desired))
+            .with_context(|| format!("set private permissions on {}", path.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -647,6 +661,11 @@ fn preserve_ownership(path: &Path, metadata: Option<&fs::Metadata>) -> Result<()
     let Some(metadata) = metadata else {
         return Ok(());
     };
+    let current = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect ownership of {}", path.display()))?;
+    if current.uid() == metadata.uid() && current.gid() == metadata.gid() {
+        return Ok(());
+    }
     match std::os::unix::fs::chown(path, Some(metadata.uid()), Some(metadata.gid())) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),

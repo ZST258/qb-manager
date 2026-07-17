@@ -71,8 +71,10 @@ Do not place secrets in YAML or command-line arguments:
 ```yaml
 qbittorrent:
   endpoint: http://127.0.0.1:8080
+  allow_insecure_remote_http: false
   auth:
     api_key_file: /etc/qb-manager/credentials/qb-api-key
+    allow_unauthenticated_localhost: false
 
 notifications:
   enabled: true
@@ -81,21 +83,26 @@ notifications:
     chat_id: "-1001234567890"
 ```
 
-Credential files should be readable only by the service (`0600`). qBittorrent 4.x can instead use
-`auth.username` and `auth.password_file`. Environment-based secret managers can set:
+Credential paths must exist as non-symlink regular files. Accepted Unix ownership/modes are
+service-user-owned `0600`, or `root:<service-group>` `0640`; anything broader fails startup.
+qBittorrent 4.x can instead use `auth.username` and `auth.password_file`. Environment-based secret
+managers can set:
 
 - `QB_MANAGER_QB_API_KEY`
 - `QB_MANAGER_QB_PASSWORD`
 - `QB_MANAGER_TELEGRAM_BOT_TOKEN`
 
-A non-empty environment value wins over its credential file. Legacy inline `api_key`, `username`,
+A non-empty environment value wins over its credential file; an empty variable deliberately falls
+back to the file. Legacy inline `api_key`, `username`,
 `password`, and Telegram `bot_token` fields still parse during the compatibility window, but
 should be removed and rotated if they were ever committed. qb-manager never prints resolved secret
 values.
 
 `qbittorrent.endpoint` must be an absolute HTTP(S) URL with a host. User information, a query, and
-a fragment are rejected; keep qB on a private interface or protect the connection with TLS and
-network controls.
+a fragment are rejected. Plain HTTP to a non-loopback host is rejected unless
+`allow_insecure_remote_http: true` explicitly accepts clear-text control traffic. A loopback
+endpoint without an API key or username/password pair is also rejected unless
+`auth.allow_unauthenticated_localhost: true` explicitly trusts qBittorrent's localhost bypass.
 
 ## Managed paths and safety boundaries
 
@@ -345,20 +352,19 @@ Editable source: [low-io-serialization.drawio](diagrams/low-io-serialization.dra
 - `probe_concurrency` limits concurrent ffprobe processes inside a probe batch and the disk permit.
 - `remux_concurrency` limits files processed in parallel inside the one current Faststart tree.
 
-Archive attempts are torrent-level serial: the main maintenance loop awaits one torrent's detach,
-cleanup, Faststart, commit, verification, and source cleanup until that attempt either completes or
-returns an error; only then can it start the next torrent. A failed job keeps its durable phase for
-a later retry and does not monopolize the loop indefinitely. Raising `disk_io_concurrency` does
-**not** create cross-torrent archive workers. Multiple eligible torrents also have no FIFO ordering
-guarantee, so automation must not depend on added time.
+The main loop performs snapshot refresh, validation, manifest capture, and durable enqueue. A
+single background archive worker then owns detach, Faststart, commit, verification, and source
+cleanup, stopping at each durable phase boundary during shutdown. Codec probes and due index work
+also run off the synchronization loop. Failed jobs keep their durable phase for retry. Raising `disk_io_concurrency` does **not**
+create cross-torrent archive workers; ready-job selection remains `LIMIT 1`.
 
 Within that one torrent, `remux_concurrency > 1` may run several ffmpeg processes, and an rclone
 command may use its library's own transfer concurrency. For rotational disks and two vCPUs, keep
 all three runtime values at `1` and use rclone `1/2/1` as documented below.
 
-A long cross-filesystem or cloud transaction delays later qB synchronization, hook processing,
-dead-torrent work, and archive jobs. Telegram update polling and the durable notification outbox run
-independently. Each rclone subprocess has a 24-hour deadline, but a transaction invokes multiple
+A long cross-filesystem or cloud transaction delays later archives and shared-permit probe/index
+work, not qB synchronization or Telegram callbacks. Telegram update polling, its bounded executor,
+and the durable notification outbox run independently. Each rclone subprocess has a 24-hour deadline, but a transaction invokes multiple
 commands and can retry, so 24 hours is not the whole-job limit. New durable work is stored in
 SQLite; `job_dir` remains for compatibility imports. The state database enforces a single running
 instance.
@@ -527,11 +533,18 @@ hooks:
     enabled: true
     inbox_dir: /srv/qbittorrent/downloads/.qb-manager/inbox
     max_attempts: 12
+    access: private              # private | shared_group
 ```
 
 `inbox_dir` must be the manager view of the same shared directory used by the qB container hook;
 relative paths resolve under `download_dir`. A completion event accelerates checks but does not
 bypass seeding policy or archive eligibility.
+
+`access: private` keeps the inbox at `0700` and committed jobs at `0600`. For a qB container and a
+non-root manager sharing one service group, use `shared_group`: provision the inbox once as
+`root:<service-group>` `2770`, set `QB_MANAGER_HOOK_ACCESS=shared_group` for the hook, and require
+committed `.job` files to be `0660` with no permissions for other users. Ordinary polling never
+chmods the inbox; only direct-child `.job` create/rename events wake the importer.
 
 Each import pass examines at most 1,024 directory entries and processes at most 256 `.job` files.
 Each event must be a regular UTF-8 file no larger than 16 KiB. Invalid input goes to `quarantine`;
@@ -584,6 +597,11 @@ complete snapshot as `stale`; it is never interpreted as an empty library. Use
 `qb lib refresh [<id>]`, `qb find ... --source library`, and `qb status [--json]` to inspect it;
 `qb lib check` performs a live health check.
 
+`status --json` preserves existing fields and only appends `jobs.archive_phases`,
+`jobs.executing_actions`, `jobs.legacy_needs_attention`, and top-level `quiescent`. Quiescence is
+true only when hook/archive/executing-action/legacy-review counts are all zero; atomic deployment
+must stop if it is false.
+
 ## Dead torrents
 
 ```yaml
@@ -609,7 +627,7 @@ also be restricted.
 
 ### Telegram management and group approval
 
-`notifications.telegram.management.enabled` activates the v0.3 control deck. Configure exactly
+`notifications.telegram.management.enabled` activates the 1.x control deck. Configure exactly
 one positive `admin_user_id`; when omitted, a positive private `chat_id` is the compatibility
 fallback. Group updates fail closed unless Telegram confirms that Admin is currently a member.
 Admin grants Reader or Proposer per `(group, user)` in private chat. Reader is read-only; every
@@ -643,6 +661,11 @@ When active behavior can display destructive Telegram buttons, an empty `allowed
 rejected. Use numeric Telegram user IDs, not usernames. `telegram_confirm` requires notifications
 and the `dead_torrent` event. All outgoing messages explicitly use Telegram HTML parse mode and
 escape dynamic values; `message_thread_id` targets an optional forum topic.
+
+Torrent pages contain six rows, are sorted by error/download/seeding/stopped lifecycle, and keep
+HTML at or below 3900 characters. Callback data is limited to 64 bytes. The poller acknowledges an
+accepted callback within one second; a separate bounded executor edits the original card with the
+result, while a full queue returns an explicit busy/retry response.
 
 ## Validation checklist
 

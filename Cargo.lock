@@ -923,12 +923,13 @@ dependencies = [
 
 [[package]]
 name = "qb-manager"
-version = "0.3.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
  "fs2",
+ "libc",
  "notify",
  "regex",
  "reqwest",

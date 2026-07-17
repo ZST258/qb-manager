@@ -323,7 +323,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "qbittorrent:\n  endpoint: {endpoint}\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules:\n  min_file_size_mb: 1\nsafety:\n  mode: {mode}\n  required_tags: [qb-manager]\nskip_small_files:\n  enabled: true\n",
+                "qbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules:\n  min_file_size_mb: 1\nsafety:\n  mode: {mode}\n  required_tags: [qb-manager]\nskip_small_files:\n  enabled: true\n",
                 downloads.display(),
                 library.display()
             ),

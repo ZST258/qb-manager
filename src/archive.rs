@@ -172,8 +172,51 @@ pub async fn archive_torrent_to_library(
     catalog_digest: &str,
     route_source: &str,
 ) -> Result<PathBuf> {
+    let job = enqueue_archive_to_library(
+        cfg,
+        state,
+        client,
+        torrent,
+        codec_ok,
+        target,
+        catalog_revision,
+        catalog_digest,
+        route_source,
+    )
+    .await?;
+    let destination = resume_archive_job(
+        cfg,
+        state,
+        client,
+        torrent,
+        target,
+        catalog_revision,
+        catalog_digest,
+        route_source,
+        job,
+    )
+    .await?;
+    info!(hash = %torrent.hash, destination = %destination.display(), "archive transaction completed");
+    Ok(destination)
+}
+
+/// Capture the immutable qB/filesystem route and durably enqueue one archive transaction. This
+/// function performs planning only; detaching, remuxing, copying, rclone, verification, and
+/// cleanup belong to the single archive worker.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_archive_to_library(
+    cfg: &Config,
+    state: &StateStore,
+    client: &mut QbClient,
+    torrent: &Torrent,
+    codec_ok: bool,
+    target: &Library,
+    catalog_revision: u64,
+    catalog_digest: &str,
+    route_source: &str,
+) -> Result<ArchiveJobRecord> {
     if cfg.is_observe() {
-        bail!("archive_torrent cannot run in observe mode");
+        bail!("archive enqueue cannot run in observe mode");
     }
     if !cfg.archive.enabled || !cfg.tags_are_managed(&torrent.tags) {
         bail!("torrent is outside the enabled archive scope");
@@ -181,19 +224,27 @@ pub async fn archive_torrent_to_library(
     if !target.enabled || !target.archive_enabled {
         bail!("library {} is not enabled for archives", target.id);
     }
-    if let Some(existing) = state.archive_job(&torrent.hash)? {
-        return resume_archive_job(
-            cfg,
-            state,
-            client,
-            torrent,
-            target,
-            catalog_revision,
-            catalog_digest,
-            route_source,
-            existing,
-        )
-        .await;
+    if let Some(mut existing) = state.archive_job(&torrent.hash)? {
+        if existing.state == ArchiveJobState::Planned.as_str()
+            && (existing.library_id != target.id
+                || existing.catalog_digest != catalog_digest
+                || existing.route_source != route_source)
+        {
+            replan_attached_job(
+                cfg,
+                state,
+                torrent,
+                target,
+                catalog_revision,
+                catalog_digest,
+                route_source,
+                &mut existing,
+            )?;
+            existing = state
+                .archive_job(&torrent.hash)?
+                .context("archive job disappeared after route replan")?;
+        }
+        return Ok(existing);
     }
 
     let source = cfg.validate_download_path(Path::new(&torrent.content_path))?;
@@ -261,20 +312,7 @@ pub async fn archive_torrent_to_library(
             torrent.hash
         );
     }
-    let destination = resume_archive_job(
-        cfg,
-        state,
-        client,
-        torrent,
-        target,
-        catalog_revision,
-        catalog_digest,
-        route_source,
-        persisted,
-    )
-    .await?;
-    info!(hash = %torrent.hash, destination = %destination.display(), "archive transaction completed");
-    Ok(destination)
+    Ok(persisted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,68 +352,18 @@ async fn resume_archive_job(
     }
 
     if ArchiveJobState::parse(&job.state)? == ArchiveJobState::Planned {
-        let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
-            format!(
-                "planned torrent {} is absent from qBittorrent; refusing to infer detach",
-                job.hash
-            )
-        })?;
-        // Fail before a potentially expensive HDD/rclone preflight if the poll snapshot has
-        // already gone stale. A second check immediately before detach closes the I/O window.
-        validate_live_torrent_before_detach(cfg, &live, &job)?;
-        if job.library_id != target.id
-            || job.catalog_digest != catalog_digest
-            || job.route_source != route_source
-        {
-            replan_attached_job(
-                cfg,
-                state,
-                torrent,
-                target,
-                catalog_revision,
-                catalog_digest,
-                route_source,
-                &mut job,
-            )?;
-        }
-
-        verify_target_writable(target, catalog_revision, &job.id)
-            .context("selected library is not writable; torrent remains attached")?;
-        if target.kind() == LibraryKind::Local {
-            preflight_local_archive(cfg, &job)
-                .context("local archive preflight failed; torrent remains attached")?;
-        } else {
-            preflight_rclone_cleanup_manifest(cfg, &job)
-                .context("rclone cleanup-manifest preflight failed; torrent remains attached")?;
-        }
-        // Planning and preflight can involve qB/file/rclone I/O. Refresh the live torrent at the
-        // last safe point so a user resuming seeding, removing the managed tag, or relocating the
-        // payload while that work ran cannot be detached from a stale poll snapshot.
-        revalidate_live_torrent_before_detach(cfg, client, &job).await?;
-        if !claim_detach_if_route_current(
+        job = detach_planned_job(
             cfg,
             state,
-            &job.hash,
+            client,
+            torrent,
             target,
+            catalog_revision,
             catalog_digest,
             route_source,
-        )? {
-            bail!("archive route or state changed before detach; torrent remains attached");
-        }
-
-        client
-            .delete_torrent(&job.hash, false, false)
-            .await
-            .context("detach torrent before archive filesystem changes")?;
-        transition_or_confirm(
-            state,
-            &job.hash,
-            ArchiveJobState::Detaching,
-            ArchiveJobState::Detached,
-        )?;
-        job = state
-            .archive_job(&job.hash)?
-            .context("archive job disappeared after qBittorrent detach")?;
+            job,
+        )
+        .await?;
     }
 
     if ArchiveJobState::parse(&job.state)? == ArchiveJobState::Detached {
@@ -385,6 +373,86 @@ async fn resume_archive_job(
             .context("archive job disappeared after optimization")?;
     }
     reconcile_job_async(cfg, state, client, job).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn detach_planned_job(
+    cfg: &Config,
+    state: &StateStore,
+    client: &mut QbClient,
+    torrent: &Torrent,
+    target: &Library,
+    catalog_revision: u64,
+    catalog_digest: &str,
+    route_source: &str,
+    mut job: ArchiveJobRecord,
+) -> Result<ArchiveJobRecord> {
+    let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
+        format!(
+            "planned torrent {} is absent from qBittorrent; refusing to infer detach",
+            job.hash
+        )
+    })?;
+    validate_live_torrent_before_detach(cfg, &live, &job)?;
+    if job.library_id != target.id
+        || job.catalog_digest != catalog_digest
+        || job.route_source != route_source
+    {
+        replan_attached_job(
+            cfg,
+            state,
+            torrent,
+            target,
+            catalog_revision,
+            catalog_digest,
+            route_source,
+            &mut job,
+        )?;
+    }
+
+    verify_target_writable(target, catalog_revision, &job.id)
+        .context("selected library is not writable; torrent remains attached")?;
+    if target.kind() == LibraryKind::Local {
+        preflight_local_archive(cfg, &job)
+            .context("local archive preflight failed; torrent remains attached")?;
+    } else {
+        preflight_rclone_cleanup_manifest(cfg, &job)
+            .context("rclone cleanup-manifest preflight failed; torrent remains attached")?;
+    }
+    revalidate_live_torrent_before_detach(cfg, client, &job).await?;
+    if !claim_detach_if_route_current(cfg, state, &job.hash, target, catalog_digest, route_source)?
+    {
+        bail!("archive route or state changed before detach; torrent remains attached");
+    }
+
+    client
+        .delete_torrent(&job.hash, false, false)
+        .await
+        .context("detach torrent before archive filesystem changes")?;
+    match client.torrent_by_hash(&job.hash).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            bail!(
+                "qBittorrent accepted detach for {} but still reports the exact hash; job remains detaching and source files are untouched",
+                job.hash
+            )
+        }
+        Err(error) => {
+            return Err(error).context(format!(
+                "qBittorrent accepted detach for {} but exact absence could not be verified; job remains detaching and source files are untouched",
+                job.hash
+            ))
+        }
+    }
+    transition_or_confirm(
+        state,
+        &job.hash,
+        ArchiveJobState::Detaching,
+        ArchiveJobState::Detached,
+    )?;
+    state
+        .archive_job(&job.hash)?
+        .context("archive job disappeared after qBittorrent detach")
 }
 
 async fn revalidate_live_torrent_before_detach(
@@ -582,109 +650,114 @@ async fn reconcile_job_async(
         let current = state
             .archive_job(&hash)?
             .with_context(|| format!("archive job disappeared during reconciliation: {hash}"))?;
-        match ArchiveJobState::parse(&current.state)? {
-            ArchiveJobState::Detached => {
-                require_qb_hash_absent(client, &current, "before detached optimization").await?;
-                run_optimize_phase(cfg, state.path(), current).await?;
-            }
-            ArchiveJobState::Optimized => {
-                require_qb_hash_absent(client, &current, "before archive commit").await?;
-                // Local cross-filesystem copies and rclone uploads may take a long time. This
-                // worker is required to stop after the durable Committed CAS.
-                run_filesystem_phase(
-                    cfg,
-                    state.path(),
-                    current,
-                    FilesystemPhaseMode::AdvanceOrVerify,
-                )
-                .await?;
-            }
-            ArchiveJobState::Committed => {
-                require_qb_hash_absent(client, &current, "after archive commit").await?;
-                // Re-verify the committed destination and cleanup identity without advancing the
-                // state. A second GET below closes this potentially expensive verification window.
-                run_filesystem_phase(
-                    cfg,
-                    state.path(),
-                    current.clone(),
-                    FilesystemPhaseMode::AdvanceOrVerify,
-                )
-                .await?;
-                require_qb_hash_absent(client, &current, "before source cleanup claim").await?;
-                if !state.transition_archive_state(
-                    &hash,
-                    ArchiveJobState::Committed,
-                    ArchiveJobState::Cleaning,
-                )? {
-                    let found = state
-                        .archive_job(&hash)?
-                        .map(|job| job.state)
-                        .unwrap_or_else(|| "missing".to_string());
-                    bail!(
-                        "archive cleanup claim lost its committed -> cleaning CAS; found {found}; source preserved"
-                    );
-                }
-            }
-            ArchiveJobState::Cleaning => {
-                require_cleaning_hash_absent_or_park(
-                    state,
-                    client,
-                    &current,
-                    "before cleanup verification",
-                )
-                .await?;
-                // A recovered Cleaning phase may not have been verified in this process. Complete
-                // all destination/remote checks first, then put the final live GET immediately in
-                // front of the source-only cleanup worker.
-                run_filesystem_phase(
-                    cfg,
-                    state.path(),
-                    current.clone(),
-                    FilesystemPhaseMode::AdvanceOrVerify,
-                )
-                .await?;
-                require_cleaning_hash_absent_or_park(
-                    state,
-                    client,
-                    &current,
-                    "immediately before source cleanup",
-                )
-                .await?;
-                let destination = run_filesystem_phase(
-                    cfg,
-                    state.path(),
-                    current,
-                    FilesystemPhaseMode::CleanupAuthorized,
-                )
-                .await?;
-                let completed = state
-                    .archive_job(&hash)?
-                    .is_some_and(|job| job.state == ArchiveJobState::Completed.as_str());
-                if !completed {
-                    bail!("source cleanup worker returned without completing archive job {hash}");
-                }
-                return Ok(destination);
-            }
-            ArchiveJobState::Completed => {
-                return run_filesystem_phase(
-                    cfg,
-                    state.path(),
-                    current,
-                    FilesystemPhaseMode::AdvanceOrVerify,
-                )
-                .await;
-            }
-            ArchiveJobState::Planned | ArchiveJobState::Detaching => {
-                bail!(
-                    "archive reconciliation cannot bypass live detach state {}",
-                    current.state
-                )
-            }
-            ArchiveJobState::Cancelled => bail!("archive job was cancelled by an operator"),
-            ArchiveJobState::NeedsAttention => {
-                bail!("legacy archive job requires manual attention")
-            }
+        if let Some(destination) = reconcile_job_step_async(cfg, state, client, current).await? {
+            return Ok(destination);
         }
+    }
+}
+
+/// Advance exactly one durable archive phase. Long copy/rclone/remux work may finish, but the
+/// daemon can observe shutdown before starting the next phase.
+async fn reconcile_job_step_async(
+    cfg: &Config,
+    state: &StateStore,
+    client: &mut QbClient,
+    current: ArchiveJobRecord,
+) -> Result<Option<PathBuf>> {
+    let hash = current.hash.clone();
+    match ArchiveJobState::parse(&current.state)? {
+        ArchiveJobState::Detached => {
+            require_qb_hash_absent(client, &current, "before detached optimization").await?;
+            run_optimize_phase(cfg, state.path(), current).await?;
+            Ok(None)
+        }
+        ArchiveJobState::Optimized => {
+            require_qb_hash_absent(client, &current, "before archive commit").await?;
+            run_filesystem_phase(
+                cfg,
+                state.path(),
+                current,
+                FilesystemPhaseMode::AdvanceOrVerify,
+            )
+            .await?;
+            Ok(None)
+        }
+        ArchiveJobState::Committed => {
+            require_qb_hash_absent(client, &current, "after archive commit").await?;
+            run_filesystem_phase(
+                cfg,
+                state.path(),
+                current.clone(),
+                FilesystemPhaseMode::AdvanceOrVerify,
+            )
+            .await?;
+            require_qb_hash_absent(client, &current, "before source cleanup claim").await?;
+            if !state.transition_archive_state(
+                &hash,
+                ArchiveJobState::Committed,
+                ArchiveJobState::Cleaning,
+            )? {
+                let found = state
+                    .archive_job(&hash)?
+                    .map(|job| job.state)
+                    .unwrap_or_else(|| "missing".to_string());
+                bail!(
+                    "archive cleanup claim lost its committed -> cleaning CAS; found {found}; source preserved"
+                );
+            }
+            Ok(None)
+        }
+        ArchiveJobState::Cleaning => {
+            require_cleaning_hash_absent_or_park(
+                state,
+                client,
+                &current,
+                "before cleanup verification",
+            )
+            .await?;
+            run_filesystem_phase(
+                cfg,
+                state.path(),
+                current.clone(),
+                FilesystemPhaseMode::AdvanceOrVerify,
+            )
+            .await?;
+            require_cleaning_hash_absent_or_park(
+                state,
+                client,
+                &current,
+                "immediately before source cleanup",
+            )
+            .await?;
+            let destination = run_filesystem_phase(
+                cfg,
+                state.path(),
+                current,
+                FilesystemPhaseMode::CleanupAuthorized,
+            )
+            .await?;
+            let completed = state
+                .archive_job(&hash)?
+                .is_some_and(|job| job.state == ArchiveJobState::Completed.as_str());
+            if !completed {
+                bail!("source cleanup worker returned without completing archive job {hash}");
+            }
+            Ok(Some(destination))
+        }
+        ArchiveJobState::Completed => run_filesystem_phase(
+            cfg,
+            state.path(),
+            current,
+            FilesystemPhaseMode::AdvanceOrVerify,
+        )
+        .await
+        .map(Some),
+        ArchiveJobState::Planned | ArchiveJobState::Detaching => bail!(
+            "archive reconciliation cannot bypass live detach state {}",
+            current.state
+        ),
+        ArchiveJobState::Cancelled => bail!("archive job was cancelled by an operator"),
+        ArchiveJobState::NeedsAttention => bail!("legacy archive job requires manual attention"),
     }
 }
 
@@ -757,7 +830,13 @@ async fn run_filesystem_phase(
 #[cfg(test)]
 pub fn reconcile_pending(cfg: &Config, state: &StateStore) -> Result<usize> {
     let mut completed = 0;
-    for job in state.ready_archive_jobs()? {
+    // Production intentionally selects one ready job at a time.  The synchronous test helper
+    // drains that one-at-a-time queue so fault-isolation tests can still exercise more than one
+    // transaction in a single call.
+    loop {
+        let Some(job) = state.ready_archive_jobs()?.into_iter().next() else {
+            break;
+        };
         let result = (|| -> Result<Option<PathBuf>> {
             let phase = ArchiveJobState::parse(&job.state)?;
             if matches!(phase, ArchiveJobState::Planned | ArchiveJobState::Detaching) {
@@ -785,7 +864,9 @@ pub fn reconcile_pending(cfg: &Config, state: &StateStore) -> Result<usize> {
         })();
         match result {
             Ok(Some(_)) => completed += 1,
-            Ok(None) => {}
+            // A planned/detaching job cannot be advanced by this filesystem-only helper and
+            // remains ready, so stop instead of selecting it forever.
+            Ok(None) => break,
             Err(error) => {
                 let message = format!("{error:#}");
                 let retry_job = state
@@ -862,6 +943,126 @@ pub async fn reconcile_pending_async(cfg: &Config, state_path: &Path) -> Result<
         }
     }
     Ok(completed)
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveWorkerOutcome {
+    pub hash: String,
+    pub name: String,
+    pub destination: PathBuf,
+    pub library: Library,
+}
+
+#[derive(Debug, Clone)]
+pub enum ArchiveWorkerStep {
+    Idle,
+    Advanced { hash: String, phase: String },
+    Completed(ArchiveWorkerOutcome),
+}
+
+/// Execute at most one ready SQLite archive transaction. The daemon owns exactly one caller of
+/// this function, which is the global low-IO archive worker.
+pub async fn process_next_archive_job(
+    cfg: &Config,
+    state_path: &Path,
+) -> Result<ArchiveWorkerStep> {
+    cfg.require_mutation("archive worker")?;
+    let state = StateStore::open(state_path)?;
+    let Some(mut job) = state.ready_archive_jobs()?.into_iter().next() else {
+        return Ok(ArchiveWorkerStep::Idle);
+    };
+    let original = job.clone();
+    let result = async {
+        let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
+            .context("parse archive worker target snapshot")?;
+        if snapshot.library.id != job.library_id {
+            bail!("archive worker target snapshot does not match durable library id");
+        }
+        let library = snapshot.library;
+        let mut client = QbClient::new(cfg)?;
+        let name = Path::new(&job.destination)
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| job.hash.clone());
+        match ArchiveJobState::parse(&job.state)? {
+            ArchiveJobState::Planned => {
+                let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
+                    format!(
+                        "planned torrent {} is absent; worker refuses to infer detach",
+                        job.hash
+                    )
+                })?;
+                job = detach_planned_job(
+                    cfg,
+                    &state,
+                    &mut client,
+                    &live,
+                    &library,
+                    job.catalog_revision,
+                    &job.catalog_digest,
+                    &job.route_source,
+                    job.clone(),
+                )
+                .await?;
+                Ok(ArchiveWorkerStep::Advanced {
+                    hash: job.hash,
+                    phase: job.state,
+                })
+            }
+            ArchiveJobState::Detaching => {
+                recover_detaching_job(&state, &mut client, &job).await?;
+                job = state
+                    .archive_job(&job.hash)?
+                    .context("archive job disappeared after detach recovery")?;
+                Ok(ArchiveWorkerStep::Advanced {
+                    hash: job.hash,
+                    phase: job.state,
+                })
+            }
+            ArchiveJobState::Detached
+            | ArchiveJobState::Optimized
+            | ArchiveJobState::Committed
+            | ArchiveJobState::Cleaning => {
+                let destination =
+                    reconcile_job_step_async(cfg, &state, &mut client, job.clone()).await?;
+                if let Some(destination) = destination {
+                    Ok(ArchiveWorkerStep::Completed(ArchiveWorkerOutcome {
+                        hash: job.hash,
+                        name,
+                        destination,
+                        library,
+                    }))
+                } else {
+                    let advanced = state
+                        .archive_job(&job.hash)?
+                        .context("archive job disappeared after phase advancement")?;
+                    Ok(ArchiveWorkerStep::Advanced {
+                        hash: advanced.hash,
+                        phase: advanced.state,
+                    })
+                }
+            }
+            ArchiveJobState::Completed => {
+                let destination = reconcile_job_step_async(cfg, &state, &mut client, job.clone())
+                    .await?
+                    .context("completed archive verification returned no destination")?;
+                Ok(ArchiveWorkerStep::Completed(ArchiveWorkerOutcome {
+                    hash: job.hash,
+                    name,
+                    destination,
+                    library,
+                }))
+            }
+            ArchiveJobState::Cancelled | ArchiveJobState::NeedsAttention => {
+                Ok(ArchiveWorkerStep::Idle)
+            }
+        }
+    }
+    .await;
+    if let Err(error) = &result {
+        schedule_reconciliation_retry(&state, &original, error, "single archive worker");
+    }
+    result
 }
 
 fn schedule_reconciliation_retry(
@@ -3323,6 +3524,11 @@ fn tree_layout_and_directories_filtered(
         let name = path.file_name().context("archive file has no name")?;
         return Ok((vec![(PathBuf::from(name), root_metadata.len())], Vec::new()));
     }
+    #[cfg(unix)]
+    let root_device = {
+        use std::os::unix::fs::MetadataExt;
+        root_metadata.dev()
+    };
     let mut layout = Vec::new();
     let mut directories = Vec::new();
     let mut stack = vec![(path.to_path_buf(), PathBuf::new())];
@@ -3330,6 +3536,16 @@ fn tree_layout_and_directories_filtered(
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let file_type = entry.file_type()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if entry.metadata()?.dev() != root_device {
+                    bail!(
+                        "archive source contains a nested mount or cross-device entry: {}",
+                        entry.path().display()
+                    );
+                }
+            }
             let child_relative = relative.join(entry.file_name());
             if ignore_root_marker
                 && relative.as_os_str().is_empty()
@@ -4288,6 +4504,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_accepted_but_hash_still_present_keeps_detaching_and_preserves_source() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, state, mut job, source, _, _) = local_test_job(&root, "planned");
+        config.safety.mode = crate::config::SafetyMode::Active;
+        config.archive.enabled = true;
+        config.rules.min_file_size_mb = 0;
+        std::fs::write(source.join("video.mkv"), b"payload").unwrap();
+        job.manifest_json = serde_json::to_string(&ArchiveManifest {
+            files: vec![TorrentFile {
+                index: Some(0),
+                name: "source/video.mkv".to_string(),
+                size: 7,
+                priority: 1,
+                progress: 1.0,
+            }],
+            total_bytes: 7,
+        })
+        .unwrap();
+        state.create_archive_job(&job).unwrap();
+        let target: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        config.qbittorrent.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let hash = job.hash.clone();
+        let content_path = source.display().to_string();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("mock qB accept failed: {error}"),
+                    }
+                };
+                let mut request = [0_u8; 4096];
+                let count = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..count]).into_owned();
+                let is_delete = request.starts_with("POST /api/v2/torrents/delete ");
+                captured.lock().unwrap().push(request);
+                let body = if is_delete {
+                    String::new()
+                } else {
+                    serde_json::json!([{
+                        "hash": hash.clone(),
+                        "name": "example",
+                        "progress": 1.0,
+                        "amount_left": 0,
+                        "ratio": 1.0,
+                        "state": "stoppedUP",
+                        "content_path": content_path.clone(),
+                        "tags": "qb-manager"
+                    }])
+                    .to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let live: Torrent = serde_json::from_value(serde_json::json!({
+            "hash": job.hash.clone(),
+            "name": "example",
+            "progress": 1.0,
+            "amount_left": 0,
+            "ratio": 1.0,
+            "state": "stoppedUP",
+            "content_path": source,
+            "tags": "qb-manager"
+        }))
+        .unwrap();
+        let mut client = QbClient::new(&config).unwrap();
+
+        let error = resume_archive_job(
+            &config,
+            &state,
+            &mut client,
+            &live,
+            &target.library,
+            0,
+            "",
+            "legacy",
+            job.clone(),
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+
+        assert!(format!("{error:#}").contains("still reports the exact hash"));
+        assert_eq!(
+            state.archive_job(&job.hash).unwrap().unwrap().state,
+            ArchiveJobState::Detaching.as_str()
+        );
+        assert!(source.join("video.mkv").is_file());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST /api/v2/torrents/delete "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn local_readd_after_commit_preserves_source_and_stops_at_committed() {
         use std::sync::atomic::Ordering;
 
@@ -4436,7 +4774,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
                 download.display(),
                 library_root.display()
             ),

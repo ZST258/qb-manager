@@ -53,12 +53,14 @@ Git 历史或日志中的 token 都不要继续使用。
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
-sudo sh -c 'umask 077; printf "%s\n" "NEW_QB_API_KEY" > /etc/qb-manager/credentials/qb-api-key'
-sudo sh -c 'umask 077; printf "%s\n" "NEW_TELEGRAM_TOKEN" > /etc/qb-manager/credentials/telegram-token'
-sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
+sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/qb-api-key
+sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/telegram-token
+sudoedit /etc/qb-manager/credentials/qb-api-key
+sudoedit /etc/qb-manager/credentials/telegram-token
+sudo install -m 0640 -o root -g qb-manager /path/to/rclone.conf \
   /etc/qb-manager/credentials/rclone.conf
-sudo chown qb-manager:qb-manager /etc/qb-manager/credentials/*
-sudo chmod 600 /etc/qb-manager/credentials/*
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 0640 /etc/qb-manager/config.yaml
 ```
 
 Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为轮换。
@@ -67,9 +69,12 @@ Telegram bot token 必须通过 BotFather 重新生成，本程序无法代为�
 通常使用组权限或 ACL 比修改所有权更合适：
 
 ```bash
-sudo usermod -aG media qb-manager
-# 也可针对实际目录使用 setfacl。
+sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/qbittorrent/downloads
+sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/media/local
 ```
+
+ACL 只应用于配置根及必要父目录，不能修改 qB/Jellyfin 所有权。只读源应把 access ACL
+缩减为 `r-X`，并省略写入 default ACL。
 
 编辑 `/etc/qb-manager/config.yaml`。如果 qB 容器返回 `/downloads/...`：
 
@@ -160,8 +165,16 @@ qBittorrent 中配置：
 /scripts/on-finished.sh "%I"
 ```
 
-qB 进程必须能创建 `/downloads/.qb-manager/inbox`；`qb-manager` 服务用户必须能读取、
-重命名和删除 inbox 内文件。
+非 root 管理器应一次性准备共享钩子，不能让任一进程在每个事件中反复修权限：
+
+```bash
+sudo install -d -m 2770 -o root -g qb-manager \
+  /srv/qbittorrent/downloads/.qb-manager/inbox
+```
+
+管理器配置使用 `hooks.finished.access: shared_group`，qB 容器设置
+`QB_MANAGER_HOOK_ACCESS=shared_group`。qB 身份必须加入同一宿主机服务组（或设置等价的精确
+default ACL）；提交 job 为 `0660`，目录不允许 other。不要递归 chown 下载树。
 
 ## 运维资源边界
 
@@ -172,11 +185,10 @@ qB 进程必须能创建 `/downloads/.qb-manager/inbox`；`qb-manager` 服务用
 - `transfers: 1`、`checkers: 2`、`multi_thread_streams: 1` 表示 rclone 每次上传一个文件、
   允许两个元数据检查器，且不为单个大文件启用多流传输。
 
-归档尝试本身由主维护循环逐个等待。一个 torrent 的 detach、小文件清理、条件式 Faststart、
-后端提交、校验和源清理必须完成或返回错误，下一个 torrent 才会开始。失败会保留持久化
-阶段等待之后重试，不会永远占住主循环。提高某个信号量不会自动建立并行归档任务池。该设计
-可保护共享 HDD，但长时间跨盘或 rclone 尝试会延迟后续 qB 刷新、钩子处理、死种处理和其它
-归档任务；Telegram 轮询与通知 outbox 仍独立运行。
+主循环负责刷新 qB、规划候选并持久入队。单归档 worker 每次推进一个 SQLite phase；
+codec/index worker 共享同一磁盘许可，Telegram executor 使用独立有界队列。长时间跨盘或
+rclone phase 会延迟后续磁盘工作，但不会阻塞 qB 同步、hook 导入或 callback ACK。停机时
+worker 会完成当前 phase，且不再开始下一 phase。提高信号量不会创建跨 torrent 并行归档。
 
 rclone 事务会先把完整载荷上传到 `remote_root/.qb-manager-staging/`，再复制到已认领的
 最终路径。最终化期间应预留接近两倍载荷大小的远端空间，此外本地源仍会保留。只有最终
@@ -235,12 +247,21 @@ cp libraries.example.yaml deploy/state/libraries.yaml
 这些路径全部 chown 给 Compose 默认的 `10001:10001`。由其它 UID 拥有的 `0700` 目录会
 直接阻止启动。
 
+Compose 文件中的 RC tag 只是复核默认值。生产必须先验证 Release manifest，再在
+`deploy/.env` 固定不可变镜像引用；不得部署浮动 tag：
+
+```dotenv
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:1.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+```
+
 管理器容器内使用与挂载一致的路径：
 
 ```yaml
 config_version: 2
 qbittorrent:
   endpoint: http://qbittorrent:8080
+  # 明确接受该私有 Compose 网络中的明文控制流量。
+  allow_insecure_remote_http: true
   auth:
     api_key_file: /run/credentials/qb-api-key
 paths:
@@ -341,11 +362,54 @@ qb lib assign cloud-main <完整哈希或唯一前缀>
 
 ## 升级与回滚
 
-1. 阅读 changelog；停止服务后备份配置、`libraries.yaml` 和 SQLite 数据库/WAL/SHM。
-2. v1 单库安装应在停止状态下按[版本 1 迁移](configuration.zh-CN.md#迁移-config_version-1)
-   操作，包括所有权检查。
-3. 用新二进制对结果运行 `doctor`、`lib check` 和纯 dry-run。
-4. 替换二进制或镜像，至少观察一个完整维护周期的状态与日志。
-5. 回滚前先停止服务，绝不能让两个版本同时使用同一状态数据库或 catalog。
+生产升级由受信工作站手工执行；GitHub Actions 不保存生产 SSH 凭据。整个流程只允许停止或
+启动 `qb-manager.service`。不得重启 Docker、qBittorrent、Jellyfin 或 rclone，不得卸载
+FUSE，也不得执行 Docker prune。
+
+修改前记录依赖基线，并要求 `quiescent: true`：
+
+```bash
+sudo -u qb-manager qb status --json
+systemctl show qb-manager.service -p MainPID -p NRestarts -p ActiveEnterTimestamp
+docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$QB_CONTAINER" "$MEDIA_CONTAINER"
+ps -o pid,lstart,cmd -p "$RCLONE_PID"
+findmnt -o TARGET,SOURCE,FSTYPE,MAJ:MIN /srv/rclone/cloud
+```
+
+把 Release 压缩包和 checksum 复制到主机后，核对 SHA、provenance、标准版本首行、内嵌
+commit 与 ELF target；可用 `gh` 验证证明：
+
+```bash
+sha256sum -c qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
+  --repo OWNER/qb-manager
+```
+
+首次非 root 迁移应先切 observe，再只停止 qb-manager：checkpoint 并备份 SQLite；state、
+log、runtime 路径使用 `qb-manager:qb-manager` `0700`；配置/凭据使用 `root:qb-manager`
+`0640`；共享 hook 使用 `2770`；把专用只读 rclone 配置复制到 `/root` 外并原子更新 catalog；
+删除 root 用户 unit override。发布 unit 保持原存储挂载以支持原子 rename，并启用
+`ProtectHome`、`PrivateDevices`、`ProtectProc` 和 `ProcSubset` 加固。
+
+通用原子脚本会验证、暂存并 fsync 制品，切换 observe、要求 quiescent，只停止
+qb-manager，检查/备份 SQLite、配置、catalog、unit 和链接元数据，原子切换
+`/opt/qb-manager/current`，以服务账号启动，并在失败时切回旧链接：
+
+```bash
+sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
+  ./scripts/deploy-atomic.sh 1.0.0-rc.1 COMMIT_SHA_12 \
+  qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+```
+
+脚本默认等待两个 300 秒 observe 维护周期。通过后切 active，开始连续 24 小时 RC soak；
+任何代码/配置变化或 qb-manager 异常重启都重新计时。验收要求：空闲五分钟平均 CPU `<1%`
+（目标 `<0.5%`）、空闲 RSS `<32 MiB`、24 小时峰值 `<128 MiB`、callback ACK `<1s`、无
+未解决 job，且依赖基线不变。observe 失败时可在启动旧链接前恢复保存的 config/hook/unit
+及 SQLite；active 已创建新归档 job 后禁止盲目恢复数据库，必须按[恢复文档](recovery.zh-CN.md)
+检查 durable phase。
+
+成功后只删除 deployment manifest 记录的上传、临时和失败 release。正式版、RC 和一份
+root-only 备份保留七天；七天无异常后再删除旧 pre-1.0、RC、旧备份和临时 ACL 清单。
+绝不清理 Docker、媒体、rclone staging、凭据、挂载或无关日志。
 
 处理进行中的暂存路径前，请先阅读[恢复文档](recovery.zh-CN.md)。

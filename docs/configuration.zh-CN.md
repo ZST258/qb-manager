@@ -66,8 +66,10 @@ sudo chmod 600 /var/lib/qb-manager/libraries.yaml{,.lock}
 ```yaml
 qbittorrent:
   endpoint: http://127.0.0.1:8080
+  allow_insecure_remote_http: false
   auth:
     api_key_file: /etc/qb-manager/credentials/qb-api-key
+    allow_unauthenticated_localhost: false
 
 notifications:
   enabled: true
@@ -76,19 +78,23 @@ notifications:
     chat_id: "-1001234567890"
 ```
 
-凭据文件应仅允许服务读取（`0600`）。qBittorrent 4.x 可以改用 `auth.username` 和
-`auth.password_file`。通过环境变量接入秘密管理器时可设置：
+凭据路径必须是已存在、非符号链接的普通文件。Unix 只接受服务用户所有的 `0600`，或
+`root:<服务组>` 所有的 `0640`；权限更宽会阻止启动。qBittorrent 4.x 可以改用
+`auth.username` 和 `auth.password_file`。通过环境变量接入秘密管理器时可设置：
 
 - `QB_MANAGER_QB_API_KEY`
 - `QB_MANAGER_QB_PASSWORD`
 - `QB_MANAGER_TELEGRAM_BOT_TOKEN`
 
-非空环境变量优先于对应凭据文件。兼容期仍可解析旧内联 `api_key`、`username`、
+非空环境变量优先于对应凭据文件；空变量会明确回退到文件。兼容期仍可解析旧内联 `api_key`、`username`、
 `password` 和 Telegram `bot_token`，但应移除；如果曾经提交，还应轮换。qb-manager 不会
 打印解析后的秘密值。
 
 `qbittorrent.endpoint` 必须是带主机的绝对 HTTP(S) URL。用户信息、query 和 fragment
-都会被拒绝；请让 qB 仅监听私有接口，或使用 TLS 和网络访问控制保护连接。
+都会被拒绝。非 loopback 主机的明文 HTTP 默认拒绝，只有显式设置
+`allow_insecure_remote_http: true` 才表示接受明文控制流量。loopback 端点如果没有 API key
+或用户名/密码，也必须显式设置 `auth.allow_unauthenticated_localhost: true`，表示信任 qB 的
+localhost 免认证机制。
 
 ## 受管路径与安全边界
 
@@ -324,18 +330,17 @@ runtime:
 - `probe_concurrency` 限制一个探测批次和磁盘许可内的并发 ffprobe 进程。
 - `remux_concurrency` 限制当前这一个 Faststart 目录树内并行处理的文件数。
 
-归档尝试在 torrent 级严格串行：主维护循环会等待一个任务的 detach、清理、Faststart、
-提交、验证和源清理，直到该次尝试完成或返回错误，之后才会开始下一个。失败 job 会保留
-持久化阶段等待之后重试，不会无限占住主循环。提高 `disk_io_concurrency` **不会**创建跨
-torrent 归档 worker。多个同时具备资格的任务也不保证 FIFO 顺序，因此自动化不能依赖
-添加时间。
+主循环只执行快照刷新、校验、manifest 捕获和 durable enqueue。后台单归档 worker 负责
+detach、Faststart、提交、验证和源清理，并在停机时停在 durable phase 边界。编码探测和
+到期索引任务也不占用同步循环；失败 job 保留 durable phase 等待重试。提高
+`disk_io_concurrency` **不会**创建跨 torrent worker；ready job 始终使用 `LIMIT 1`。
 
 在当前这一个 torrent 内，`remux_concurrency > 1` 可以启动多个 ffmpeg 进程；一条 rclone
 命令也可以使用对应媒体库的内部传输并发。机械盘和双核 CPU 建议三个 runtime 值都保持
 `1`，rclone 使用下文的 `1/2/1`。
 
-较长的跨文件系统或云事务会推迟之后的 qB 同步、钩子处理、死种工作和归档任务。
-Telegram update polling 和持久化通知 outbox 独立运行。每条 rclone 子进程有 24 小时
+较长的跨文件系统或云事务会推迟后续归档及共享 permit 的 probe/index 工作，但不会阻塞 qB
+同步或 Telegram callback。Telegram update polling、有界 executor 和持久化 outbox 独立运行。每条 rclone 子进程有 24 小时
 截止时间，但一个事务会调用多条命令并可重试，因此这不是整个任务的 24 小时上限。新
 持久化工作使用 SQLite；`job_dir` 仅用于兼容导入。状态数据库会强制单运行实例。
 
@@ -485,10 +490,16 @@ hooks:
     enabled: true
     inbox_dir: /srv/qbittorrent/downloads/.qb-manager/inbox
     max_attempts: 12
+    access: private              # private | shared_group
 ```
 
 `inbox_dir` 必须是管理器看到的、与 qB 容器钩子相同的共享目录；相对路径会在
 `download_dir` 下解析。完成事件只会加速检查，不会绕过做种策略或归档资格。
+
+`access: private` 使用 `0700` inbox 和 `0600` job。qB 容器与非 root 管理器通过同一服务组
+共享时使用 `shared_group`：一次性把 inbox 建为 `root:<服务组>` `2770`，为钩子设置
+`QB_MANAGER_HOOK_ACCESS=shared_group`，提交的 `.job` 必须是 `0660` 且 other 无权限。普通
+轮询不会重复 chmod；只有 inbox 直接子项 `.job` 的创建/重命名提交才会唤醒导入器。
 
 每轮导入最多检查 1,024 个目录项并处理 256 个 `.job` 文件。事件必须是不超过 16 KiB 的
 UTF-8 普通文件。无效输入进入 `quarantine`；用尽重试的事件会在 `qb jobs list` 中显示为
@@ -537,6 +548,10 @@ skip_small_files:
 可用 `qb lib refresh [<id>]`、`qb find ... --source library` 和 `qb status [--json]` 检查；
 `qb lib check` 执行实时健康检查。
 
+`status --json` 保留已有字段，只追加 `jobs.archive_phases`、`jobs.executing_actions`、
+`jobs.legacy_needs_attention` 和顶层 `quiescent`。只有 hook/archive/executing action/legacy
+review 计数全部为零时 quiescent 才为 true；原子部署遇到 false 必须中止。
+
 ## 死种
 
 ```yaml
@@ -561,7 +576,7 @@ passkey。Unix 新文件权限为 `0600`，但备份、保留策略和日志轮�
 
 ### Telegram 管理与群组审批
 
-`notifications.telegram.management.enabled` 用于开启 v0.3 控制舱。只配置一个正数
+`notifications.telegram.management.enabled` 用于开启 1.x 控制舱。只配置一个正数
 `admin_user_id`；未填写时可用正数私人 `chat_id` 兼容迁移。群组 update 必须先由 Telegram
 确认 Admin 当前仍在群里，否则失败关闭并完全静默。Admin 在私聊中按 `(群组, 用户)` 授予
 Reader 或建议者；Reader 只读，建议者的每项修改都是固定 3600 秒过期的持久提案。删除数据
@@ -593,6 +608,10 @@ notifications:
 Telegram 数字用户 ID，而不是用户名。`telegram_confirm` 要求通知和 `dead_torrent` 事件
 同时启用。所有外发消息都明确使用 Telegram HTML parse mode，并转义动态值；
 `message_thread_id` 可指定 forum topic。
+
+任务列表每页固定六项，并按错误、下载、做种、停止生命周期排序；HTML 不超过 3900
+字符，callback data 不超过 64 字节。poller 会在接收 callback 后一秒内确认，独立有界
+executor 再编辑原卡片显示结果；队列满时明确返回“繁忙，请重试”。
 
 ## 验证清单
 

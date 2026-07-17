@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
@@ -34,6 +35,47 @@ fn finished_hook_atomically_writes_a_versioned_event() {
     assert_eq!(value["event"], "torrent_finished");
     assert_eq!(value["hash"], hash);
     assert!(value["created_at"].as_i64().is_some());
+    assert_eq!(
+        std::fs::metadata(entries[0].path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn finished_hook_shared_group_commit_is_group_writable_without_other_access() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o2770)).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/on-finished.sh");
+    let output = Command::new("sh")
+        .arg(script)
+        .arg("b".repeat(40))
+        .env("QB_MANAGER_HOOK_DIR", root.path())
+        .env("QB_MANAGER_HOOK_ACCESS", "shared_group")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let event = std::fs::read_dir(root.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::metadata(event).unwrap().permissions().mode() & 0o777,
+        0o660
+    );
+    assert_eq!(
+        std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
+        0o2770
+    );
 }
 
 #[test]

@@ -230,6 +230,9 @@ impl Notifier {
     }
 
     async fn send_telegram(&self, html: &str, reply_markup: Option<Value>) -> Result<Option<i64>> {
+        if html.chars().count() > 3900 {
+            bail!("Telegram HTML exceeds the 3900-character safety limit");
+        }
         let body = self.send_message_body(html, reply_markup);
         let resp = self
             .client
@@ -246,12 +249,18 @@ impl Notifier {
             .await
             .context("read Telegram sendMessage response")?;
         if !status.is_success() {
-            bail!("telegram HTTP {status}: {body_text}");
+            bail!(
+                "telegram HTTP {status}: {}",
+                crate::security::redact_diagnostic(&body_text, &[&self.bot_token])
+            );
         }
         let mut message_id = None;
         if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
             if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
-                bail!("telegram api error: {body_text}");
+                bail!(
+                    "telegram api error: {}",
+                    crate::security::redact_diagnostic(&body_text, &[&self.bot_token])
+                );
             }
             message_id = v.pointer("/result/message_id").and_then(Value::as_i64);
         }
@@ -260,14 +269,9 @@ impl Notifier {
     }
 
     fn send_message_body(&self, html: &str, reply_markup: Option<Value>) -> Value {
-        let text = if html.chars().count() > 4000 {
-            format!("<pre>{}</pre>", escape_html(&truncate_tg(html, 3000)))
-        } else {
-            html.to_string()
-        };
         let mut body = json!({
             "chat_id": self.chat_id,
-            "text": text,
+            "text": html,
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
@@ -324,6 +328,7 @@ impl Notifier {
         html: &str,
         reply_markup: Option<Value>,
     ) -> Result<Option<i64>> {
+        validate_management_payload(html, reply_markup.as_ref())?;
         let mut body = self.send_message_body(html, reply_markup);
         body["chat_id"] = json!(chat_id);
         body.as_object_mut()
@@ -341,7 +346,10 @@ impl Notifier {
         let status = resp.status();
         let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("Telegram management send failed: HTTP {status}: {text}");
+            bail!(
+                "Telegram management send failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&text, &[&self.bot_token])
+            );
         }
         let value: Value = serde_json::from_str(&text)?;
         Ok(value.pointer("/result/message_id").and_then(Value::as_i64))
@@ -356,6 +364,7 @@ impl Notifier {
         html: &str,
         reply_markup: Option<Value>,
     ) -> Result<()> {
+        validate_management_payload(html, reply_markup.as_ref())?;
         let mut body = self.send_message_body(html, reply_markup);
         body["chat_id"] = json!(chat_id);
         body["message_id"] = json!(message_id);
@@ -375,7 +384,10 @@ impl Notifier {
         let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
         // Refreshing an unchanged screen is a successful no-op from the user's perspective.
         if !status.is_success() && !text.contains("message is not modified") {
-            bail!("Telegram management edit failed: HTTP {status}: {text}");
+            bail!(
+                "Telegram management edit failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&text, &[&self.bot_token])
+            );
         }
         Ok(())
     }
@@ -455,7 +467,7 @@ impl Notifier {
                 json!({"command":"start","description":"打开 qb-manager 控制舱"}),
                 json!({"command":"menu","description":"返回主菜单"}),
                 json!({"command":"status","description":"查看实时状态与容量"}),
-                json!({"command":"torrents","description":"查看受管 Torrent"}),
+                json!({"command":"torrents","description":"查看受管任务"}),
                 json!({"command":"help","description":"查看权限与命令说明"}),
             ]
         } else {
@@ -473,11 +485,6 @@ impl Notifier {
             } else {
                 json!({"command":"add","description":"Propose a magnet or torrent"})
             });
-            commands.push(if zh {
-                json!({"command":"cancel","description":"取消当前输入流程"})
-            } else {
-                json!({"command":"cancel","description":"Cancel the current input flow"})
-            });
         }
         let resp = self
             .client
@@ -490,7 +497,10 @@ impl Notifier {
         let status = resp.status();
         let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("Telegram setMyCommands failed: HTTP {status}: {text}");
+            bail!(
+                "Telegram setMyCommands failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&text, &[&self.bot_token])
+            );
         }
         Ok(())
     }
@@ -509,7 +519,10 @@ impl Notifier {
         let status = resp.status();
         let text = read_text_limited(resp, TELEGRAM_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("Telegram deleteMyCommands failed: HTTP {status}: {text}");
+            bail!(
+                "Telegram deleteMyCommands failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&text, &[&self.bot_token])
+            );
         }
         Ok(())
     }
@@ -1290,7 +1303,10 @@ impl Notifier {
             .await
             .context("read edit delete confirmation response")?;
         if !status.is_success() {
-            bail!("edit delete confirmation HTTP {status}: {text}");
+            bail!(
+                "edit delete confirmation HTTP {status}: {}",
+                crate::security::redact_diagnostic(&text, &[&self.bot_token])
+            );
         }
         Ok(())
     }
@@ -1467,6 +1483,36 @@ impl Notifier {
     }
 }
 
+fn validate_management_payload(html: &str, reply_markup: Option<&Value>) -> Result<()> {
+    if html.chars().count() > 3900 {
+        bail!("Telegram management HTML exceeds 3900 characters");
+    }
+    fn visit(value: &Value) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if key == "callback_data" && value.as_str().is_some_and(|data| data.len() > 64)
+                    {
+                        bail!("Telegram callback_data exceeds 64 bytes");
+                    }
+                    visit(value)?;
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    visit(value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    if let Some(reply_markup) = reply_markup {
+        visit(reply_markup)?;
+    }
+    Ok(())
+}
+
 fn truncate_tg(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -1500,7 +1546,7 @@ mod tests {
             client: Client::new(),
             bot_token: "test-token".to_string(),
             chat_id: "123".to_string(),
-            instance_name: "bigdisk <primary>".to_string(),
+            instance_name: "storage-node <primary>".to_string(),
             language: language.to_string(),
             allowed_user_ids: vec![42],
             message_thread_id: Some(9),
@@ -1551,7 +1597,7 @@ mod tests {
             Some("disk <I/O> error"),
             Some("Source retained"),
         );
-        assert!(html.starts_with("⚠️ <b>bigdisk &lt;primary&gt; · Archive failed</b>"));
+        assert!(html.starts_with("⚠️ <b>storage-node &lt;primary&gt; · Archive failed</b>"));
         assert!(html.contains("movie &lt;unsafe&gt;"));
         assert!(html.contains("<b>Hash:</b> <code>a&amp;b</code>"));
         assert!(html.contains("<pre>disk &lt;I/O&gt; error</pre>"));

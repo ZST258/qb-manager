@@ -45,6 +45,10 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct QbittorrentConfig {
     pub endpoint: String,
+    /// Plain HTTP is refused for non-loopback endpoints unless the operator explicitly accepts
+    /// that credentials and control traffic are not transport encrypted.
+    #[serde(default)]
+    pub allow_insecure_remote_http: bool,
     #[serde(default)]
     pub auth: QbAuthConfig,
     /// Legacy inline credential. New configurations must use auth.api_key_file.
@@ -66,6 +70,9 @@ pub struct QbAuthConfig {
     pub username: String,
     #[serde(default)]
     pub password_file: PathBuf,
+    /// qBittorrent's localhost authentication bypass is an explicit trust decision.
+    #[serde(default)]
+    pub allow_unauthenticated_localhost: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -241,6 +248,16 @@ pub struct FinishedHookConfig {
     pub inbox_dir: PathBuf,
     #[serde(default = "default_hook_max_attempts")]
     pub max_attempts: u32,
+    #[serde(default)]
+    pub access: FinishedHookAccess,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishedHookAccess {
+    #[default]
+    Private,
+    SharedGroup,
 }
 
 impl Default for FinishedHookConfig {
@@ -249,6 +266,7 @@ impl Default for FinishedHookConfig {
             enabled: true,
             inbox_dir: default_hook_inbox(),
             max_attempts: default_hook_max_attempts(),
+            access: FinishedHookAccess::Private,
         }
     }
 }
@@ -943,28 +961,22 @@ impl Config {
         if !self.qbittorrent.auth.username.trim().is_empty() {
             self.qbittorrent.username = self.qbittorrent.auth.username.trim().to_string();
         }
-        if let Ok(value) = std::env::var("QB_MANAGER_QB_API_KEY") {
-            if !value.trim().is_empty() {
-                self.qbittorrent.api_key = value.trim().to_string();
-            }
-        } else if self.qbittorrent.auth.api_key_file.is_file() {
+        if let Some(value) = non_empty_env("QB_MANAGER_QB_API_KEY") {
+            self.qbittorrent.api_key = value;
+        } else if !self.qbittorrent.auth.api_key_file.as_os_str().is_empty() {
             self.qbittorrent.api_key = read_secret(&self.qbittorrent.auth.api_key_file)?;
         }
-        if let Ok(value) = std::env::var("QB_MANAGER_QB_PASSWORD") {
-            if !value.trim().is_empty() {
-                self.qbittorrent.password = value.trim().to_string();
-            }
-        } else if self.qbittorrent.auth.password_file.is_file() {
+        if let Some(value) = non_empty_env("QB_MANAGER_QB_PASSWORD") {
+            self.qbittorrent.password = value;
+        } else if !self.qbittorrent.auth.password_file.as_os_str().is_empty() {
             self.qbittorrent.password = read_secret(&self.qbittorrent.auth.password_file)?;
         }
         if !self.notify.enabled {
             return Ok(());
         }
-        if let Ok(value) = std::env::var("QB_MANAGER_TELEGRAM_BOT_TOKEN") {
-            if !value.trim().is_empty() {
-                self.notify.telegram.bot_token = value.trim().to_string();
-            }
-        } else if self.notify.telegram.bot_token_file.is_file() {
+        if let Some(value) = non_empty_env("QB_MANAGER_TELEGRAM_BOT_TOKEN") {
+            self.notify.telegram.bot_token = value;
+        } else if !self.notify.telegram.bot_token_file.as_os_str().is_empty() {
             self.notify.telegram.bot_token = read_secret(&self.notify.telegram.bot_token_file)?;
         }
         Ok(())
@@ -989,6 +1001,12 @@ impl Config {
 
     /// Resolve a destructive-action path and prove it is a strict descendant of download_dir.
     pub fn validate_download_path(&self, path: &Path) -> Result<PathBuf> {
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            bail!("managed path must not contain '..'");
+        }
         let mapped = self.map_to_host(path);
         let root = std::fs::canonicalize(&self.paths.download_dir).with_context(|| {
             format!(
@@ -1004,6 +1022,17 @@ impl Config {
                 resolved.display(),
                 root.display()
             );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&root)?.dev() != std::fs::metadata(&resolved)?.dev() {
+                bail!(
+                    "managed path {} crosses into a nested mount or another device under {}",
+                    resolved.display(),
+                    root.display()
+                );
+            }
         }
         Ok(resolved)
     }
@@ -1038,6 +1067,27 @@ impl Config {
         {
             bail!(
                 "qbittorrent.endpoint must be an absolute HTTP(S) URL without userinfo, query, or fragment"
+            );
+        }
+        let loopback = endpoint.host_str().is_some_and(is_loopback_host);
+        if endpoint.scheme() == "http" && !loopback && !self.qbittorrent.allow_insecure_remote_http
+        {
+            bail!(
+                "plain HTTP to a non-loopback qbittorrent.endpoint requires qbittorrent.allow_insecure_remote_http=true"
+            );
+        }
+        let has_api_key = !self.qbittorrent.api_key.trim().is_empty();
+        let has_username = !self.qbittorrent.username.trim().is_empty();
+        let has_password = !self.qbittorrent.password.trim().is_empty();
+        if has_username != has_password {
+            bail!("qBittorrent username and password must be configured together");
+        }
+        if !(has_api_key
+            || has_username
+            || loopback && self.qbittorrent.auth.allow_unauthenticated_localhost)
+        {
+            bail!(
+                "unauthenticated qBittorrent access requires a loopback endpoint and qbittorrent.auth.allow_unauthenticated_localhost=true"
             );
         }
         if self.runtime.sync_interval_secs == 0 {
@@ -1192,6 +1242,17 @@ impl Config {
         self.runtime.dry_run
     }
 
+    /// The single policy gate for every qBittorrent mutation, regardless of whether it was
+    /// requested by the daemon, CLI, or Telegram.
+    pub fn require_mutation(&self, operation: &str) -> Result<()> {
+        if self.is_observe() {
+            bail!(
+                "{operation} is disabled by the mutation gate while safety.mode=observe or runtime.dry_run=true"
+            );
+        }
+        Ok(())
+    }
+
     pub fn tags_are_managed(&self, tags: &str) -> bool {
         let actual: std::collections::HashSet<&str> = tags
             .split(',')
@@ -1240,7 +1301,22 @@ fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().trim())
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 fn read_secret(path: &Path) -> Result<String> {
+    validate_secret_file(path)?;
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read credential file {}", path.display()))?;
     let value = raw.trim().to_string();
@@ -1250,6 +1326,35 @@ fn read_secret(path: &Path) -> Result<String> {
     Ok(value)
 }
 
+fn validate_secret_file(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect credential file {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        bail!(
+            "credential path must be a non-symlink regular file: {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = metadata.permissions().mode() & 0o777;
+        // SAFETY: geteuid/getegid have no preconditions and do not mutate process state.
+        let effective_uid = unsafe { libc::geteuid() };
+        let effective_gid = unsafe { libc::getegid() };
+        let service_owned = metadata.uid() == effective_uid && mode == 0o600;
+        let root_group_readable =
+            metadata.uid() == 0 && metadata.gid() == effective_gid && mode == 0o640;
+        if !service_owned && !root_group_readable {
+            bail!(
+                "credential file {} must be service-owned 0600 or root:service-group 0640",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,6 +1362,8 @@ mod tests {
     const MINIMAL: &str = r#"
 qbittorrent:
   endpoint: http://127.0.0.1:8080
+  auth:
+    allow_unauthenticated_localhost: true
 paths:
   download_dir: /srv/downloads
   dest_dir: /srv/library
@@ -1378,6 +1485,87 @@ rules: {}
     }
 
     #[test]
+    fn qbittorrent_transport_and_localhost_bypass_require_explicit_opt_in() {
+        let no_local_bypass = MINIMAL.replace("    allow_unauthenticated_localhost: true\n", "");
+        let error = parse(&no_local_bypass).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("allow_unauthenticated_localhost=true"));
+
+        let remote = MINIMAL
+            .replace("http://127.0.0.1:8080", "http://qbittorrent:8080")
+            .replace(
+                "  endpoint: http://qbittorrent:8080",
+                "  endpoint: http://qbittorrent:8080\n  api_key: synthetic-test-key",
+            );
+        let error = parse(&remote).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("allow_insecure_remote_http=true"));
+        let explicitly_allowed = remote.replace(
+            "  api_key: synthetic-test-key",
+            "  api_key: synthetic-test-key\n  allow_insecure_remote_http: true",
+        );
+        assert!(parse(&explicitly_allowed).is_ok());
+
+        let remote_tls = explicitly_allowed
+            .replace("http://qbittorrent:8080", "https://qbittorrent.example")
+            .replace("  allow_insecure_remote_http: true\n", "");
+        assert!(parse(&remote_tls).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_files_reject_symlinks_and_unsafe_modes_and_empty_env_uses_file() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct RestoreEnv(Option<OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    std::env::set_var("QB_MANAGER_QB_API_KEY", value);
+                } else {
+                    std::env::remove_var("QB_MANAGER_QB_API_KEY");
+                }
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _restore = RestoreEnv(std::env::var_os("QB_MANAGER_QB_API_KEY"));
+        std::env::set_var("QB_MANAGER_QB_API_KEY", "");
+
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("api-key");
+        std::fs::write(&secret, "file-secret\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config_path = root.path().join("config.yaml");
+        let raw = MINIMAL
+            .replace("    allow_unauthenticated_localhost: true\n", "")
+            .replace(
+                "  auth:\n",
+                &format!("  auth:\n    api_key_file: {}\n", secret.display()),
+            );
+        std::fs::write(&config_path, &raw).unwrap();
+        let loaded = Config::load(&config_path).unwrap();
+        assert_eq!(loaded.qbittorrent.api_key, "file-secret");
+
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = Config::load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("service-owned 0600"));
+
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let linked = root.path().join("linked-key");
+        symlink(&secret, &linked).unwrap();
+        let linked_raw = raw.replace(&secret.display().to_string(), &linked.display().to_string());
+        std::fs::write(&config_path, linked_raw).unwrap();
+        let error = Config::load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("non-symlink regular file"));
+    }
+
+    #[test]
     fn tags_must_include_every_required_value() {
         let mut config = parse(MINIMAL).unwrap();
         config.safety.required_tags = vec!["qb-manager".into(), "archive".into()];
@@ -1416,5 +1604,10 @@ rules: {}
             .validate_download_path(&download.join("escape"))
             .unwrap_err();
         assert!(error.to_string().contains("not a strict descendant"));
+
+        let error = config
+            .validate_download_path(&download.join("safe/../escape"))
+            .unwrap_err();
+        assert!(error.to_string().contains("must not contain '..'"));
     }
 }

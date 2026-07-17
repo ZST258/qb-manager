@@ -18,8 +18,11 @@
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
+cargo test --doc --all-features --locked
+scripts/check-docs.sh
+scripts/check-release.sh
 cargo run -- --help
 ```
 
@@ -28,6 +31,9 @@ cargo run -- --help
 
 保持模块职责单一：qB 传输属于 `qb`，持久化转换属于 `state`，Telegram 渲染属于
 `notify`，授权与删除流程属于 `telegram_actions`，文件事务属于 `archive`。
+
+任何修改都不得削弱统一 mutation gate、权威快照要求、精确哈希不存在证明或 canonical
+strict-descendant 路径边界。性能修改应补充其影响的 1k/10k 或定向 100k 索引 benchmark。
 
 ## 文档
 

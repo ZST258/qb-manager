@@ -3,10 +3,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{ModifyKind, RenameMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::config::FinishedHookAccess;
 use crate::state::StateStore;
 
 const MAX_HOOK_FILE_BYTES: u64 = 16 * 1024;
@@ -28,9 +30,13 @@ pub struct HookWatcher {
 
 impl HookWatcher {
     pub fn start(inbox: &Path, wake: tokio::sync::mpsc::Sender<()>) -> notify::Result<Self> {
+        let watched_inbox = inbox.to_path_buf();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok() {
+                if event
+                    .as_ref()
+                    .is_ok_and(|event| is_relevant_event(event, &watched_inbox))
+                {
                     let _ = wake.try_send(());
                 }
             })?;
@@ -40,7 +46,25 @@ impl HookWatcher {
 }
 
 pub fn ensure_inbox(path: &Path) -> Result<()> {
-    ensure_private_real_directory(path, "hook inbox")
+    ensure_inbox_with_access(path, FinishedHookAccess::Private)
+}
+
+pub fn ensure_inbox_with_access(path: &Path, access: FinishedHookAccess) -> Result<()> {
+    ensure_real_directory(path, "hook inbox", access)
+}
+
+fn is_relevant_event(event: &Event, inbox: &Path) -> bool {
+    let kind_matches = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+            | EventKind::Any
+    );
+    kind_matches
+        && event.paths.iter().any(|path| {
+            path.parent() == Some(inbox)
+                && path.extension().and_then(|value| value.to_str()) == Some("job")
+        })
 }
 
 pub fn import_inbox(inbox: &Path, state: &StateStore) -> Result<usize> {
@@ -214,7 +238,7 @@ pub fn valid_hash(value: &str) -> bool {
 fn quarantine(path: &Path) -> Result<PathBuf> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let dir = parent.join("quarantine");
-    ensure_private_real_directory(&dir, "hook quarantine")?;
+    ensure_real_directory(&dir, "hook quarantine", FinishedHookAccess::Private)?;
     // Do not reuse an untrusted filename: a 255-byte source component plus our suffix would be
     // impossible to rename on ext4 and could permanently starve later inbox entries.
     let destination = dir.join(format!("{}.invalid", uuid::Uuid::new_v4().simple()));
@@ -222,7 +246,7 @@ fn quarantine(path: &Path) -> Result<PathBuf> {
     Ok(destination)
 }
 
-fn ensure_private_real_directory(path: &Path, label: &str) -> Result<()> {
+fn ensure_real_directory(path: &Path, label: &str, access: FinishedHookAccess) -> Result<()> {
     if !path.is_absolute()
         || path
             .components()
@@ -257,7 +281,7 @@ fn ensure_private_real_directory(path: &Path, label: &str) -> Result<()> {
     if !validate_real_directory(path, label)? {
         anyhow::bail!("{label} disappeared after creation");
     }
-    set_private_dir_permissions(path)?;
+    set_dir_permissions(path, access)?;
     Ok(())
 }
 
@@ -281,14 +305,21 @@ fn validate_real_directory(path: &Path, label: &str) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> Result<()> {
+fn set_dir_permissions(path: &Path, access: FinishedHookAccess) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let desired = match access {
+        FinishedHookAccess::Private => 0o700,
+        FinishedHookAccess::SharedGroup => 0o2770,
+    };
+    let current = fs::metadata(path)?.permissions().mode() & 0o7777;
+    if current != desired {
+        fs::set_permissions(path, fs::Permissions::from_mode(desired))?;
+    }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> Result<()> {
+fn set_dir_permissions(_path: &Path, _access: FinishedHookAccess) -> Result<()> {
     Ok(())
 }
 
@@ -302,6 +333,89 @@ mod tests {
         assert!(valid_hash(&"0".repeat(64)));
         assert!(!valid_hash("../../etc/passwd"));
         assert!(!valid_hash(&"g".repeat(40)));
+    }
+
+    #[test]
+    fn watcher_only_wakes_for_direct_committed_job_events() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, MetadataKind, RemoveKind};
+
+        let inbox = Path::new("/downloads/.qb-manager/inbox");
+        let job = inbox.join("event.job");
+        let tmp = inbox.join(".event.tmp");
+        let nested = inbox.join("nested/event.job");
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Any,
+        ] {
+            assert!(is_relevant_event(
+                &Event::new(kind).add_path(job.clone()),
+                inbox
+            ));
+        }
+        for event in [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Read))).add_path(job.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::Permissions,
+            )))
+            .add_path(job.clone()),
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(job.clone()),
+            Event::new(EventKind::Create(CreateKind::File)).add_path(tmp),
+            Event::new(EventKind::Create(CreateKind::File)).add_path(nested),
+            Event::new(EventKind::Any).add_path(inbox.to_path_buf()),
+        ] {
+            assert!(!is_relevant_event(&event, inbox));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_wakes_once_for_tmp_commit_and_not_for_permission_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("inbox");
+        ensure_inbox(&inbox).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let _watcher = HookWatcher::start(&inbox, tx).unwrap();
+        let temporary = inbox.join(".event.tmp");
+        let committed = inbox.join("event.job");
+
+        fs::write(&temporary, b"partial").unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+                .await
+                .is_err()
+        );
+
+        fs::rename(&temporary, &committed).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        while rx.try_recv().is_ok() {}
+
+        fs::set_permissions(&committed, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_group_inbox_is_setgid_without_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("inbox");
+        ensure_inbox_with_access(&inbox, FinishedHookAccess::SharedGroup).unwrap();
+        assert_eq!(
+            fs::metadata(inbox).unwrap().permissions().mode() & 0o7777,
+            0o2770
+        );
     }
 
     #[test]

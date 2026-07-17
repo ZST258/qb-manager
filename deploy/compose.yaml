@@ -1,8 +1,13 @@
 name: qb-manager
 
+# Merge this environment entry into the separately managed qBittorrent service that invokes
+# scripts/on-finished.sh. qb-manager itself reads hooks.finished.access from config.yaml.
+x-qbittorrent-finished-hook: &qbittorrent-finished-hook
+  QB_MANAGER_HOOK_ACCESS: shared_group
+
 services:
   qb-manager:
-    image: ghcr.io/zst258/qb-manager:latest
+    image: ${QB_MANAGER_IMAGE:-ghcr.io/zst258/qb-manager:1.0.0-rc.1}
     # Or build the checked-out source:
     # build: ..
     restart: unless-stopped
@@ -14,7 +19,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    stop_grace_period: 60s
+    # A stop waits for the current durable archive phase boundary; no new phase is started.
+    stop_grace_period: 6h
     volumes:
       - ./config.yaml:/etc/qb-manager/config.yaml:ro
       # Includes qb-api-key, optional telegram-token, and rclone.conf. Keep it read-only.

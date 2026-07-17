@@ -7,8 +7,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::faststart::faststart_tree;
-use crate::process::process_torrent;
 use crate::qb::Torrent;
 
 const MAX_LEGACY_QUEUE_BYTES: u64 = 1024 * 1024;
@@ -98,73 +96,31 @@ pub fn complete_archive(cfg: &Config, hash: &str) -> Result<()> {
 /// Observe mode must not consume or advance recovery evidence either.
 pub fn resume_archives(
     cfg: &Config,
-    live_hashes: &std::collections::HashSet<String>,
+    _live_hashes: &std::collections::HashSet<String>,
 ) -> Result<usize> {
-    if cfg.is_observe() {
+    let pending = count_legacy_archive_journals(&cfg.runtime.job_dir)?;
+    if pending > 0 {
+        tracing::warn!(
+            pending,
+            job_dir = %cfg.runtime.job_dir.display(),
+            "legacy JSON archive journals require manual attention and will never execute automatically"
+        );
+    }
+    Ok(0)
+}
+
+pub fn count_legacy_archive_journals(dir: &Path) -> Result<usize> {
+    if !dir.is_dir() {
         return Ok(0);
     }
-    fs::create_dir_all(&cfg.runtime.job_dir)?;
-    let mut completed = 0;
-    for entry in fs::read_dir(&cfg.runtime.job_dir)? {
-        let path = match entry {
-            Ok(e) => e.path(),
-            Err(_) => continue,
-        };
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !name.starts_with("archive-") || !name.ends_with(".json") {
-            continue;
-        }
-        let mut job: ArchiveJournal = match read_json(&path) {
-            Ok(j) => j,
-            Err(_) => continue,
-        };
-        // A hash being live again wins over legacy recovery evidence. It may have been re-added
-        // for seeding after the old journal was written, so touching its path is no longer safe.
-        if live_hashes.contains(&job.torrent.hash) {
-            continue;
-        }
-        if job.phase == ArchivePhase::Prepared {
-            continue;
-        }
-        if job.phase == ArchivePhase::Detached {
-            if cfg.faststart.enabled && cfg.faststart.on_archive && job.codec_ok {
-                match faststart_tree(cfg, Path::new(&job.torrent.content_path), cfg.is_observe()) {
-                    Ok(summary) if summary.failed == 0 || !cfg.faststart.fail_archive_on_error => {}
-                    Ok(summary) => {
-                        set_archive_error(
-                            cfg,
-                            &job.torrent.hash,
-                            &format!("faststart failed for {} file(s)", summary.failed),
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        set_archive_error(cfg, &job.torrent.hash, &format!("{error:#}"));
-                        continue;
-                    }
-                }
-            }
-            job.phase = ArchivePhase::Optimized;
-            write_atomic(&path, &job)?;
-        }
-        if job.phase == ArchivePhase::Optimized {
-            match process_torrent(cfg, &job.torrent) {
-                Ok(_) => {
-                    job.phase = ArchivePhase::Moved;
-                    write_atomic(&path, &job)?;
-                }
-                Err(error) => {
-                    set_archive_error(cfg, &job.torrent.hash, &format!("{error:#}"));
-                    continue;
-                }
-            }
-        }
-        if job.phase == ArchivePhase::Moved {
-            fs::remove_file(&path)?;
-            completed += 1;
-        }
-    }
-    Ok(completed)
+    Ok(fs::read_dir(dir)?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("archive-") && name.ends_with(".json")
+        })
+        .count())
 }
 
 pub fn count_pending(dir: &Path) -> Result<usize> {
@@ -430,7 +386,7 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nsafety:\n  mode: {mode}\nruntime:\n  job_dir: {}\n",
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nsafety:\n  mode: {mode}\nruntime:\n  job_dir: {}\n",
                 download.display(),
                 destination.display(),
                 job_dir.display()

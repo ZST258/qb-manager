@@ -31,6 +31,7 @@ pub fn output_with_timeout_limits(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<Output> {
+    harden_environment(command);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().context("spawn external process")?;
     let stdout = child.stdout.take().context("capture child stdout")?;
@@ -75,6 +76,38 @@ pub fn output_with_timeout_limits(
         stdout: stdout.bytes,
         stderr: stderr.bytes,
     })
+}
+
+/// Child tools receive only non-secret process settings. In particular, unrelated
+/// `QB_MANAGER_*`, cloud, and CI credentials are never inherited.
+pub fn harden_environment(command: &mut Command) {
+    let values = allowed_environment();
+    command.env_clear();
+    command.envs(values);
+}
+
+pub fn harden_tokio_environment(command: &mut tokio::process::Command) {
+    let values = allowed_environment();
+    command.env_clear();
+    command.envs(values);
+}
+
+fn allowed_environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    ALLOWED
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
+        .collect()
 }
 
 struct BoundedRead {

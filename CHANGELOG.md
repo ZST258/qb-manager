@@ -5,6 +5,83 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-07-17
+
+### Added
+
+- Added the first 1.0 release-candidate contract: documented CLI/config/catalog compatibility,
+  additive `status --json` archive-phase, executing-action, legacy-review, and `quiescent` fields,
+  deterministic Linux GNU archives, CycloneDX/SPDX SBOMs, provenance attestations, and immutable
+  container tags.
+- Added a generic atomic host deployment script, bilingual release checklists, non-root and shared
+  group hook guidance, rollback boundaries, deployment manifests, and explicit soak gates.
+- Added a four-layer editable system architecture diagram and bilingual SVG exports describing the
+  bounded Telegram executor, durable planner, and single low-I/O archive worker.
+
+### Changed
+
+- `Cargo.toml` is now the sole version source. `--version` retains its standard first line and adds
+  reproducible commit, target, and profile metadata without embedding build time.
+- Archive execution moved out of the qB snapshot loop. The main loop performs snapshot refresh,
+  candidate validation, and durable enqueue only; one background worker owns detach, Faststart,
+  local/rclone transfer, verification, and recovery. It advances one durable phase per turn and
+  checks shutdown before starting the next phase.
+- Telegram uses a separate bounded executor with immediate callback acknowledgement, explicit
+  queue-full feedback, in-place result cards, six-item sorted pagination, localized lifecycle
+  labels, and role-aware help/input guidance.
+- Incremental qB sync now uses typed patches and an explicit uninitialized/authoritative snapshot
+  state. Duplicate lookups query SQLite in batches of at most 128 instead of loading the complete
+  media index; dead observations reconcile in one transaction. Codec probes and index work run in
+  the background under the same single disk permit, retain at most 64 diagnostics, and codec/dup
+  state files are each saved at most once per pass. Runtime settings are parsed only after their
+  inode/mtime/size fingerprint changes.
+- Finished-hook watching ignores metadata/access/remove/temp/quarantine events and wakes only for a
+  direct-child `.job` create or committed rename. Shared-group inboxes use mode `2770`; hook jobs
+  use `0660` without repeated chmod activity.
+
+### Fixed
+
+- Observe mode and `runtime.dry_run` now feed one mutation gate enforced by qB client methods,
+  torrent control, CLI, Telegram, automation, and archive paths. Read-only torrent list/show remain
+  available while the daemon holds its instance lock.
+- Failed first synchronization can no longer create an empty automation baseline, attach tags, or
+  authorize absence-based recovery. Invalid deltas preserve the last-known-good snapshot.
+- Telegram proposals execute only after a successful `approved -> executing` SQLite compare-and-
+  swap. Target proposals persist full hash, `added_on`, and path identity and revalidate tags and
+  archive ownership at approval; pending proposals are capped at ten per user and group.
+- qB detach remains `detaching` after HTTP 2xx until an exact hash lookup proves absence. Query
+  failure or a still-present hash preserves source files for retry.
+- Faststart now reserves UUID output files with `create_new`, never removes an unknown collision,
+  validates and fsyncs output and parent directories, then atomically replaces the media file.
+- Canonical destructive paths reject parent traversal, symlink escape, nested mounts/cross-device
+  source trees, and rclone remote traversal. qB response hashes and sync map keys are validated at
+  the response boundary; unchecked short-hash slicing was removed.
+
+### Security
+
+- Credential files must be non-symlink regular files owned by the service user at `0600` or by
+  root and the service group at `0640`; empty credential environment variables correctly fall back
+  to files. Unauthenticated localhost and non-loopback plain HTTP require separate explicit flags.
+- qB, Telegram, rclone, ffprobe, and ffmpeg diagnostics use bounded generic/known-secret redaction.
+  Child processes inherit a small non-secret environment allowlist rather than arbitrary
+  `QB_MANAGER_*`, cloud, or CI credentials.
+- Legacy JSON archive journals are permanently non-executable and surface only as
+  `needs_attention`; SQLite schema v3 is the sole automatic archive protocol.
+- GitHub workflows use `ubuntu-24.04`, Rust 1.88.0 for MSRV/release, full action commit pins with
+  checkout credentials disabled, RustSec/cargo-deny/gitleaks, shell/action/document/diagram checks,
+  multi-architecture container builds, package smoke tests, and post-upload checksum verification.
+
+### Compatibility and upgrade notes
+
+- `config_version: 2`, catalog v1, and SQLite schema v3 remain unchanged. New qB transport/auth and
+  hook-access fields have safe defaults; deployments that intentionally use qB localhost bypass
+  must set `qbittorrent.auth.allow_unauthenticated_localhost: true`.
+- Documented CLI and JSON fields, config v2, and catalog v1 are compatibility surfaces for 1.x.
+  Rust crate modules remain internal. Hidden legacy commands remain available with warnings until
+  2.0.
+- This RC must complete two maintenance cycles in observe mode and a restart-free 24-hour active
+  soak before a stable `v1.0.0` may be created. Any code change restarts that clock.
+
 ## [0.2.1] - 2026-07-16
 
 ### Changed

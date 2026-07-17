@@ -2,8 +2,10 @@
 
 ## Supported versions
 
-Until the first stable release, only the latest tagged `0.2.x` release receives security fixes.
-The `main` branch may contain unreleased schema changes.
+The latest 1.x release receives security fixes. During the release-candidate period, fixes land in
+the newest 1.0 RC and are carried into the stable 1.x line; older 0.x versions are unsupported.
+The `main` branch may contain unreleased behavior but must retain config v2, catalog v1, and SQLite
+schema v3 compatibility throughout 1.x.
 
 ## Reporting a vulnerability
 

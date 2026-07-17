@@ -56,12 +56,14 @@ logs.
 
 ```bash
 sudo install -d -m 0750 -o root -g qb-manager /etc/qb-manager/credentials
-sudo sh -c 'umask 077; printf "%s\n" "NEW_QB_API_KEY" > /etc/qb-manager/credentials/qb-api-key'
-sudo sh -c 'umask 077; printf "%s\n" "NEW_TELEGRAM_TOKEN" > /etc/qb-manager/credentials/telegram-token'
-sudo install -m 0600 -o qb-manager -g qb-manager /path/to/rclone.conf \
+sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/qb-api-key
+sudo install -m 0640 -o root -g qb-manager /dev/null /etc/qb-manager/credentials/telegram-token
+sudoedit /etc/qb-manager/credentials/qb-api-key
+sudoedit /etc/qb-manager/credentials/telegram-token
+sudo install -m 0640 -o root -g qb-manager /path/to/rclone.conf \
   /etc/qb-manager/credentials/rclone.conf
-sudo chown qb-manager:qb-manager /etc/qb-manager/credentials/*
-sudo chmod 600 /etc/qb-manager/credentials/*
+sudo chown root:qb-manager /etc/qb-manager/config.yaml
+sudo chmod 0640 /etc/qb-manager/config.yaml
 ```
 
 Regenerate a Telegram bot token with BotFather; it cannot be rotated through this application.
@@ -70,9 +72,12 @@ Grant the service user traversal and read/write access to only the configured do
 state, and audit locations. Group ACLs are usually preferable to changing ownership of a qB share:
 
 ```bash
-sudo usermod -aG media qb-manager
-# Or use setfacl for the exact directories in your environment.
+sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/qbittorrent/downloads
+sudo setfacl -m u:qb-manager:rwx,d:u:qb-manager:rwx /srv/media/local
 ```
+
+Apply ACLs only to configured roots and required parents; do not change qB/Jellyfin ownership.
+For a read-only source, reduce the access ACL to `r-X` and omit the write default ACL.
 
 Edit `/etc/qb-manager/config.yaml`. For a qB container returning `/downloads/...`:
 
@@ -166,8 +171,18 @@ In qBittorrent, configure:
 /scripts/on-finished.sh "%I"
 ```
 
-The qB process must be able to create `/downloads/.qb-manager/inbox`; the `qb-manager` service user
-must be able to read, rename, and remove files in that inbox.
+For a non-root manager, provision the shared hook once rather than letting either process repair
+permissions on every event:
+
+```bash
+sudo install -d -m 2770 -o root -g qb-manager \
+  /srv/qbittorrent/downloads/.qb-manager/inbox
+```
+
+Set `hooks.finished.access: shared_group` in the manager config and
+`QB_MANAGER_HOOK_ACCESS=shared_group` in the qB container. The qB identity must be a member of the
+same host service group (or use an equivalent exact default ACL); committed jobs are `0660` and
+the directory has no other-user permissions. Do not recursively chown the download tree.
 
 ## Operational resource bounds
 
@@ -179,13 +194,12 @@ host:
 - `transfers: 1`, `checkers: 2`, and `multi_thread_streams: 1` upload one rclone file at a time,
   allow two metadata checkers, and avoid multi-streaming a large file.
 
-Archive attempts themselves are awaited sequentially by the main maintenance loop. One torrent's
-detach, small-file cleanup, conditional Faststart, backend commit, verification, and source cleanup
-must either complete or return an error before the next torrent starts. A failure keeps its durable
-phase for a later retry; it does not hold the loop forever. Increasing a semaphore does not create
-a pool of concurrent archive jobs. This protects a shared HDD, but a long cross-filesystem or
-rclone attempt delays later qB refresh, hook processing, dead-torrent work, and archive jobs.
-Telegram polling and notification outbox tasks remain independent.
+The main loop refreshes qB, plans candidates, and durably enqueues work. One background archive
+worker advances one SQLite phase at a time; codec/index workers use the same disk permit, while the
+Telegram executor has its own bounded queue. A long cross-filesystem or rclone phase delays later
+disk work but not qB synchronization, hook import, or callback ACK. On shutdown the worker finishes
+the current phase and starts no next phase. Increasing a semaphore never creates concurrent
+cross-torrent archive workers.
 
 An rclone transaction first uploads a complete payload beneath
 `remote_root/.qb-manager-staging/`, then copies it to a claimed final path. Budget close to two
@@ -251,12 +265,21 @@ Set `QB_MANAGER_UID`/`QB_MANAGER_GID` in `deploy/.env` to the host owner of `dep
 those paths to the Compose default `10001:10001`. A `0700` directory owned by another UID will
 prevent startup.
 
+The Compose file's RC tag is only a review default. For production, verify the released manifest
+and set an immutable image reference in `deploy/.env`; do not deploy a floating tag:
+
+```dotenv
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:1.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+```
+
 Inside the manager container, use paths matching its mounts:
 
 ```yaml
 config_version: 2
 qbittorrent:
   endpoint: http://qbittorrent:8080
+  # Explicitly accept clear-text control traffic on this private Compose network.
+  allow_insecure_remote_http: true
   auth:
     api_key_file: /run/credentials/qb-api-key
 paths:
@@ -360,12 +383,59 @@ qb lib assign cloud-main <full-hash-or-unique-prefix>
 
 ## Upgrade and rollback
 
-1. Read the changelog and back up config, `libraries.yaml`, and SQLite database/WAL/SHM while
-   stopped.
-2. For a v1 single-library install, follow the [version 1 migration](configuration.md#migrate-config_version-1)
-   while stopped, including the ownership checks.
-3. Run the new binary's `doctor`, `lib check`, and pure dry-run against the resulting configuration.
-4. Replace the binary or image, then watch `status` and logs through one maintenance interval.
-5. To roll back, stop first. Never run two versions against the same database or catalog.
+Production upgrades are manual from a trusted workstation; GitHub Actions has no production SSH
+credential. The only service this procedure may stop or start is `qb-manager.service`. Never
+restart Docker, qBittorrent, Jellyfin, or rclone; never unmount FUSE or run Docker prune.
+
+Before changing anything, record a dependency baseline and require `quiescent: true`:
+
+```bash
+sudo -u qb-manager qb status --json
+systemctl show qb-manager.service -p MainPID -p NRestarts -p ActiveEnterTimestamp
+docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.RestartCount}}' "$QB_CONTAINER" "$MEDIA_CONTAINER"
+ps -o pid,lstart,cmd -p "$RCLONE_PID"
+findmnt -o TARGET,SOURCE,FSTYPE,MAJ:MIN /srv/rclone/cloud
+```
+
+Copy the release archive and its checksum to the host, then verify the checksum, provenance,
+standard version first line, embedded commit, and ELF target. If `gh` is available, provenance can
+be verified before deployment:
+
+```bash
+sha256sum -c qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz \
+  --repo OWNER/qb-manager
+```
+
+For the first non-root migration, stop only qb-manager after switching safety to observe. Checkpoint
+and back up SQLite; make state/log/runtime paths `qb-manager:qb-manager` `0700`; keep config and
+credentials `root:qb-manager` `0640`; provision the shared hook as `2770`; copy a dedicated
+read-only rclone config outside `/root`; and update the catalog atomically. Remove any root-user
+unit override. The shipped unit keeps storage paths on their original mounts for atomic rename and
+adds `ProtectHome`, `PrivateDevices`, `ProtectProc`, and `ProcSubset` hardening.
+
+The generic atomic helper verifies/stages/fsyncs the archive, switches safety to observe, requires
+quiescence, stops only qb-manager, checks and backs up SQLite/config/catalog/unit/link metadata,
+atomically switches `/opt/qb-manager/current`, starts under the service account, and rolls the
+symlink back on failure:
+
+```bash
+sudo QB_MANAGER_ATTEST_REPOSITORY=OWNER/qb-manager \
+  ./scripts/deploy-atomic.sh 1.0.0-rc.1 COMMIT_SHA_12 \
+  qb-manager-1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz EXPECTED_SHA256
+```
+
+It waits for two 300-second observe maintenance cycles by default. Keep the RC in observe for
+those cycles, then switch to active and begin a continuous 24-hour soak. Any code/config change or
+qb-manager abnormal restart resets that clock. Verify idle five-minute average CPU `<1%` (target
+`<0.5%`), idle RSS `<32 MiB`, 24-hour peak `<128 MiB`, callback ACK `<1s`, no unresolved jobs, and
+an unchanged dependency baseline. A failed observe phase may restore the saved config/hook/unit and
+SQLite backup before restarting the prior symlink. After active creates a new archive job, do not
+blindly restore SQLite; inspect its durable phase using [Recovery](recovery.md).
+
+After success, remove only upload/temp/failed release paths recorded by the deployment manifest.
+Retain the formal release, its RC, and one root-only backup for seven days. After seven clean days,
+remove the old pre-1.0 release, RC, old backup, and temporary ACL inventory; never clean Docker,
+media, rclone staging, credentials, mounts, or unrelated logs.
 
 See [Recovery](recovery.md) before touching in-flight staging paths.

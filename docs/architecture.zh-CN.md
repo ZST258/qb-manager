@@ -9,17 +9,21 @@
 
 [可编辑 Draw.io 源文件](diagrams/system-architecture.drawio)
 
+Draw.io 可直接打开该源文件；两个页面都是使用内置形状与 Helvetica 的可编辑 mxGraph XML。
+建议图题/引用：“qb-manager 1.0 四层系统架构”，来源为本仓库
+`docs/diagrams/system-architecture.drawio`。
+
 ## 运行模型
 
-系统分为接口与外部系统、运行时编排、领域工作流、持久化与归档后端四层。qBittorrent 状态
+系统分为交互、适配、业务 worker、持久化/外部系统四层。qBittorrent 状态
 通过 Web API 增量同步或可选的 Docker 完成钩子 inbox 进入系统；媒体库定义来自
 `libraries.yaml`；任务、重试、操作、观察记录和通知 outbox 保存在 SQLite WAL 中。本地归档
 使用文件系统操作，云归档则直接通过 rclone CLI 写入，而不是通过 FUSE 挂载写入。
 
 qB 快照通常每 15 秒刷新一次，完整维护通常每五分钟执行一次。完成钩子可唤醒轻量处理，
-但它只是分析提示，不是归档授权。Telegram `getUpdates` 与 outbox 发送运行在独立任务中。
-callback 会先确认，再通过有界通道交给主循环执行业务操作；因此长时间归档可能延迟操作本身，
-但轮询和已入队通知发送仍可继续。
+但它只是分析提示，不是归档授权。主循环只校验候选并持久化入队，单归档 worker 在共享磁盘
+permit 下负责 detach 到 cleanup。Telegram `getUpdates`、64 项 callback executor 与 outbox
+均为独立任务；callback 入队后一秒内确认，不会排在归档 IO 之后。
 
 ## 模块边界
 
@@ -98,8 +102,8 @@ planned → detaching → detached → optimized → committed → cleaning → 
    会保留且优先级不为 `0` 的文件，再持久化 `planned`。冲突策略可以失败或选择后缀，但绝不
    合并目录树。
 2. 预检前校验实时哈希、管理标签、停止做种状态和源路径，执行后端专属预检，再在最后安全点
-   重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB，并记录
-   `detached`。
+   重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；只有后续
+   精确查询证明哈希消失后才记录 `detached`。
 3. 仅在路径、类型、大小和身份校验后，删除清单中低于 `rules.min_file_size_mb` 的文件并移除
    空目录；随后执行条件式 Faststart，并记录 `optimized`。
 4. 持久化捕获优化后布局与清理身份，提交前要求 qB 中不存在准确哈希，再执行固定的本地或
@@ -120,9 +124,10 @@ Faststart 仅在
 
 ### qB 实时检查与恢复
 
-正常首次处理会在 detach 认领前立即执行最后一次实时 GET。成功收到 detach 响应后，会直接
-进入小文件清理/Faststart；detach 响应与首次优化之间不会额外 GET。delete 响应前的查询
-失败会让 torrent 保持 attached，且不会执行归档文件系统修改。恢复路径有意采用不同行为：
+正常首次处理会在 detach 认领前立即执行最后一次实时 GET。delete 返回 2xx 并不能证明任务
+已消失；必须立即精确 GET 且没有匹配哈希，才能进入 `detached` 或执行任何归档文件系统修改。
+哈希仍存在、查询错误或超时都会让 job 保持 `detaching` 并保留源。恢复使用相同的失败关闭
+规则：
 
 - 中断于 `detaching` 的任务会查询 qB：哈希仍存在则退回 `planned`，不存在才进入
   `detached`。仅处于 `planned` 且 qB 条目缺失的任务绝不会被推断为已经脱离。
@@ -133,7 +138,7 @@ Faststart 仅在
   job 无法证明哈希不存在时，会先退回 `committed` 再重试。
 
 脱离后的失败会保留准确阶段，并在最高 30 分钟的指数延迟后获得下一次重试资格，次数没有
-上限；实际尝试发生在启动或之后的维护轮次，还可能被其它串行任务推迟。任务不会重新选路。
+上限；单项后台 worker 会在重试期限后尝试。任务不会重新选路。
 运维取消仅限 `planned`、`detached` 和 `optimized`，这些阶段可以安全停止，不会假装部分
 提交已经完成。
 
@@ -175,20 +180,21 @@ claim，把暂存复制到最终远端路径，校验暂存/最终目标（源�
 
 [可编辑 Draw.io 源文件](diagrams/low-io-serialization.drawio)
 
-主维护循环遍历快照，并等待每个完整归档事务返回。系统没有 torrent 归档 worker 池：任务 A
-返回后任务 B 才会开始。快照使用 `HashMap` 保存，所以同时满足资格的任务不保证 FIFO，也不
-保证按创建时间排序。`disk_io_concurrency` 会限制重任务，但仅调高它不会创建 torrent 级并行。
+主维护循环刷新权威快照、校验候选、捕获 manifest，并提交 planned SQLite job。后台单归档
+worker 按 durable job 处理；系统刻意不建立 torrent worker 池。`LIMIT 1` 与
+`disk_io_concurrency=1` 保证任一时刻只有一个归档占用 HDD 重型通道。
 
 单个 torrent 内，`remux_concurrency` 控制 Faststart 文件 worker，HDD 默认值为一。单个
 rclone 事务内，媒体库的 `transfers`、`checkers` 和 `multi_thread_streams` 控制 rclone，
 默认分别为 `1`、`2`、`1`。因此默认策略优先保证机械盘负载可预测，而不是最大吞吐量。
 
-长时间 rclone 或跨文件系统事务会延迟主循环内后续快照刷新、Hook 处理、死种检查、Telegram
-操作执行和后续归档。Telegram 轮询、交付前的 callback 确认和持久化 outbox 发送属于独立
-任务。归档阶段可跨崩溃持久恢复，因此这是可用性限制，而不是事务边界丢失。
+长时间 rclone 或跨文件系统事务会延迟后续归档及其它需要共享磁盘 permit 的工作，但 qB
+快照刷新、过滤后的 Hook 导入、死种检查、Telegram 轮询、callback 执行和 outbox 仍继续。
+停机时先停止接收 callback，worker 在 durable phase 边界退出。
 
-其它低 IO 边界包括：带全量刷新回退的 qB 增量同步、逐媒体库缓存索引、批次限制前的 codec
-缓存命中检查、磁盘/探测信号量、ffprobe/remux 截止时间、有界 rclone stdout/stderr 捕获，
+其它低 IO 边界包括：带全量刷新回退的 qB 增量同步、SQLite 每批 128 个 code 的定向媒体库
+查询、每轮一次状态文件保存、只保留 64 条诊断的后台 codec probe、磁盘/探测信号量、
+ffprobe/remux 截止时间、有界 rclone stdout/stderr 捕获，
 以及使用 1 MiB 缓冲和 `fsync` 的目标侧跨文件系统暂存复制。
 
 对于 2 vCPU、6 GiB 内存、机械盘服务器，建议先保持 `disk_io_concurrency`、
@@ -210,6 +216,12 @@ stateDiagram-v2
 
 `interrupted` 不会自动重放。虽然 qB 删除 API 具有幂等性，但进程无法证明崩溃前哪些副作用
 已经生效，因此必须由运维人员重新检查实时状态。
+
+群组提案使用另一条持久状态机：
+`pending_admin → approved → executing → completed|failed`，拒绝、过期和 stale 均为终态。
+只有 `approved → executing` CAS 返回 true 才开始执行；双击、SQLite 错误和崩溃恢复后的
+stale 提案都不会产生重复 qB 写入。目标提案会保存完整哈希、`added_on`、路径和名称，批准
+时重新核验请求人角色、必需标签、路径身份和未完成归档所有权。
 
 ## 可靠性不变量
 

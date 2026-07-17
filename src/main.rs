@@ -20,10 +20,10 @@ use qb_manager::dead::{
     max_observation_gap_secs, now_unix, path_ok_for_dead,
 };
 use qb_manager::dup::{
-    build_cached_library_index, build_library_index, build_qb_index, check_duplicate_indexed,
-    format_report as format_dup_report, format_telegram_alert_localized as format_dup_telegram,
-    log_report as log_dup_report, match_summary, DupState, DupStatus, LibraryIndex,
-    LibraryIndexCache,
+    build_library_index, build_qb_index, build_targeted_cached_library_index,
+    check_duplicate_indexed, duplicate_candidate_code, format_report as format_dup_report,
+    format_telegram_alert_localized as format_dup_telegram, log_report as log_dup_report,
+    match_summary, DupState, DupStatus, LibraryIndex, LibraryIndexCache,
 };
 use qb_manager::faststart::{
     faststart_tree, format_summary as format_faststart_summary, FaststartAction,
@@ -42,7 +42,16 @@ use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
 #[command(
     name = "qb-manager",
     about = "Safe, durable qBittorrent archive manager (also installed as `qb`)",
-    version
+    version,
+    long_version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        "\ncommit ",
+        env!("QB_MANAGER_GIT_COMMIT"),
+        "\ntarget ",
+        env!("QB_MANAGER_BUILD_TARGET"),
+        "\nprofile ",
+        env!("QB_MANAGER_BUILD_PROFILE")
+    )
 )]
 struct Cli {
     /// Path to config.yaml (default: $QB_MANAGER_CONFIG, else /etc/qb-manager/config.yaml, else ./config.yaml)
@@ -697,7 +706,7 @@ async fn run() -> Result<()> {
     match command {
         Commands::Init { .. } => unreachable!("handled before config loading"),
         Commands::Run { once, dry_run } => {
-            if once && dry_run {
+            if once && (dry_run || cfg.is_strict_dry_run()) {
                 return run_once_dry(&cfg).await;
             }
             if dry_run {
@@ -706,6 +715,11 @@ async fn run() -> Result<()> {
             if once {
                 run_once(&cfg).await
             } else {
+                if cfg.is_strict_dry_run() {
+                    bail!(
+                        "runtime.dry_run requires `run --once --dry-run`; refusing to start a daemon that would create durable runtime state"
+                    );
+                }
                 run_daemon(cfg).await
             }
         }
@@ -792,8 +806,7 @@ async fn run() -> Result<()> {
 }
 
 async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()> {
-    use qb_manager::torrent_control::{execute, managed_torrents, resolve_managed, TorrentCommand};
-    let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+    use qb_manager::torrent_control::{managed_torrents, resolve_managed};
     let mut client = QbClient::new(cfg)?;
     match command {
         TorrentCliCommand::List {
@@ -815,7 +828,7 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
                 for torrent in torrents {
                     println!(
                         "{}\t{:.1}%\t{}\t{}",
-                        &torrent.hash[..12],
+                        qb_manager::qb::short_hash(&torrent.hash),
                         torrent.progress * 100.0,
                         torrent.state,
                         torrent.name
@@ -840,6 +853,27 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
                 );
             }
         }
+        mutation => {
+            cfg.require_mutation("CLI torrent mutation")?;
+            let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)
+                .context(
+                    "torrent mutation refused while another qb-manager instance is running; stop only qb-manager before retrying",
+                )?;
+            let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
+            run_torrent_mutation(cfg, &mut client, &state, mutation).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_torrent_mutation(
+    cfg: &Config,
+    client: &mut QbClient,
+    state: &qb_manager::state::StateStore,
+    command: TorrentCliCommand,
+) -> Result<()> {
+    use qb_manager::torrent_control::{execute, TorrentCommand};
+    match command {
         TorrentCliCommand::Add { magnets, paused } => {
             if magnets.len() > 20 {
                 bail!("at most 20 magnets may be added at once");
@@ -861,8 +895,8 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
             }
             let result = execute(
                 cfg,
-                &mut client,
-                &state,
+                client,
+                state,
                 &torrent,
                 TorrentCommand::Delete { delete_files },
             )
@@ -893,8 +927,13 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
                 bail!("provide at least one torrent");
             }
             for selector in selectors {
-                let result = execute(cfg, &mut client, &state, &selector, action.clone()).await?;
-                println!("{}\t{}\t{}", result.action, &result.hash[..12], result.name);
+                let result = execute(cfg, client, state, &selector, action.clone()).await?;
+                println!(
+                    "{}\t{}\t{}",
+                    result.action,
+                    qb_manager::qb::short_hash(&result.hash),
+                    result.name
+                );
             }
         }
     }
@@ -1151,7 +1190,7 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
             continue;
         }
         managed += 1;
-        let short_hash = &torrent.hash[..torrent.hash.len().min(12)];
+        let short_hash = qb_manager::qb::short_hash(&torrent.hash);
         let name = cli_field(&torrent.name);
         let host = cfg.map_to_host(Path::new(&torrent.content_path));
         if cfg.archive.enabled && is_eligible(torrent, &cfg.paths.download_dir, &host) {
@@ -1280,7 +1319,9 @@ async fn run_once(cfg: &Config) -> Result<()> {
         &automation_state_path,
         &state,
         &disk_io,
+        None,
         &mut library_cache,
+        None,
         true,
     )
     .await?;
@@ -1353,6 +1394,20 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
     } else {
         (0, 0, 0)
     };
+    let archive_phases = state
+        .as_ref()
+        .map(|state| state.archive_phase_counts())
+        .transpose()?
+        .unwrap_or_default();
+    let executing_actions = state
+        .as_ref()
+        .map(|state| state.executing_action_count())
+        .transpose()?
+        .unwrap_or_default();
+    let legacy_needs_attention =
+        qb_manager::jobs::count_legacy_archive_journals(&cfg.runtime.job_dir)?;
+    let quiescent =
+        hooks == 0 && archives == 0 && executing_actions == 0 && legacy_needs_attention == 0;
     let catalog = load_library_catalog(cfg)?;
     let statuses = state
         .as_ref()
@@ -1422,8 +1477,12 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
                 "jobs": {
                     "hooks": hooks,
                     "archives": archives,
-                    "notifications": notifications
+                    "notifications": notifications,
+                    "archive_phases": archive_phases,
+                    "executing_actions": executing_actions,
+                    "legacy_needs_attention": legacy_needs_attention
                 },
+                "quiescent": quiescent,
                 "libraries": {
                     "active": catalog.active_library,
                     "revision": catalog.revision,
@@ -1467,7 +1526,11 @@ async fn run_status(cfg: &Config, json: bool) -> Result<()> {
         status_heading("JOBS");
         println!("  Hooks          {hooks}");
         println!("  Archives       {archives}");
+        println!("  Phases         {archive_phases:?}");
+        println!("  Executing      {executing_actions}");
+        println!("  Legacy review  {legacy_needs_attention}");
         println!("  Notifications  {notifications}");
+        println!("  Quiescent      {quiescent}");
         println!();
         status_heading("LIBRARIES");
         println!(
@@ -1593,6 +1656,7 @@ fn doctor_check(
 
 async fn check_binary(bin: &str) -> Result<()> {
     let mut command = tokio::process::Command::new(bin);
+    qb_manager::command::harden_tokio_environment(&mut command);
     command.arg("-version").kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
@@ -1952,10 +2016,17 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
 
 #[cfg(unix)]
 fn secret_permissions(path: &Path) -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::metadata(path)
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("read credential metadata {}", path.display()))?;
-    Ok(metadata.is_file() && metadata.permissions().mode() & 0o077 == 0)
+    let mode = metadata.permissions().mode() & 0o777;
+    // SAFETY: geteuid/getegid have no preconditions and do not mutate process state.
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    Ok(!metadata.file_type().is_symlink()
+        && metadata.is_file()
+        && ((metadata.uid() == uid && mode == 0o600)
+            || (metadata.uid() == 0 && metadata.gid() == gid && mode == 0o640)))
 }
 
 #[cfg(not(unix))]
@@ -1970,6 +2041,9 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
             cfg.runtime.state_db.display()
         );
     }
+    if !matches!(&command, JobsCommand::List { .. }) {
+        cfg.require_mutation("CLI durable job mutation")?;
+    }
     let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
     let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
     match command {
@@ -1977,18 +2051,31 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
             let hooks = state.unresolved_hook_events(1_000)?;
             let archives = state.pending_archive_jobs()?;
             let notifications = state.unresolved_notifications(1_000)?;
+            let legacy_needs_attention =
+                qb_manager::jobs::count_legacy_archive_journals(&cfg.runtime.job_dir)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "hooks": hooks,
                         "archives": archives,
-                        "notifications": notifications
+                        "notifications": notifications,
+                        "legacy_needs_attention": legacy_needs_attention
                     }))?
                 );
-            } else if hooks.is_empty() && archives.is_empty() && notifications.is_empty() {
+            } else if hooks.is_empty()
+                && archives.is_empty()
+                && notifications.is_empty()
+                && legacy_needs_attention == 0
+            {
                 println!("no pending jobs");
             } else {
+                if legacy_needs_attention > 0 {
+                    println!(
+                        "legacy_archive\tneeds_attention\tcount={legacy_needs_attention}\t{}",
+                        cfg.runtime.job_dir.display()
+                    );
+                }
                 for event in hooks {
                     println!(
                         "hook\t{}\t{}\t{}\tattempts={}\t{}",
@@ -2973,12 +3060,32 @@ fn require_rclone_success(library: &Library, args: &[&str], operation: &str) -> 
         return Ok(output.stdout);
     }
     let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = qb_manager::security::redact_diagnostic(
+        detail.trim(),
+        &[rclone_config_value(library), library_remote_value(library)],
+    );
     bail!(
         "{operation} failed for {} (exit {:?}): {}",
         library.id,
         output.status.code(),
-        truncate(detail.trim(), 1000)
+        truncate(&detail, 1000)
     )
+}
+
+fn rclone_config_value(library: &Library) -> &str {
+    match &library.backend {
+        LibraryBackend::RcloneMount { rclone_config, .. } => {
+            rclone_config.to_str().unwrap_or_default()
+        }
+        LibraryBackend::Local { .. } => "",
+    }
+}
+
+fn library_remote_value(library: &Library) -> &str {
+    match &library.backend {
+        LibraryBackend::RcloneMount { remote_root, .. } => remote_root,
+        LibraryBackend::Local { .. } => "",
+    }
 }
 
 fn refresh_library_indexes(
@@ -3329,19 +3436,12 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         info!(pruned, "pruned old durable history");
     }
     let disk_io = Arc::new(tokio::sync::Semaphore::new(cfg.runtime.disk_io_concurrency));
+    let runtime_cfg = Arc::new(RwLock::new(cfg.clone()));
     info!(
         state_db = %state.path().display(),
         lock = %_instance_lock.path().display(),
         "durable state ready"
     );
-    if cfg.actions_enabled() {
-        let recovered =
-            qb_manager::archive::reconcile_pending_async(&cfg, &cfg.runtime.state_db).await?;
-        if recovered > 0 {
-            info!(recovered, "reconciled durable archive jobs");
-        }
-    }
-
     let running = Arc::new(AtomicBool::new(true));
     {
         let flag = running.clone();
@@ -3363,7 +3463,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         .context("build Telegram http client")?;
     let mut notifier = Notifier::with_client_and_state(&cfg, telegram_http, state.clone());
 
-    let mut client = QbClient::with_client(&cfg, qb_http)?;
+    let mut client = QbClient::with_client(&cfg, qb_http.clone())?;
     let connected = match client.version().await {
         Ok(version) => {
             info!(%version, "connected to qBittorrent");
@@ -3384,40 +3484,56 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     let mut codec_state = CodecState::load(&cfg.codec_check.state_file);
     let mut dup_state = DupState::load(&cfg.dup_check.state_file);
     let mut library_cache = LibraryIndexCache::default();
+    let mut codec_probes = CodecProbeCoordinator::new(&cfg, disk_io.clone());
     let skip_state_path = cfg.runtime.job_dir.join("skip-small-state.json");
     let mut skip_small_state = SkipSmallState::load(&skip_state_path);
     let mut secs_since_dup_scan: u64 = cfg.dup_check.new_torrent_scan_secs; // scan on first loop
     let mut snapshot = if connected {
-        qb_manager::snapshot::TorrentSnapshot::initialize(&mut client)
-            .await
-            .unwrap_or_default()
+        match qb_manager::snapshot::TorrentSnapshot::initialize(&mut client).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                warn!(
+                    error = %format!("{error:#}"),
+                    "initial torrent snapshot is not authoritative; mutation planning remains disabled"
+                );
+                qb_manager::snapshot::TorrentSnapshot::default()
+            }
+        }
     } else {
         qb_manager::snapshot::TorrentSnapshot::default()
     };
     let automation_state_path = cfg.runtime.job_dir.join("torrent-automation-state.json");
-    let mut automation_state =
-        match qb_manager::automation::TorrentAutomationState::load(&automation_state_path) {
-            Ok(state) => state,
-            Err(error) => {
-                warn!(
-                    path = %automation_state_path.display(),
-                    error = %format!("{error:#}"),
-                    "automation state is invalid; creating a fail-closed baseline"
-                );
+    let mut automation_state = match qb_manager::automation::TorrentAutomationState::load(
+        &automation_state_path,
+    ) {
+        Ok(state) => state,
+        Err(error) => {
+            warn!(
+                path = %automation_state_path.display(),
+                error = %format!("{error:#}"),
+                "automation state is invalid; creating a fail-closed baseline"
+            );
+            if snapshot.is_authoritative() {
                 let state = qb_manager::automation::TorrentAutomationState::fail_closed_baseline(
                     &snapshot.to_vec(),
                 );
                 state.save(&automation_state_path)?;
                 state
+            } else {
+                warn!(
+                        "automation baseline was not written because the first qBittorrent snapshot failed"
+                    );
+                qb_manager::automation::TorrentAutomationState::uninitialized()
             }
-        };
-    if connected
+        }
+    };
+    if snapshot.is_authoritative()
         && cfg.safety.auto_tag_new_torrents
         && automation_state.prepare_enabled_baseline(&snapshot.to_vec(), &automation_state_path)?
     {
         info!("automatic tagging startup baseline created");
     }
-    if connected && cfg.actions_enabled() {
+    if snapshot.is_authoritative() && cfg.actions_enabled() {
         let live_hashes = snapshot
             .values()
             .map(|torrent| torrent.hash.clone())
@@ -3429,7 +3545,10 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     }
 
     if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
-        qb_manager::hooks::ensure_inbox(&cfg.hooks.finished.inbox_dir)?;
+        qb_manager::hooks::ensure_inbox_with_access(
+            &cfg.hooks.finished.inbox_dir,
+            cfg.hooks.finished.access,
+        )?;
     }
     let (hook_wake_tx, mut hook_wake_rx) = tokio::sync::mpsc::channel(1);
     let _hook_watcher = if cfg.hooks.finished.enabled {
@@ -3444,11 +3563,153 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         None
     };
 
-    let (callback_tx, mut callback_rx) = tokio::sync::mpsc::channel(64);
+    let (archive_wake_tx, mut archive_wake_rx) = tokio::sync::mpsc::channel(1);
+    let archive_worker = {
+        let worker_cfg = runtime_cfg.clone();
+        let worker_running = running.clone();
+        let worker_state_path = cfg.runtime.state_db.clone();
+        let worker_disk_io = disk_io.clone();
+        let worker_notifier = notifier.clone();
+        tokio::spawn(async move {
+            let mut fallback = tokio::time::interval(Duration::from_secs(30));
+            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while worker_running.load(Ordering::SeqCst) {
+                tokio::select! {
+                    _ = fallback.tick() => {}
+                    message = archive_wake_rx.recv() => {
+                        if message.is_none() {
+                            break;
+                        }
+                    }
+                }
+                while worker_running.load(Ordering::SeqCst) {
+                    let current_cfg = worker_cfg
+                        .read()
+                        .map(|cfg| cfg.clone())
+                        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+                    if !current_cfg.actions_enabled() {
+                        break;
+                    }
+                    let permit = match worker_disk_io.clone().acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    };
+                    let started = tokio::time::Instant::now();
+                    let result = qb_manager::archive::process_next_archive_job(
+                        &current_cfg,
+                        &worker_state_path,
+                    )
+                    .await;
+                    drop(permit);
+                    match result {
+                        Ok(qb_manager::archive::ArchiveWorkerStep::Completed(outcome)) => {
+                            info!(
+                                hash = %outcome.hash,
+                                worker_ms = started.elapsed().as_millis() as u64,
+                                destination = %outcome.destination.display(),
+                                "single archive worker completed a transaction"
+                            );
+                            worker_notifier
+                                .notify_archive_success_in_library(
+                                    &outcome.hash,
+                                    &outcome.name,
+                                    &outcome.destination.display().to_string(),
+                                    &format!("{} ({})", outcome.library.name, outcome.library.id),
+                                    library_kind_name(outcome.library.kind()),
+                                    if outcome.library.kind() == LibraryKind::RcloneMount {
+                                        "remote marker + size manifest"
+                                    } else {
+                                        "filesystem commit + layout"
+                                    },
+                                )
+                                .await;
+                        }
+                        Ok(qb_manager::archive::ArchiveWorkerStep::Advanced { hash, phase }) => {
+                            info!(%hash, %phase, "archive worker reached a durable phase boundary");
+                        }
+                        Ok(qb_manager::archive::ArchiveWorkerStep::Idle) => {
+                            if !worker_running.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let permit = match worker_disk_io.clone().acquire_owned().await {
+                                Ok(permit) => permit,
+                                Err(_) => return,
+                            };
+                            if let Err(error) = refresh_due_library_indexes(&current_cfg).await {
+                                warn!(error = %format!("{error:#}"), "background library index refresh failed");
+                            }
+                            drop(permit);
+                            break;
+                        }
+                        Err(error) => {
+                            warn!(
+                                error = %format!("{error:#}"),
+                                worker_ms = started.elapsed().as_millis() as u64,
+                                "single archive worker stopped at a durable phase boundary"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let callback_cfg = runtime_cfg.clone();
+    let (callback_tx, mut callback_rx) =
+        tokio::sync::mpsc::channel::<(tokio::time::Instant, CallbackAction)>(64);
+    let callback_task = if notifier.is_enabled() {
+        let executor_notifier = notifier.clone();
+        let executor_state = state.clone();
+        let executor_cfg = callback_cfg.clone();
+        let executor_http = qb_http.clone();
+        Some(tokio::spawn(async move {
+            let initial = executor_cfg
+                .read()
+                .map(|cfg| cfg.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+            let mut executor_codec_state = CodecState::load(&initial.codec_check.state_file);
+            let mut executor_dup_state = DupState::load(&initial.dup_check.state_file);
+            while let Some((enqueued_at, action)) = callback_rx.recv().await {
+                let current_cfg = executor_cfg
+                    .read()
+                    .map(|cfg| cfg.clone())
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+                let mut executor_client = match QbClient::with_client(
+                    &current_cfg,
+                    executor_http.clone(),
+                ) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        warn!(error = %format!("{error:#}"), "create qBittorrent client for Telegram executor failed");
+                        continue;
+                    }
+                };
+                info!(
+                    callback_queue_ms = enqueued_at.elapsed().as_millis() as u64,
+                    callback = %action.data,
+                    "Telegram callback executor started"
+                );
+                handle_telegram_action(
+                    &current_cfg,
+                    &mut executor_client,
+                    &executor_notifier,
+                    &mut executor_codec_state,
+                    &mut executor_dup_state,
+                    &executor_state,
+                    action,
+                )
+                .await;
+            }
+        }))
+    } else {
+        None
+    };
     let telegram_task = if notifier.is_enabled() {
         let poller = notifier.clone();
         let state = state.clone();
         let running = running.clone();
+        let poller_cfg = callback_cfg.clone();
         Some(tokio::spawn(async move {
             let mut offset = state.telegram_offset().unwrap_or(0);
             let mut retry_delay_secs = 1_u64;
@@ -3471,8 +3732,48 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                     }
                 };
                 for action in actions {
-                    if callback_tx.send(action).await.is_err() {
-                        return;
+                    let callback_id = action.id.clone();
+                    let is_message = action.is_message;
+                    let chat_id = action.chat_id.parse::<i64>().unwrap_or_default();
+                    match callback_tx.try_send((tokio::time::Instant::now(), action)) {
+                        Ok(()) => {
+                            if !is_message {
+                                let zh = poller_cfg
+                                    .read()
+                                    .map(|cfg| cfg.notify.telegram.language == "zh-cn")
+                                    .unwrap_or(false);
+                                let text = if zh {
+                                    "已收到，正在核验"
+                                } else {
+                                    "Received; verifying"
+                                };
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    poller.answer_callback(&callback_id, Some(text)),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(action)) => {
+                            let zh = poller_cfg
+                                .read()
+                                .map(|cfg| cfg.notify.telegram.language == "zh-cn")
+                                .unwrap_or(false);
+                            let busy = if zh {
+                                "繁忙，请重试"
+                            } else {
+                                "Busy; please retry"
+                            };
+                            if action.1.is_message {
+                                let html = format!(
+                                    "<b>QB / BUSY</b>\n<code>× QUEUE FULL</code>\n\n{busy}"
+                                );
+                                let _ = poller.send_management_html(chat_id, &html, None).await;
+                            } else {
+                                let _ = poller.answer_callback(&callback_id, Some(busy)).await;
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                     }
                 }
                 if offset != previous_offset {
@@ -3507,6 +3808,8 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         tokio::time::interval_at(start, Duration::from_secs(cfg.runtime.poll_interval_secs));
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(500));
     let mut settings_tick = tokio::time::interval(Duration::from_secs(1));
+    let settings_path = qb_manager::runtime_settings::path_for(&base_cfg);
+    let mut settings_fingerprint = qb_manager::runtime_settings::fingerprint(&settings_path)?;
     let mut last_history_prune = tokio::time::Instant::now();
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3516,20 +3819,13 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             _ = maintenance_tick.tick() => Some(true),
             _ = sync_tick.tick() => Some(false),
             Some(_) = hook_wake_rx.recv() => Some(false),
-            Some(action) = callback_rx.recv() => {
-                handle_telegram_action(
-                    &cfg,
-                    &mut client,
-                    &notifier,
-                    &mut codec_state,
-                    &mut dup_state,
-                    &state,
-                    action,
-                ).await;
-                None
-            }
             _ = settings_tick.tick() => {
-                match qb_manager::runtime_settings::load_effective(&base_cfg) {
+                let candidate_fingerprint = qb_manager::runtime_settings::fingerprint(&settings_path);
+                match candidate_fingerprint {
+                    Ok(fingerprint) if fingerprint == settings_fingerprint => {}
+                    Ok(fingerprint) => {
+                        settings_fingerprint = fingerprint;
+                        match qb_manager::runtime_settings::load_effective(&base_cfg) {
                     Ok((candidate, settings)) if settings.revision != applied_settings.revision => {
                         let enabling_auto_tag = !cfg.safety.auto_tag_new_torrents
                             && candidate.safety.auto_tag_new_torrents;
@@ -3550,12 +3846,22 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                         .await;
                         match transition {
                             Ok(()) => {
+                                match QbClient::with_client(&candidate, qb_http.clone()) {
+                                    Ok(updated) => client = updated,
+                                    Err(error) => {
+                                        warn!(error = %format!("{error:#}"), "rebuild qBittorrent client for runtime settings failed");
+                                        continue;
+                                    }
+                                }
                                 info!(
                                     previous_revision = applied_settings.revision,
                                     revision = settings.revision,
                                     "runtime settings applied"
                                 );
                                 cfg = candidate;
+                                if let Ok(mut shared) = callback_cfg.write() {
+                                    *shared = cfg.clone();
+                                }
                                 applied_settings = settings;
                             }
                             Err(error) => warn!(
@@ -3569,6 +3875,12 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                     Err(error) => warn!(
                         error = %format!("{error:#}"),
                         "invalid runtime settings update; keeping last-known-good configuration"
+                    ),
+                        }
+                    }
+                    Err(error) => warn!(
+                        error = %format!("{error:#}"),
+                        "runtime settings fingerprint failed; keeping last-known-good configuration"
                     ),
                 }
                 None
@@ -3591,7 +3903,9 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             &automation_state_path,
             &state,
             &disk_io,
+            Some(&mut codec_probes),
             &mut library_cache,
+            Some(&archive_wake_tx),
             maintenance,
         )
         .await
@@ -3606,6 +3920,13 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         if maintenance {
             secs_since_dup_scan =
                 secs_since_dup_scan.saturating_add(cfg.runtime.poll_interval_secs);
+            match state.expire_telegram_proposals() {
+                Ok(expired) if expired > 0 => {
+                    info!(expired, "expired stale Telegram proposals")
+                }
+                Ok(_) => {}
+                Err(error) => warn!(error = %error, "periodic Telegram proposal expiry failed"),
+            }
             if last_history_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
                 match state.prune_history() {
                     Ok(pruned) => {
@@ -3620,9 +3941,15 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         }
     }
 
+    let _ = archive_wake_tx.try_send(());
     if let Some(task) = telegram_task {
         task.abort();
+        let _ = task.await;
     }
+    if let Some(task) = callback_task {
+        let _ = task.await;
+    }
+    let _ = archive_worker.await;
     if let Some(task) = outbox_task {
         task.abort();
     }
@@ -3803,33 +4130,42 @@ async fn process_codec_hash(
     }
     let report = check_path(cfg, &host, &t.hash, &t.name)?;
     log_report(&report);
+    apply_codec_report(notifier, codec_state, &t, check_key, report, force_notify).await
+}
+
+async fn apply_codec_report(
+    notifier: &Notifier,
+    codec_state: &mut CodecState,
+    torrent: &qb_manager::qb::Torrent,
+    check_key: String,
+    report: CheckReport,
+    force_notify: bool,
+) -> Result<bool> {
     match report.status {
         CheckStatus::Ok => {
             codec_state.set_checked(
-                &report.hash,
+                &torrent.hash,
                 "ok",
-                &report.name,
+                &torrent.name,
                 &report.content_path,
                 "",
                 check_key,
             );
-            let _ = codec_state.save(&cfg.codec_check.state_file);
             Ok(false)
         }
         CheckStatus::NoMedia => {
             codec_state.set_checked(
-                &report.hash,
+                &torrent.hash,
                 "no_media",
-                &report.name,
+                &torrent.name,
                 &report.content_path,
                 "",
                 check_key,
             );
-            let _ = codec_state.save(&cfg.codec_check.state_file);
             Ok(false)
         }
         CheckStatus::Incompatible => {
-            let prev = codec_state.get(&report.hash).map(|e| e.status.clone());
+            let prev = codec_state.get(&torrent.hash).map(|e| e.status.clone());
             let should_notify = force_notify
                 || !matches!(
                     prev.as_deref(),
@@ -3837,18 +4173,17 @@ async fn process_codec_hash(
                 );
             if should_notify {
                 let queued = notifier
-                    .notify_codec_incompatible(&report.hash, &format_telegram_alert(&report))
+                    .notify_codec_incompatible(&torrent.hash, &format_telegram_alert(&report))
                     .await;
                 if queued {
                     codec_state.set_checked(
-                        &report.hash,
+                        &torrent.hash,
                         "alerted",
-                        &report.name,
+                        &torrent.name,
                         &report.content_path,
                         &bad_summary(&report),
                         check_key,
                     );
-                    let _ = codec_state.save(&cfg.codec_check.state_file);
                 }
                 Ok(queued)
             } else {
@@ -3870,22 +4205,6 @@ async fn run_check_dup(
 
     let mut client = QbClient::new(cfg)?;
     let torrents = client.list_torrents().await?;
-    let library = if cfg.dup_check.check_library {
-        if cfg.uses_library_catalog() {
-            if !cfg.runtime.state_db.is_file() {
-                bail!("library index is not initialized; run `qb lib refresh`");
-            }
-            let catalog = load_library_catalog(cfg)?;
-            let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
-            build_cached_library_index(&catalog, &state)?
-        } else {
-            build_library_index(cfg)
-        }
-    } else {
-        LibraryIndex::new()
-    };
-    let qb_index = build_qb_index(&torrents, "", &cfg.rules.code_strip_patterns);
-
     let (hash_s, name_s, content_path) = if let Some(h) = hash {
         let t = client
             .torrent_by_hash(&h)
@@ -3898,6 +4217,24 @@ async fn run_check_dup(
     } else {
         bail!("provide --hash or --name");
     };
+    let library = if cfg.dup_check.check_library {
+        if cfg.uses_library_catalog() {
+            if !cfg.runtime.state_db.is_file() {
+                bail!("library index is not initialized; run `qb lib refresh`");
+            }
+            let catalog = load_library_catalog(cfg)?;
+            let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
+            let codes = duplicate_candidate_code(cfg, &name_s, &content_path)
+                .into_iter()
+                .collect::<Vec<_>>();
+            build_targeted_cached_library_index(&catalog, &state, &codes)?
+        } else {
+            build_library_index(cfg)
+        }
+    } else {
+        LibraryIndex::new()
+    };
+    let qb_index = build_qb_index(&torrents, "", &cfg.rules.code_strip_patterns);
 
     let report = check_duplicate_indexed(cfg, &hash_s, &name_s, &content_path, &library, &qb_index);
     log_dup_report(&report);
@@ -4038,7 +4375,6 @@ async fn process_dup_hash(
     match report.status {
         DupStatus::Ok | DupStatus::NoCode => {
             dup_state.mark_seen(&t.hash);
-            let _ = dup_state.save(&cfg.dup_check.state_file);
             Ok(false)
         }
         DupStatus::Incomplete => Ok(false),
@@ -4068,11 +4404,9 @@ async fn process_dup_hash(
                         &report.name,
                         &match_summary(&report),
                     );
-                    let _ = dup_state.save(&cfg.dup_check.state_file);
                 }
                 Ok(queued)
             } else {
-                let _ = dup_state.save(&cfg.dup_check.state_file);
                 Ok(false)
             }
         }
@@ -4105,7 +4439,6 @@ async fn scan_new_torrents_dup(
             seeded += 1;
         }
         dup_state.initialize_seen();
-        let _ = dup_state.save(&cfg.dup_check.state_file);
         info!(
             n = seeded,
             "dup: seeded seen_hashes (no alerts on first scan)"
@@ -4114,7 +4447,6 @@ async fn scan_new_torrents_dup(
     }
 
     let mut alerted = 0usize;
-    let mut dirty = false;
     for t in torrents {
         if !cfg.tags_are_managed(&t.tags) {
             continue;
@@ -4122,7 +4454,6 @@ async fn scan_new_torrents_dup(
         if dup_state.has_seen(&t.hash) {
             continue;
         }
-        dirty = true;
         match process_dup_hash(
             cfg, client, notifier, dup_state, torrents, library, &qb_index, &t.hash, false,
         )
@@ -4133,10 +4464,93 @@ async fn scan_new_torrents_dup(
             Err(e) => warn!(hash = %t.hash, error = %format!("{e:#}"), "dup new scan failed"),
         }
     }
-    if dirty {
-        let _ = dup_state.save(&cfg.dup_check.state_file);
-    }
     Ok(alerted)
+}
+
+struct CodecProbeCoordinator {
+    sender: tokio::sync::mpsc::Sender<(String, String, Result<CheckReport>)>,
+    receiver: tokio::sync::mpsc::Receiver<(String, String, Result<CheckReport>)>,
+    pending: std::collections::HashSet<String>,
+    disk_io: Arc<tokio::sync::Semaphore>,
+    probe_limit: Arc<tokio::sync::Semaphore>,
+}
+
+impl CodecProbeCoordinator {
+    fn new(cfg: &Config, disk_io: Arc<tokio::sync::Semaphore>) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(128);
+        Self {
+            sender,
+            receiver,
+            pending: std::collections::HashSet::new(),
+            disk_io,
+            probe_limit: Arc::new(tokio::sync::Semaphore::new(cfg.runtime.probe_concurrency)),
+        }
+    }
+
+    fn drain(&mut self) -> std::collections::HashMap<String, (String, Result<CheckReport>)> {
+        let mut reports = std::collections::HashMap::new();
+        while let Ok((hash, key, report)) = self.receiver.try_recv() {
+            self.pending.remove(&hash);
+            reports.insert(hash, (key, report));
+        }
+        reports
+    }
+
+    fn schedule(&mut self, cfg: &Config, torrents: &[qb_manager::qb::Torrent], state: &CodecState) {
+        if !cfg.codec_check.enabled {
+            return;
+        }
+        for torrent in torrents
+            .iter()
+            .filter(|torrent| {
+                torrent.progress >= 1.0
+                    && !torrent.content_path.is_empty()
+                    && cfg.tags_are_managed(&torrent.tags)
+                    && (cfg.codec_check.scan_completed_in_daemon
+                        || cfg.archive.enabled && is_archive_state(&torrent.state))
+            })
+            .filter(|torrent| {
+                let key = torrent_check_key(cfg, torrent);
+                !state.get(&torrent.hash).is_some_and(|entry| {
+                    entry.check_key == key
+                        || matches!(entry.status.as_str(), "ignored" | "deleted" | "alerted")
+                })
+            })
+            .take(cfg.probe_batch_limit())
+        {
+            if !self.pending.insert(torrent.hash.clone()) {
+                continue;
+            }
+            let cfg = cfg.clone();
+            let torrent = torrent.clone();
+            let sender = self.sender.clone();
+            let disk_io = self.disk_io.clone();
+            let probe_limit = self.probe_limit.clone();
+            tokio::spawn(async move {
+                let permits = async {
+                    let disk = disk_io.acquire_owned().await.ok()?;
+                    let probe = probe_limit.acquire_owned().await.ok()?;
+                    Some((disk, probe))
+                }
+                .await;
+                let key = torrent_check_key(&cfg, &torrent);
+                let hash = torrent.hash.clone();
+                let result = if let Some((_disk, _probe)) = permits {
+                    let host = cfg.map_to_host(Path::new(&torrent.content_path));
+                    tokio::task::spawn_blocking(move || {
+                        check_path(&cfg, &host, &torrent.hash, &torrent.name)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(anyhow::anyhow!("codec probe task failed: {error}"))
+                    })
+                } else {
+                    Err(anyhow::anyhow!("codec probe semaphore closed"))
+                };
+                let _ = sender.send((hash, key, result)).await;
+            });
+        }
+    }
 }
 
 async fn probe_completed(
@@ -4216,7 +4630,9 @@ async fn poll_once(
     automation_state_path: &Path,
     state: &qb_manager::state::StateStore,
     disk_io: &Arc<tokio::sync::Semaphore>,
+    mut codec_probes: Option<&mut CodecProbeCoordinator>,
     library_cache: &mut LibraryIndexCache,
+    archive_wake: Option<&tokio::sync::mpsc::Sender<()>>,
     maintenance: bool,
 ) -> Result<()> {
     snapshot.refresh(client).await?;
@@ -4240,6 +4656,13 @@ async fn poll_once(
         );
     }
     let torrents = snapshot.to_vec();
+    let mut probe_results = if let Some(coordinator) = codec_probes.as_deref_mut() {
+        let ready = coordinator.drain();
+        coordinator.schedule(cfg, &torrents, codec_state);
+        ready
+    } else {
+        std::collections::HashMap::new()
+    };
     if maintenance {
         let live_hashes = torrents
             .iter()
@@ -4259,12 +4682,6 @@ async fn poll_once(
             qb_manager::dup::STALE_DUP_HISTORY_LIMIT,
         );
         let seen_pruned = dup_state.retain_live_seen(|hash| live_hashes.contains(hash));
-        if codec_pruned > 0 {
-            codec_state.save(&cfg.codec_check.state_file)?;
-        }
-        if dup_pruned > 0 || seen_pruned > 0 {
-            dup_state.save(&cfg.dup_check.state_file)?;
-        }
         if codec_pruned > 0 || dup_pruned > 0 || seen_pruned > 0 {
             info!(
                 codec_pruned,
@@ -4272,18 +4689,22 @@ async fn poll_once(
             );
         }
 
-        refresh_due_library_indexes(cfg).await?;
-        if cfg.actions_enabled() {
-            let recovered =
-                qb_manager::archive::reconcile_pending_async(cfg, &cfg.runtime.state_db).await?;
-            if recovered > 0 {
-                info!(recovered, "reconciled pending archive jobs");
+        if let Some(wake) = archive_wake {
+            let _ = wake.try_send(());
+        } else {
+            refresh_due_library_indexes(cfg).await?;
+            if cfg.actions_enabled() {
+                let recovered =
+                    qb_manager::archive::reconcile_pending_async(cfg, &cfg.runtime.state_db)
+                        .await?;
+                if recovered > 0 {
+                    info!(recovered, "reconciled pending archive jobs");
+                }
             }
         }
     }
 
     if cfg.hooks.finished.enabled && !cfg.is_strict_dry_run() {
-        qb_manager::hooks::ensure_inbox(&cfg.hooks.finished.inbox_dir)?;
         qb_manager::hooks::import_inbox(&cfg.hooks.finished.inbox_dir, state)?;
         qb_manager::hooks::import_legacy_inbox(&cfg.paths.download_dir, state)?;
     }
@@ -4294,7 +4715,14 @@ async fn poll_once(
     {
         if cfg.uses_library_catalog() {
             let catalog = load_runtime_library_catalog(cfg)?;
-            build_cached_library_index(&catalog, state)?
+            let codes = torrents
+                .iter()
+                .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+                .filter_map(|torrent| {
+                    duplicate_candidate_code(cfg, &torrent.name, &torrent.content_path)
+                })
+                .collect::<Vec<_>>();
+            build_targeted_cached_library_index(&catalog, state, &codes)?
         } else {
             let _permit = disk_io
                 .acquire()
@@ -4361,7 +4789,29 @@ async fn poll_once(
             continue;
         }
         let codec = if cfg.codec_check.enabled {
-            process_codec_hash(cfg, client, notifier, codec_state, &event.hash, false).await
+            if codec_probes.is_some() {
+                let key = torrent_check_key(cfg, torrent);
+                if codec_state
+                    .get(&torrent.hash)
+                    .is_some_and(|entry| entry.check_key == key)
+                {
+                    Ok(false)
+                } else {
+                    match probe_results.remove(&torrent.hash) {
+                        Some((result_key, Ok(report))) if result_key == key => {
+                            log_report(&report);
+                            apply_codec_report(notifier, codec_state, torrent, key, report, false)
+                                .await
+                        }
+                        Some((_, Err(error))) => Err(error),
+                        _ => Err(anyhow::anyhow!(
+                            "background codec verification is still pending"
+                        )),
+                    }
+                }
+            } else {
+                process_codec_hash(cfg, client, notifier, codec_state, &event.hash, false).await
+            }
         } else {
             Ok(false)
         };
@@ -4398,6 +4848,8 @@ async fn poll_once(
     }
 
     if !maintenance {
+        codec_state.save_if_dirty(&cfg.codec_check.state_file)?;
+        dup_state.save_if_dirty(&cfg.dup_check.state_file)?;
         return Ok(());
     }
 
@@ -4436,8 +4888,37 @@ async fn poll_once(
     let mut archived = 0usize;
     let mut dead = 0usize;
     let now = now_unix();
+    let observation_started = if cfg.is_strict_dry_run() {
+        std::collections::HashMap::new()
+    } else {
+        let max_gap_secs = max_observation_gap_secs(cfg);
+        let updates = torrents
+            .iter()
+            .map(|torrent| {
+                let signal = cfg
+                    .tags_are_managed(&torrent.tags)
+                    .then(|| classify_dead_signal(torrent, &cfg.dead_torrent))
+                    .flatten();
+                qb_manager::state::TorrentObservationUpdate {
+                    hash: torrent.hash.clone(),
+                    reason: signal
+                        .as_ref()
+                        .map(|value| value.reason.as_str().to_string()),
+                    progress: torrent.progress,
+                    amount_left: torrent.amount_left,
+                    state: torrent.state.clone(),
+                    now,
+                    threshold_secs: signal.as_ref().map_or(0, |value| value.threshold_secs),
+                    max_gap_secs,
+                }
+            })
+            .collect::<Vec<_>>();
+        state.reconcile_torrent_observations(&updates)?
+    };
     let mut dead_lines: Vec<String> = Vec::new();
-    let mut probe_results = probe_completed(cfg, &torrents, codec_state, disk_io).await;
+    if codec_probes.is_none() {
+        probe_results = probe_completed(cfg, &torrents, codec_state, disk_io).await;
+    }
 
     // drop alerted entries for torrents no longer present (except ignored/deleted keep optional)
     // keep state history; no prune needed for small sets
@@ -4556,12 +5037,20 @@ async fn poll_once(
                 if let Some(cached) = codec_state.get(&t.hash).filter(|e| e.check_key == key) {
                     codec_ok_for_faststart = cached.status == "ok";
                 } else {
-                    let checked = probe_results
-                        .remove(&t.hash)
-                        .map(|(_, r)| r)
-                        .unwrap_or_else(|| {
+                    let checked = match probe_results.remove(&t.hash) {
+                        Some((result_key, result)) if result_key == key => result,
+                        Some(_) if codec_probes.is_some() => {
+                            info!(hash = %t.hash, "archive waits for a current background codec result");
+                            continue;
+                        }
+                        None if codec_probes.is_some() => {
+                            info!(hash = %t.hash, "archive waits for background codec verification");
+                            continue;
+                        }
+                        _ => {
                             check_path(cfg, std::path::Path::new(&t.content_path), &t.hash, &t.name)
-                        });
+                        }
+                    };
                     match checked {
                         Ok(report) => {
                             log_report(&report);
@@ -4581,7 +5070,6 @@ async fn poll_once(
                                     "",
                                     key.clone(),
                                 );
-                                let _ = codec_state.save(&cfg.codec_check.state_file);
                             }
                             if report.status == CheckStatus::Incompatible {
                                 let prev = codec_state.get(&t.hash).map(|e| e.status.clone());
@@ -4603,7 +5091,6 @@ async fn poll_once(
                                             &t.content_path,
                                             &bad_summary(&report),
                                         );
-                                        let _ = codec_state.save(&cfg.codec_check.state_file);
                                         codec_alerted += 1;
                                     }
                                 }
@@ -4620,24 +5107,45 @@ async fn poll_once(
                 info!(hash = %t.hash, "observe: archive plan accepted without mutation");
                 continue;
             }
-            let _disk_permit = disk_io
-                .acquire()
+            let archive_result: Result<Option<PathBuf>> = if let Some(wake) = archive_wake {
+                qb_manager::archive::enqueue_archive_to_library(
+                    cfg,
+                    state,
+                    client,
+                    &t,
+                    codec_ok_for_faststart,
+                    &target_library,
+                    catalog.revision,
+                    &route_digest,
+                    &route_source,
+                )
                 .await
-                .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
-            match qb_manager::archive::archive_torrent_to_library(
-                cfg,
-                state,
-                client,
-                &t,
-                codec_ok_for_faststart,
-                &target_library,
-                catalog.revision,
-                &route_digest,
-                &route_source,
-            )
-            .await
-            {
-                Ok(destination) => {
+                .map(|job| {
+                    let _ = wake.try_send(());
+                    info!(hash = %job.hash, job = %job.id, "archive plan durably enqueued");
+                    None
+                })
+            } else {
+                let _disk_permit = disk_io
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("disk IO semaphore closed"))?;
+                qb_manager::archive::archive_torrent_to_library(
+                    cfg,
+                    state,
+                    client,
+                    &t,
+                    codec_ok_for_faststart,
+                    &target_library,
+                    catalog.revision,
+                    &route_digest,
+                    &route_source,
+                )
+                .await
+                .map(Some)
+            };
+            match archive_result {
+                Ok(Some(destination)) => {
                     archived += 1;
                     library_cache.mark_dirty();
                     if let Some(relative) = destination
@@ -4674,6 +5182,7 @@ async fn poll_once(
                         )
                         .await;
                 }
+                Ok(None) => archived += 1,
                 Err(error) => {
                     let message = format!("{error:#}");
                     if let Some(job) = state
@@ -4725,10 +5234,11 @@ async fn poll_once(
                     .get(&t.hash)
                     .is_some_and(|e| e.check_key == check_key);
                 if !skip {
-                    let checked = probe_results
-                        .remove(&t.hash)
-                        .map(|(_, r)| r)
-                        .unwrap_or_else(|| check_path(cfg, &host, &t.hash, &t.name));
+                    let checked = match probe_results.remove(&t.hash) {
+                        Some((result_key, result)) if result_key == check_key => result,
+                        Some(_) | None if codec_probes.is_some() => continue,
+                        _ => check_path(cfg, &host, &t.hash, &t.name),
+                    };
                     match checked {
                         Ok(report) => {
                             if report.status == CheckStatus::Incompatible {
@@ -4748,7 +5258,6 @@ async fn poll_once(
                                         &bad_summary(&report),
                                         check_key.clone(),
                                     );
-                                    let _ = codec_state.save(&cfg.codec_check.state_file);
                                     codec_alerted += 1;
                                 }
                             } else if report.status == CheckStatus::Ok {
@@ -4760,7 +5269,6 @@ async fn poll_once(
                                     "",
                                     check_key.clone(),
                                 );
-                                let _ = codec_state.save(&cfg.codec_check.state_file);
                             } else {
                                 codec_state.set_checked(
                                     &t.hash,
@@ -4770,7 +5278,6 @@ async fn poll_once(
                                     "",
                                     check_key.clone(),
                                 );
-                                let _ = codec_state.save(&cfg.codec_check.state_file);
                             }
                         }
                         Err(e) => {
@@ -4785,27 +5292,9 @@ async fn poll_once(
         // configured window; added_on is never used as a deletion shortcut.
         if cfg.tags_are_managed(&t.tags) {
             let Some(signal) = classify_dead_signal(&t, &cfg.dead_torrent) else {
-                if !cfg.is_strict_dry_run() {
-                    state.clear_observations(&t.hash)?;
-                }
                 continue;
             };
-            let episode_started_at = if cfg.is_strict_dry_run() {
-                None
-            } else {
-                state.observe_condition(
-                    &t.hash,
-                    signal.reason.as_str(),
-                    true,
-                    t.progress,
-                    t.amount_left,
-                    &t.state,
-                    now,
-                    signal.threshold_secs,
-                    max_observation_gap_secs(cfg),
-                )?
-            };
-            let Some(episode_started_at) = episode_started_at else {
+            let Some(episode_started_at) = observation_started.get(&t.hash).copied() else {
                 continue;
             };
             if !path_ok_for_dead(&t, cfg) {
@@ -4826,7 +5315,7 @@ async fn poll_once(
                 truncate(&t.name, 80),
                 t.progress,
                 t.state,
-                &t.hash[..t.hash.len().min(12)]
+                qb_manager::qb::short_hash(&t.hash)
             );
 
             if cfg.dead_torrent.action != DeadTorrentAction::AutoDelete {
@@ -4905,7 +5394,7 @@ async fn poll_once(
                 truncate(&live.name, 80),
                 live.progress,
                 live.state,
-                &live.hash[..live.hash.len().min(12)]
+                qb_manager::qb::short_hash(&live.hash)
             );
             // A metadata-less torrent has no canonical content_path to authorize. Removing its
             // qBittorrent entry is safe, but deleteFiles must stay false until a concrete path can
@@ -4985,6 +5474,8 @@ async fn poll_once(
             dead, codec_alerted, dup_alerted, skip_small_n, "poll done"
         );
     }
+    codec_state.save_if_dirty(&cfg.codec_check.state_file)?;
+    dup_state.save_if_dirty(&cfg.dup_check.state_file)?;
     Ok(())
 }
 
@@ -5284,7 +5775,7 @@ mod cli_tests {
         std::fs::write(
             &config_path,
             format!(
-                "qbittorrent:\n  endpoint: {endpoint}\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
+                "qbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
                 root.path().join("downloads").display(),
                 root.path().join("library").display(),
                 state_db.display(),
@@ -5339,7 +5830,7 @@ mod cli_tests {
         std::fs::write(
             &config_path,
             format!(
-                "config_version: 2\nqbittorrent:\n  endpoint: {endpoint}\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
+                "config_version: 2\nqbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\nhooks:\n  finished:\n    inbox_dir: {}\n",
                 downloads.display(),
                 catalog_path.display(),
                 state_db.display(),
@@ -5402,7 +5893,7 @@ mod cli_tests {
         std::fs::write(
             &config_path,
             format!(
-                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
                 downloads.display(),
                 catalog_path.display(),
                 state_path.display(),
@@ -5485,7 +5976,7 @@ mod cli_tests {
         std::fs::write(
             &config_path,
             format!(
-                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
                 downloads.display(),
                 catalog_path.display(),
                 state_path.display(),

@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
 FROM rust:1.88-bookworm AS builder
+ARG VCS_REF=unknown
+ENV QB_MANAGER_GIT_COMMIT=$VCS_REF
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./
 COPY config.example.yaml ./
 COPY src ./src
 COPY benches ./benches
@@ -9,10 +12,12 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim
 ARG VERSION=dev
+ARG VCS_REF=unknown
 LABEL org.opencontainers.image.title="qb-manager" \
       org.opencontainers.image.description="Safety-first qBittorrent archive manager" \
       org.opencontainers.image.source="https://github.com/ZST258/qb-manager" \
       org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$VCS_REF" \
       org.opencontainers.image.licenses="MIT"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg rclone \

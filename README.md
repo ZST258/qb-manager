@@ -9,6 +9,9 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
+The current source is `1.0.0-rc.1`. Stable `v1.0.0` is intentionally blocked until the RC passes
+two maintenance cycles in observe mode and then a continuous 24-hour active soak.
+
 ## System overview
 
 ![qb-manager system architecture](docs/diagrams/system-architecture.en.svg)
@@ -23,8 +26,9 @@ New installations are observe-only. Mutations require `safety.mode: active` and 
 - Local libraries use filesystem transactions. `rclone_mount` libraries use the mount for media
   access and health checks, but use the rclone CLI for indexing and archive writes.
 
-The default HDD profile permits one heavy disk operation at a time. Library indexes are cached,
-media probes are bounded, and every archive stage is recoverable after restart.
+The default HDD profile permits one heavy disk operation at a time. The synchronization loop only
+plans durable work; one archive worker and bounded background probe/index work share that disk
+permit. Every archive phase is recoverable after restart.
 
 ## Safety and archive semantics
 
@@ -116,6 +120,11 @@ lifecycle counts for all qB torrents. `archive_ready` checks only completeness a
 upload state; it does not check archive enablement, required tags, path safety, or library health.
 Do not switch to `active` until `doctor` and the strict dry-run show exactly the intended scope.
 
+`qb torrent list|show` are online read-only commands. Every `qb torrent` mutation takes the daemon
+instance lock and therefore refuses to run while the service is active; stop only qb-manager, run
+the command, and start it again. Observe mode and `runtime.dry_run` reject all qB mutations before
+network or local-state writes.
+
 ## Media-library routing
 
 The v2 `libraries.yaml` catalog is maintained independently from the main config and can be safely
@@ -164,10 +173,12 @@ archive eligibility. Archiving remains exclusive to the normal stopped-seeding m
 
 The default container inbox is `/downloads/.qb-manager/inbox`; map it to
 `hooks.finished.inbox_dir`. See [Deployment](docs/deployment.md) for systemd and Compose examples.
+The default hook access is private. A qB container and non-root manager may instead use
+`hooks.finished.access: shared_group`, a service-group `2770` inbox, and `0660` committed jobs.
 
 ## Telegram and operations
 
-Version 0.3 adds an opt-in HTML control deck. Exactly one private Admin is configured. In groups,
+Version 1.0 adds an opt-in HTML control deck. Exactly one private Admin is configured. In groups,
 the bot first verifies with `getChatMember` that the Admin is still present; failures and absent
 Admins are completely silent. Admin grants each member Reader or Proposer access in private chat.
 Every Proposer mutation becomes a durable one-hour proposal and touches qB only after Admin
@@ -191,6 +202,7 @@ library-aware `find`, `status`, `doctor`, and `jobs list --json` output.
 - [Deployment with systemd and Docker Compose](docs/deployment.md)
 - [Architecture and low-IO performance model](docs/architecture.md)
 - [Recovery and durable jobs](docs/recovery.md)
+- [1.0 release checklist](docs/release-checklist.md)
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 
@@ -208,8 +220,10 @@ cargo clippy --all-targets -- -D warnings
 
 For a deployment-specific native build, run `./scripts/build-native.sh`.
 
-`0.2.x` introduces the v2 multi-library catalog. The project is pre-1.0 and does not promise a
-stable Rust library API. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
+The 1.x compatibility promise covers documented CLI behavior, additive `status --json` fields,
+`config_version: 2`, and catalog v1. Rust crate APIs remain internal. `status --json` now appends
+archive phase counts, executing actions, legacy review count, and `quiescent`; deploy only when
+`quiescent` is true. Review [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## License
 

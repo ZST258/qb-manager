@@ -363,7 +363,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nsafety:\n  mode: active\n  required_tags: [qb-manager]\ndead_torrent:\n  enabled: true\n  action: auto_delete\n",
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nsafety:\n  mode: active\n  required_tags: [qb-manager]\ndead_torrent:\n  enabled: true\n  action: auto_delete\n",
                 download.display(),
                 library.display()
             ),

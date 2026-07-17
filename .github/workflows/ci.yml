@@ -8,44 +8,171 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   quality:
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable
+    name: quality
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets --locked
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --all-targets --all-features --locked
+      - run: cargo test --doc --all-features --locked
 
   msrv:
-    runs-on: ubuntu-latest
+    name: msrv-1.88.0
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --locked
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.88.0
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          key: msrv-1.88.0
+      - run: cargo check --all-targets --all-features --locked
 
-  shell:
-    runs-on: ubuntu-latest
+  shell-and-actions:
+    name: shell-actionlint-systemd-compose
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Install shellcheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: shellcheck scripts/*.sh
+      - run: sh -n scripts/*.sh
+      - run: actionlint
+      - name: Verify systemd unit
+        run: |
+          sudo groupadd --system qb-manager
+          sudo useradd --system --gid qb-manager --home-dir /var/lib/qb-manager \
+            --shell /usr/sbin/nologin qb-manager
+          sudo install -m 0755 /bin/true /usr/local/bin/qb-manager
+          systemd-analyze verify deploy/qb-manager.service
+      - run: docker compose -f deploy/compose.yaml config --quiet
+
+  docs:
+    name: docs-links-diagrams-bilingual
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libxml2-utils
+      - run: scripts/check-docs.sh
+
+  release-consistency:
+    name: release-version-consistency
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.88.0
+      - run: cargo build --release --locked
+      - run: scripts/check-release.sh
+
+  benchmark:
+    name: benchmark-regression
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.88.0
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - run: cargo bench --bench index --locked
 
   container:
-    runs-on: ubuntu-latest
+    name: container-${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            docker_platform: linux/amd64
+          - platform: linux-arm64
+            docker_platform: linux/arm64
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+      - id: package-version
+        name: Read package version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | sed -n '1p')
+          test -n "$version"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: .
+          platforms: ${{ matrix.docker_platform }}
           push: false
-          tags: qb-manager:ci
+          build-args: |
+            VERSION=${{ steps.package-version.outputs.value }}
+            VCS_REF=${{ github.sha }}
+
+  package-smoke:
+    name: install-upgrade-rollback-smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.88.0
+      - run: cargo build --release --locked
+      - run: |
+          stage=$(mktemp -d)
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | sed -n '1p')
+          epoch=$(git show -s --format=%ct HEAD)
+          SOURCE_DATE_EPOCH=$epoch scripts/package-release.sh \
+            target/release/qb-manager x86_64-unknown-linux-gnu "$version" "$stage/dist"
+          archive="$stage/dist/qb-manager-$version-x86_64-unknown-linux-gnu.tar.gz"
+          (cd "$stage/dist" && sha256sum -c "$(basename "$archive").sha256")
+          mkdir "$stage/extracted"
+          tar -xzf "$archive" -C "$stage/extracted"
+          root="$stage/extracted/qb-manager-$version-x86_64-unknown-linux-gnu"
+          test -x "$root/qb-manager"
+          sh -n "$root/scripts/install.sh"
+          sh -n "$root/scripts/deploy-atomic.sh"
+
+          mkdir -p "$stage/releases/previous" "$stage/releases/$version-test"
+          cp "$root/qb-manager" "$stage/releases/$version-test/qb-manager"
+          printf 'preserved\n' > "$stage/releases/previous/config-sentinel"
+          ln -s "$stage/releases/previous" "$stage/current"
+          ln -s "$stage/releases/$version-test" "$stage/current.next"
+          mv -Tf "$stage/current.next" "$stage/current"
+          test "$(readlink "$stage/current")" = "$stage/releases/$version-test"
+          test -f "$stage/releases/previous/config-sentinel"
+          ln -s "$stage/releases/previous" "$stage/current.rollback"
+          mv -Tf "$stage/current.rollback" "$stage/current"
+          test "$(readlink "$stage/current")" = "$stage/releases/previous"
+          rm -rf "$stage"

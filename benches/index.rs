@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use qb_manager::dup::build_qb_index;
 use qb_manager::qb::Torrent;
+use qb_manager::state::{LibraryIndexEntry, StateStore};
 
 fn torrent(i: usize) -> Torrent {
     Torrent {
@@ -36,12 +37,59 @@ fn torrent(i: usize) -> Torrent {
 }
 
 fn main() {
-    let torrents: Vec<_> = (0..1_000).map(torrent).collect();
-    let start = Instant::now();
-    for _ in 0..100 {
-        let index = build_qb_index(black_box(&torrents), "", &[]);
-        assert_eq!(index.len(), 1_000);
-        black_box(index);
+    for (count, iterations) in [(1_000, 100_u32), (10_000, 10_u32)] {
+        let torrents: Vec<_> = (0..count).map(torrent).collect();
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let index = build_qb_index(black_box(&torrents), "", &[]);
+            assert_eq!(index.len(), count);
+            black_box(index);
+        }
+        let average = start.elapsed() / iterations;
+        assert!(
+            average < std::time::Duration::from_millis(500),
+            "{count}-torrent index regression: {average:?}"
+        );
+        println!("{count}-torrent index: {average:?} per build");
     }
-    println!("1000-torrent index: {:?} per build", start.elapsed() / 100);
+
+    let root = tempfile::tempdir().expect("benchmark tempdir");
+    let state = StateStore::open(&root.path().join("state.db")).expect("benchmark state");
+    let entries = (0..100_000)
+        .map(|index| LibraryIndexEntry {
+            library_id: "benchmark".to_string(),
+            normalized_code: format!("code-{index:06}"),
+            name: format!("CODE-{index:06}"),
+            relative_path: format!("CODE-{index:06}"),
+            entry_kind: "directory".to_string(),
+            size_bytes: None,
+            modified_at: None,
+            indexed_at: 0,
+        })
+        .collect::<Vec<_>>();
+    let build_started = Instant::now();
+    state
+        .replace_library_index("benchmark", &entries)
+        .expect("seed benchmark library index");
+    println!(
+        "100k-library index transaction: {:?}",
+        build_started.elapsed()
+    );
+    let codes = (0..128)
+        .map(|index| format!("CODE-{:06}", index * 733))
+        .collect::<Vec<_>>();
+    let query_started = Instant::now();
+    for _ in 0..100 {
+        let matches = state
+            .library_index_entries_by_codes(black_box(&codes))
+            .expect("targeted benchmark query");
+        assert_eq!(matches.len(), 128);
+        black_box(matches);
+    }
+    let average = query_started.elapsed() / 100;
+    assert!(
+        average < std::time::Duration::from_millis(250),
+        "100k-row targeted lookup regression: {average:?}"
+    );
+    println!("100k-library targeted 128-code lookup: {average:?}");
 }
