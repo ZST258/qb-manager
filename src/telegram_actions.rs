@@ -544,7 +544,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
                 downloads.display(),
                 library.display()
             ),

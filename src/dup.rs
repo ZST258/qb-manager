@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,8 @@ pub struct DupState {
     /// Distinguishes a genuinely first run from an initialized daemon whose qB list is empty.
     #[serde(default)]
     seen_initialized: bool,
+    #[serde(skip)]
+    dirty: Cell<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,13 +138,26 @@ impl DupState {
             Err(_) => Self::default(),
         };
         // Backward compatibility for state written before `seen_initialized` existed.
-        state.seen_initialized |= !state.seen_hashes.is_empty();
+        if !state.seen_initialized && !state.seen_hashes.is_empty() {
+            state.seen_initialized = true;
+            state.dirty.set(true);
+        }
         state
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::jobs::write_atomic(path, self)
-            .with_context(|| format!("write dup state {}", path.display()))
+            .with_context(|| format!("write dup state {}", path.display()))?;
+        self.dirty.set(false);
+        Ok(())
+    }
+
+    pub fn save_if_dirty(&self, path: &Path) -> Result<bool> {
+        if !self.dirty.get() {
+            return Ok(false);
+        }
+        self.save(path)?;
+        Ok(true)
     }
 
     pub fn get(&self, hash: &str) -> Option<&DupStateEntry> {
@@ -159,15 +175,22 @@ impl DupState {
                 updated_at: now_unix(),
             },
         );
+        self.dirty.set(true);
     }
 
     pub fn remove(&mut self, hash: &str) {
-        self.entries.remove(hash);
+        if self.entries.remove(hash).is_some() {
+            self.dirty.set(true);
+        }
     }
 
     pub fn mark_seen(&mut self, hash: &str) {
+        let inserted = self.seen_hashes.insert(hash.to_string());
+        let changed = !self.seen_initialized || inserted;
         self.seen_initialized = true;
-        self.seen_hashes.insert(hash.to_string());
+        if changed {
+            self.dirty.set(true);
+        }
     }
 
     pub fn has_seen(&self, hash: &str) -> bool {
@@ -179,7 +202,10 @@ impl DupState {
     }
 
     pub fn initialize_seen(&mut self) {
-        self.seen_initialized = true;
+        if !self.seen_initialized {
+            self.seen_initialized = true;
+            self.dirty.set(true);
+        }
     }
 
     /// Forget hashes that no longer exist in qB. `seen_initialized` remains set so a later torrent
@@ -191,7 +217,11 @@ impl DupState {
         self.seen_initialized |= !self.seen_hashes.is_empty();
         let before = self.seen_hashes.len();
         self.seen_hashes.retain(|hash| is_live(hash));
-        before.saturating_sub(self.seen_hashes.len())
+        let removed = before.saturating_sub(self.seen_hashes.len());
+        if removed > 0 {
+            self.dirty.set(true);
+        }
+        removed
     }
 
     /// Keep every live entry and a bounded, time-limited history of handled duplicate alerts.
@@ -215,7 +245,11 @@ impl DupState {
 
         let stale_count = self.entries.keys().filter(|hash| !is_live(hash)).count();
         if stale_count <= history_limit {
-            return before.saturating_sub(self.entries.len());
+            let removed = before.saturating_sub(self.entries.len());
+            if removed > 0 {
+                self.dirty.set(true);
+            }
+            return removed;
         }
         let mut stale = self
             .entries
@@ -229,7 +263,11 @@ impl DupState {
         for (hash, _) in stale.into_iter().skip(history_limit) {
             self.entries.remove(&hash);
         }
-        before.saturating_sub(self.entries.len())
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.dirty.set(true);
+        }
+        removed
     }
 }
 
@@ -309,6 +347,68 @@ pub fn build_cached_library_index(
             index.incomplete_libraries.push(library.id.clone());
         }
     }
+    Ok(index)
+}
+
+pub fn duplicate_candidate_code(cfg: &Config, name: &str, content_path: &str) -> Option<String> {
+    extract_normalized_code_with_strip(name, &cfg.rules.code_strip_patterns).or_else(|| {
+        Path::new(content_path)
+            .file_name()
+            .map(|value| value.to_string_lossy())
+            .and_then(|leaf| {
+                extract_normalized_code_with_strip(&leaf, &cfg.rules.code_strip_patterns)
+            })
+    })
+}
+
+/// Build a compact index for only the codes needed by this daemon/CLI pass. StateStore performs
+/// the underlying SQLite lookup in batches of at most 128 parameters.
+pub fn build_targeted_cached_library_index(
+    catalog: &LibraryCatalog,
+    state: &StateStore,
+    codes: &[String],
+) -> Result<LibraryIndex> {
+    let statuses = state
+        .list_library_snapshot_statuses()?
+        .into_iter()
+        .map(|status| (status.library_id.clone(), status))
+        .collect::<HashMap<_, _>>();
+    let enabled = catalog
+        .libraries
+        .iter()
+        .filter(|library| library.enabled)
+        .map(|library| (library.id.clone(), library))
+        .collect::<HashMap<_, _>>();
+    let mut index = LibraryIndex::new();
+    for library in enabled.values() {
+        let stale = statuses
+            .get(&library.id)
+            .is_none_or(|status| status.health_state == "offline" || status.index_state != "fresh");
+        if stale {
+            index.incomplete_libraries.push(library.id.clone());
+        }
+    }
+    for entry in state.library_index_entries_by_codes(codes)? {
+        let Some(library) = enabled.get(&entry.library_id) else {
+            continue;
+        };
+        if entry.normalized_code.is_empty() {
+            continue;
+        }
+        let stale = statuses
+            .get(&entry.library_id)
+            .is_none_or(|status| status.health_state == "offline" || status.index_state != "fresh");
+        index
+            .entries
+            .entry(entry.normalized_code.to_ascii_uppercase())
+            .or_default()
+            .push(LibraryIndexMatch {
+                library_id: Some(entry.library_id),
+                path: library.root().join(entry.relative_path),
+                stale,
+            });
+    }
+    index.incomplete_libraries.sort_unstable();
     Ok(index)
 }
 

@@ -95,10 +95,16 @@ Archive failures keep the current safe phase and persist `last_error`, `attempts
 `next_attempt`. Delays of 30, 60, 120, 240, 480, 960, then 1,800 seconds set the **earliest** next
 eligibility; attempts continue without a limit at 1,800-second eligibility intervals. Actual
 recovery runs only at startup or a maintenance pass, so the default 300-second poll and a long
-serial job can delay it further. Archive jobs do not enter `dead_letter`. `needs_attention` is a
+backoff can delay it further. The single worker advances one ready phase at a time. Archive jobs do
+not enter `dead_letter`. `needs_attention` is a
 quarantined compatibility state from pre-release builds that lost their execution phase and is
 never resumed automatically. A library-wait health event before detach keeps the torrent in qB and
 is checked again on later maintenance passes.
+
+Legacy JSON archive journals under `runtime.job_dir` are never executed in 1.x, regardless of qB
+presence or safety mode. They are counted as `legacy_needs_attention` and force
+`status --json.quiescent` false until an operator inspects them. SQLite schema v3 is the only
+automatic archive transaction source of truth.
 
 Do not change archive small-file or Faststart policy while any job is still pre-optimization in
 `planned`, `detaching`, or `detached`. A process that later resumes it uses its current
@@ -109,9 +115,10 @@ initial nonempty-payload precheck, delete every file after detach, and strand th
 such job reach `optimized`, or cancel a cancellable phase and take permanent manual ownership,
 before changing these settings.
 
-The initial path performs its last live GET before claiming `detaching`; after qB confirms delete,
-it proceeds directly to cleanup/Faststart without another GET. Recovery is stricter: `detached` and
-later stages must prove the exact hash absent before their next guarded mutation, commit, or cleanup.
+The initial path performs its last live GET before claiming `detaching`; after qB returns 2xx for
+delete, an exact query must prove the hash absent before the job becomes `detached`. A still-present
+hash, query error, or timeout leaves it `detaching` and preserves every source file. `detached` and
+later stages again prove the exact hash absent before their next guarded mutation, commit, or cleanup.
 A re-added hash—or a qB query error that cannot prove absence—stops progress and preserves the
 current job-owned payload/evidence at its durable phase. A blocked `cleaning` job returns to
 `committed` before retry. Resolve qB availability or ownership of the live task first; never bypass
@@ -225,9 +232,12 @@ media.
 
 ## Telegram jobs
 
-Notification delivery retries up to 12 attempts before `dead_letter`. Confirmation requests expire
-after five minutes. An action found in `executing` during startup becomes `interrupted`; it is never
-replayed automatically. Re-open the live qB state and request a new review if needed.
+Notification delivery retries up to 12 attempts before `dead_letter`. Group proposals expire after
+one hour and a data-deletion final confirmation after 60 seconds; each group and requester may have
+at most ten pending proposals. Approval executes only after the `approved -> executing` SQLite CAS
+returns true. A proposal found `executing` during startup becomes `stale`, while the older deletion
+action becomes `interrupted`; neither is replayed automatically. Terminal proposal/action history is
+pruned after 30 days. Re-open live qB state and request a new review if needed.
 
 ## Database failure
 

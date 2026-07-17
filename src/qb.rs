@@ -11,7 +11,7 @@ use crate::http::{read_body_limited, read_text_limited};
 const SMALL_RESPONSE_LIMIT: usize = 64 * 1024;
 const TORRENT_RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Torrent {
     pub hash: String,
     pub name: String,
@@ -69,9 +69,41 @@ pub struct SyncDelta {
     #[serde(default)]
     pub full_update: bool,
     #[serde(default)]
-    pub torrents: std::collections::HashMap<String, serde_json::Value>,
+    pub torrents: std::collections::HashMap<String, TorrentPatch>,
     #[serde(default)]
     pub torrents_removed: Vec<String>,
+}
+
+/// Typed qBittorrent sync patch. Keeping patches typed avoids serializing every unchanged
+/// torrent through `serde_json::Value` on each incremental refresh.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TorrentPatch {
+    pub hash: Option<String>,
+    pub name: Option<String>,
+    pub progress: Option<f64>,
+    pub ratio: Option<f64>,
+    pub state: Option<String>,
+    pub content_path: Option<String>,
+    pub save_path: Option<String>,
+    pub added_on: Option<i64>,
+    pub magnet_uri: Option<String>,
+    pub has_metadata: Option<bool>,
+    pub dlspeed: Option<i64>,
+    pub upspeed: Option<i64>,
+    pub eta: Option<i64>,
+    pub num_seeds: Option<i64>,
+    pub num_complete: Option<i64>,
+    pub amount_left: Option<i64>,
+    pub size: Option<i64>,
+    pub total_size: Option<i64>,
+    pub tracker: Option<String>,
+    pub infohash_v1: Option<String>,
+    pub infohash_v2: Option<String>,
+    pub completion_on: Option<i64>,
+    pub last_activity: Option<i64>,
+    pub category: Option<String>,
+    pub tags: Option<String>,
+    pub force_start: Option<bool>,
 }
 
 pub struct QbClient {
@@ -83,6 +115,7 @@ pub struct QbClient {
     using_api_key: bool,
     logged_in: bool,
     sid_cookie: Option<String>,
+    mutations_allowed: bool,
 }
 
 impl QbClient {
@@ -114,6 +147,7 @@ impl QbClient {
             using_api_key,
             logged_in: false,
             sid_cookie: None,
+            mutations_allowed: cfg.actions_enabled(),
         })
     }
 
@@ -140,6 +174,10 @@ impl QbClient {
             req = req.header(COOKIE, cookie);
         }
         req
+    }
+
+    fn diagnostic(&self, value: &str) -> String {
+        crate::security::redact_diagnostic(value, &[&self.api_key, &self.username, &self.password])
     }
 
     async fn ensure_session(&mut self) -> Result<()> {
@@ -175,12 +213,12 @@ impl QbClient {
             .await
             .context("read login response")?;
         if !status.is_success() {
-            bail!("login failed: HTTP {status}: {body}");
+            bail!("login failed: HTTP {status}: {}", self.diagnostic(&body));
         }
         if body.trim() != "Ok." && !body.is_empty() && body.trim() != "Ok" {
             // older/newer variants; some return Ok. only
             if !body.to_ascii_lowercase().contains("ok") {
-                bail!("login rejected: {body}");
+                bail!("login rejected: {}", self.diagnostic(&body));
             }
         }
         self.sid_cookie = sid;
@@ -225,7 +263,10 @@ impl QbClient {
             .await
             .context("read version body")?;
         if !status.is_success() {
-            bail!("app/version failed: HTTP {status}: {body}");
+            bail!(
+                "app/version failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         Ok(body.trim().to_string())
     }
@@ -243,13 +284,12 @@ impl QbClient {
             .await
             .context("read torrents body")?;
         if !status.is_success() {
-            bail!(
-                "torrents/info failed: HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let body = self.diagnostic(&String::from_utf8_lossy(&body));
+            bail!("torrents/info failed: HTTP {status}: {body}");
         }
-        let list: Vec<Torrent> =
+        let mut list: Vec<Torrent> =
             serde_json::from_slice(&body).context("parse torrents/info json")?;
+        validate_torrent_rows(&mut list)?;
         debug!(count = list.len(), "fetched torrents");
         Ok(list)
     }
@@ -269,12 +309,12 @@ impl QbClient {
             .await
             .context("read sync/maindata body")?;
         if !status.is_success() {
-            bail!(
-                "sync/maindata failed: HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let body = self.diagnostic(&String::from_utf8_lossy(&body));
+            bail!("sync/maindata failed: HTTP {status}: {body}");
         }
-        serde_json::from_slice(&body).context("parse sync/maindata json")
+        let delta: SyncDelta = serde_json::from_slice(&body).context("parse sync/maindata json")?;
+        validate_sync_delta(&delta)?;
+        Ok(delta)
     }
 
     pub async fn torrent_by_hash(&mut self, hash: &str) -> Result<Option<Torrent>> {
@@ -293,17 +333,17 @@ impl QbClient {
             .await
             .context("read torrents body")?;
         if !status.is_success() {
-            bail!(
-                "torrents/info by hash failed: HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let body = self.diagnostic(&String::from_utf8_lossy(&body));
+            bail!("torrents/info by hash failed: HTTP {status}: {body}");
         }
-        let list: Vec<Torrent> =
+        let mut list: Vec<Torrent> =
             serde_json::from_slice(&body).context("parse torrents/info json")?;
+        validate_torrent_rows(&mut list)?;
         select_exact_torrent(list, hash)
     }
 
     pub async fn add_tags(&mut self, hash: &str, tags: &[String]) -> Result<()> {
+        self.require_mutation("add torrent tags")?;
         validate_full_hash(hash)?;
         if tags.is_empty() {
             return Ok(());
@@ -323,13 +363,17 @@ impl QbClient {
         let status = resp.status();
         let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("torrents/addTags failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/addTags failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         info!(%hash, tags = %joined, "added managed torrent tags");
         Ok(())
     }
 
     pub async fn remove_tags(&mut self, hash: &str, tags: &[String]) -> Result<()> {
+        self.require_mutation("remove torrent tags")?;
         validate_full_hash(hash)?;
         if tags.is_empty() {
             return Ok(());
@@ -343,26 +387,31 @@ impl QbClient {
     }
 
     pub async fn start_torrent(&mut self, hash: &str) -> Result<()> {
+        self.require_mutation("start torrent")?;
         self.torrent_action_compat(hash, "start", "resume").await
     }
 
     pub async fn stop_torrent(&mut self, hash: &str) -> Result<()> {
+        self.require_mutation("stop torrent")?;
         self.torrent_action_compat(hash, "stop", "pause").await
     }
 
     pub async fn recheck_torrent(&mut self, hash: &str) -> Result<()> {
+        self.require_mutation("recheck torrent")?;
         validate_full_hash(hash)?;
         self.post_form_ok("api/v2/torrents/recheck", &[("hashes", hash)])
             .await
     }
 
     pub async fn reannounce_torrent(&mut self, hash: &str) -> Result<()> {
+        self.require_mutation("reannounce torrent")?;
         validate_full_hash(hash)?;
         self.post_form_ok("api/v2/torrents/reannounce", &[("hashes", hash)])
             .await
     }
 
     pub async fn add_magnet(&mut self, magnet: &str, tags: &[String], paused: bool) -> Result<()> {
+        self.require_mutation("add magnet")?;
         if !magnet.starts_with("magnet:?xt=") || magnet.len() > 16 * 1024 {
             bail!("invalid or oversized magnet URI");
         }
@@ -385,6 +434,7 @@ impl QbClient {
         tags: &[String],
         paused: bool,
     ) -> Result<()> {
+        self.require_mutation("add magnet batch")?;
         if magnets.is_empty() || magnets.len() > 200 {
             bail!("magnet batch must contain between 1 and 200 entries");
         }
@@ -413,6 +463,7 @@ impl QbClient {
         tags: &[String],
         paused: bool,
     ) -> Result<()> {
+        self.require_mutation("add torrent file")?;
         if torrent.is_empty() || torrent.len() > 10 * 1024 * 1024 {
             bail!("invalid or oversized torrent file");
         }
@@ -428,7 +479,10 @@ impl QbClient {
         let status = response.status();
         let body = read_text_limited(response, SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("torrents/add file failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/add file failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         Ok(())
     }
@@ -468,10 +522,11 @@ impl QbClient {
         let resp = self.send(self.client.post(url).form(form)).await?;
         let status = resp.status();
         let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
-        Ok((status, body))
+        Ok((status, self.diagnostic(&body)))
     }
 
     pub async fn set_force_start(&mut self, hash: &str, value: bool) -> Result<()> {
+        self.require_mutation("change Force Start")?;
         validate_full_hash(hash)?;
         let url = self.url("api/v2/torrents/setForceStart")?;
         let value = if value { "true" } else { "false" };
@@ -485,7 +540,10 @@ impl QbClient {
         let status = resp.status();
         let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!("torrents/setForceStart failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/setForceStart failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         Ok(())
     }
@@ -498,10 +556,8 @@ impl QbClient {
         let status = resp.status();
         let body = read_body_limited(resp, SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
-            bail!(
-                "app/preferences failed: HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let body = self.diagnostic(&String::from_utf8_lossy(&body));
+            bail!("app/preferences failed: HTTP {status}: {body}");
         }
         let preferences: serde_json::Value =
             serde_json::from_slice(&body).context("parse app/preferences json")?;
@@ -523,6 +579,7 @@ impl QbClient {
             );
             return Ok(());
         }
+        self.require_mutation("delete torrent")?;
         let url = self.url("api/v2/torrents/delete")?;
         let delete_files_s = if delete_files { "true" } else { "false" };
         let resp = self
@@ -537,7 +594,10 @@ impl QbClient {
             .await
             .context("read torrents/delete response")?;
         if !status.is_success() {
-            bail!("torrents/delete failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/delete failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         info!(%hash, delete_files, "removed torrent from qBittorrent");
         Ok(())
@@ -560,10 +620,8 @@ impl QbClient {
             .await
             .context("read torrents/files body")?;
         if !status.is_success() {
-            bail!(
-                "torrents/files failed: HTTP {status}: {}",
-                String::from_utf8_lossy(&body)
-            );
+            let body = self.diagnostic(&String::from_utf8_lossy(&body));
+            bail!("torrents/files failed: HTTP {status}: {body}");
         }
         // empty body when no metadata yet
         if body.iter().all(u8::is_ascii_whitespace)
@@ -607,6 +665,7 @@ impl QbClient {
             );
             return Ok(());
         }
+        self.require_mutation("change torrent file priority")?;
         let url = self.url("api/v2/torrents/filePrio")?;
         let prio = priority.to_string();
         let resp = self
@@ -621,16 +680,71 @@ impl QbClient {
             .await
             .context("read torrents/filePrio response")?;
         if !status.is_success() {
-            bail!("torrents/filePrio failed: HTTP {status}: {body}");
+            bail!(
+                "torrents/filePrio failed: HTTP {status}: {}",
+                self.diagnostic(&body)
+            );
         }
         debug!(%hash, ids = %id_list, priority, "set file priority");
         Ok(())
     }
+
+    fn require_mutation(&self, operation: &str) -> Result<()> {
+        if !self.mutations_allowed {
+            bail!(
+                "{operation} is disabled by the mutation gate while safety.mode=observe or runtime.dry_run=true"
+            );
+        }
+        Ok(())
+    }
 }
 
-fn validate_full_hash(hash: &str) -> Result<()> {
+pub fn validate_full_hash(hash: &str) -> Result<()> {
     if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("qBittorrent operation requires a full 40- or 64-character hexadecimal hash");
+    }
+    Ok(())
+}
+
+pub fn short_hash(hash: &str) -> &str {
+    hash.get(..hash.len().min(12)).unwrap_or(hash)
+}
+
+fn validate_torrent_rows(list: &mut [Torrent]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(list.len());
+    for torrent in list {
+        validate_full_hash(&torrent.hash)
+            .context("invalid torrent hash in qBittorrent response")?;
+        if !torrent.infohash_v1.is_empty() {
+            validate_full_hash(&torrent.infohash_v1)
+                .context("invalid infohash_v1 in qBittorrent response")?;
+        }
+        if !torrent.infohash_v2.is_empty() {
+            validate_full_hash(&torrent.infohash_v2)
+                .context("invalid infohash_v2 in qBittorrent response")?;
+        }
+        torrent.hash.make_ascii_lowercase();
+        if !seen.insert(torrent.hash.clone()) {
+            bail!("qBittorrent returned duplicate torrent hashes");
+        }
+    }
+    Ok(())
+}
+
+fn validate_sync_delta(delta: &SyncDelta) -> Result<()> {
+    for (key, patch) in &delta.torrents {
+        validate_full_hash(key).context("invalid torrent map key in qBittorrent sync response")?;
+        if let Some(returned) = patch.hash.as_deref() {
+            validate_full_hash(returned)
+                .context("invalid torrent hash in qBittorrent sync response")?;
+            if !returned.eq_ignore_ascii_case(key) {
+                bail!("qBittorrent sync torrent hash does not match its map key");
+            }
+        }
+    }
+    for hash in &delta.torrents_removed {
+        validate_full_hash(hash)
+            .context("invalid removed torrent hash in qBittorrent sync response")?;
     }
     Ok(())
 }
@@ -857,5 +971,97 @@ mod tests {
             .is_some());
         assert!(select_exact_torrent(vec![unrelated.clone(), unrelated], &requested).is_err());
         assert!(validate_full_hash("short").is_err());
+    }
+
+    #[test]
+    fn response_boundary_rejects_malformed_hashes_and_sync_key_mismatches() {
+        let valid = "a".repeat(40);
+        let other = "b".repeat(40);
+        let mut rows = vec![Torrent {
+            hash: "not-a-hash".to_string(),
+            ..Torrent::default()
+        }];
+        assert!(validate_torrent_rows(&mut rows).is_err());
+
+        rows[0].hash = valid.clone();
+        rows[0].infohash_v1 = "short".to_string();
+        assert!(validate_torrent_rows(&mut rows).is_err());
+
+        let mismatch = SyncDelta {
+            rid: 1,
+            full_update: false,
+            torrents: [(
+                valid.clone(),
+                TorrentPatch {
+                    hash: Some(other),
+                    ..TorrentPatch::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            torrents_removed: Vec::new(),
+        };
+        assert!(validate_sync_delta(&mismatch)
+            .unwrap_err()
+            .to_string()
+            .contains("does not match"));
+
+        let malformed_key = SyncDelta {
+            rid: 1,
+            full_update: false,
+            torrents: [("short".to_string(), TorrentPatch::default())]
+                .into_iter()
+                .collect(),
+            torrents_removed: vec![valid],
+        };
+        assert!(validate_sync_delta(&malformed_key).is_err());
+    }
+
+    #[tokio::test]
+    async fn observe_mutation_gate_rejects_every_qb_write_before_network_or_state_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.yaml");
+        let state_path = root.path().join("state.db");
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: http://127.0.0.1:9\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\nruntime:\n  state_db: {}\n",
+                root.path().join("downloads").display(),
+                root.path().join("library").display(),
+                state_path.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::Config::load(&config_path).unwrap();
+        let mut client = QbClient::new(&cfg).unwrap();
+        let hash = "a".repeat(40);
+        let tags = vec!["qb-manager".to_string()];
+
+        assert!(client.add_tags(&hash, &tags).await.is_err());
+        assert!(client.remove_tags(&hash, &tags).await.is_err());
+        assert!(client.start_torrent(&hash).await.is_err());
+        assert!(client.stop_torrent(&hash).await.is_err());
+        assert!(client.recheck_torrent(&hash).await.is_err());
+        assert!(client.reannounce_torrent(&hash).await.is_err());
+        assert!(client
+            .add_magnet("magnet:?xt=urn:btih:synthetic", &tags, false)
+            .await
+            .is_err());
+        assert!(client
+            .add_magnets(&["magnet:?xt=urn:btih:synthetic".to_string()], &tags, false)
+            .await
+            .is_err());
+        assert!(client
+            .add_torrent_file(vec![b'd', b'e'], &tags, false)
+            .await
+            .is_err());
+        assert!(client.set_force_start(&hash, true).await.is_err());
+        assert!(client.delete_torrent(&hash, false, false).await.is_err());
+        assert!(client
+            .set_file_priority(&hash, &[0], 0, false)
+            .await
+            .is_err());
+
+        assert!(!state_path.exists());
     }
 }

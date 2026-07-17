@@ -1,6 +1,6 @@
 [package]
 name = "qb-manager"
-version = "0.3.0"
+version = "1.0.0-rc.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Safety-first, durable qBittorrent archive manager for large and low-IO disks"
@@ -17,6 +17,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 fs2 = "0.4"
+libc = "0.2"
 notify = "8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }

@@ -9,6 +9,9 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
+当前源码版本为 `1.0.0-rc.1`。RC 必须先在 observe 模式通过两个维护周期，再完成连续
+24 小时 active soak；在此之前明确禁止发布稳定 `v1.0.0`。
+
 ## 系统总览
 
 ![qb-manager 系统架构](docs/diagrams/system-architecture.zh-CN.svg)
@@ -21,8 +24,8 @@
 - 本地库使用文件系统事务；`rclone_mount` 库使用挂载点提供媒体访问和健康检查，但通过
   rclone CLI 建立索引并写入归档。
 
-默认 HDD 配置一次只允许一个重型磁盘操作。媒体库索引会缓存，媒体探测有明确上限，
-每个归档阶段都可以在进程重启后恢复。
+默认 HDD 配置一次只允许一个重型磁盘操作。同步循环只规划持久化工作；单归档 worker 与
+有界后台 probe/index 共享该磁盘许可。每个归档阶段都可以在进程重启后恢复。
 
 ## 安全与归档语义
 
@@ -110,6 +113,10 @@ qb set safety.clear_force_start_on_download_complete true
 停止状态，不检查归档开关、必需标签、路径安全或媒体库健康。在 `doctor` 与严格 dry-run
 显示的范围完全符合预期前，不要切换到 `active`。
 
+`qb torrent list|show` 是可在线执行的只读命令。所有 `qb torrent` 修改都会获取 daemon
+实例锁，因此服务运行时明确拒绝；只停止 qb-manager，执行命令后再启动。observe 模式和
+`runtime.dry_run` 会在任何网络或本地状态写入前拒绝全部 qB 修改。
+
 ## 媒体库路由
 
 v2 `libraries.yaml` catalog 独立于主配置维护，可以通过 CLI 安全管理：
@@ -154,10 +161,12 @@ qBittorrent → 选项 → 下载 → Torrent 完成时运行外部程序
 
 默认容器 inbox 为 `/downloads/.qb-manager/inbox`；请把它映射到
 `hooks.finished.inbox_dir`。systemd 和 Compose 示例见[部署文档](docs/deployment.zh-CN.md)。
+钩子默认使用 private 权限。qB 容器和非 root 管理器也可使用
+`hooks.finished.access: shared_group`、服务组 `2770` inbox 与 `0660` 已提交 job。
 
 ## Telegram 与运维
 
-v0.3 增加默认关闭的现代化 HTML 控制舱。系统只允许一个私人 Admin。机器人在群组中会先用
+1.0 增加默认关闭的现代化 HTML 控制舱。系统只允许一个私人 Admin。机器人在群组中会先用
 `getChatMember` 确认 Admin 仍在群里；查询失败或 Admin 不在时完全静默。Admin 在私聊中逐个
 授予群员 Reader 或建议者角色；建议者的每项修改都会成为持久化的一小时提案，只有 Admin
 批准后才会接触 qB。所有任务视图和操作始终要求具备全部 `safety.required_tags`。
@@ -178,6 +187,7 @@ outbox 都能跨重启保存；中断的删除会标记为需要复核，不会�
 - [systemd 与 Docker Compose 部署](docs/deployment.zh-CN.md)
 - [架构与低 IO 性能模型](docs/architecture.zh-CN.md)
 - [恢复与持久化任务](docs/recovery.zh-CN.md)
+- [1.0 发布清单](docs/release-checklist.zh-CN.md)
 - [安全策略](SECURITY.md)
 - [参与贡献](CONTRIBUTING.zh-CN.md)
 
@@ -195,8 +205,10 @@ cargo clippy --all-targets -- -D warnings
 
 针对部署服务器进行本机构建时，运行 `./scripts/build-native.sh`。
 
-`0.2.x` 引入 v2 多媒体库 catalog。项目仍处于 1.0 之前，不承诺稳定的 Rust 库 API。
-升级前请查看 [CHANGELOG.md](CHANGELOG.md)。
+1.x 兼容承诺覆盖文档化 CLI、`status --json` 的追加字段、`config_version: 2` 与 catalog
+v1；Rust crate API 仍是内部接口。`status --json` 新增归档 phase 计数、执行中 action、旧
+journal 复核数量和 `quiescent`；部署只能在 `quiescent=true` 时继续。升级前请查看
+[CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

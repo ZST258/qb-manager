@@ -49,6 +49,47 @@ pub struct SettingRow {
     pub apply: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsFingerprint {
+    exists: bool,
+    inode: u64,
+    size: u64,
+    modified_ns: u128,
+}
+
+pub fn fingerprint(path: &Path) -> Result<SettingsFingerprint> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SettingsFingerprint {
+                exists: false,
+                inode: 0,
+                size: 0,
+                modified_ns: 0,
+            })
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    };
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    Ok(SettingsFingerprint {
+        exists: true,
+        inode,
+        size: metadata.len(),
+        modified_ns,
+    })
+}
+
 fn settings_version() -> u32 {
     1
 }
@@ -272,7 +313,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\npaths:\n  download_dir: /srv/downloads\n  dest_dir: /srv/library\nrules: {{}}\nruntime:\n  state_db: {}\n",
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: /srv/downloads\n  dest_dir: /srv/library\nrules: {{}}\nruntime:\n  state_db: {}\n",
                 state_db.display()
             ),
         )

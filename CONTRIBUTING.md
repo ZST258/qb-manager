@@ -18,8 +18,11 @@ The minimum Rust version is 1.88.
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
+cargo test --doc --all-features --locked
+scripts/check-docs.sh
+scripts/check-release.sh
 cargo run -- --help
 ```
 
@@ -30,6 +33,10 @@ success path. A dry-run must have zero write side effects.
 Keep modules focused. qB transport belongs in `qb`, durable transitions in `state`, Telegram
 rendering in `notify`, authorization/destructive workflow in `telegram_actions`, and filesystem
 transaction logic in `archive`.
+
+No change may weaken the unified mutation gate, authoritative-snapshot requirement, exact-hash
+absence checks, or canonical strict-descendant path boundary. Performance changes should include
+the 1k/10k or targeted 100k-index benchmark case that they affect.
 
 ## Documentation
 

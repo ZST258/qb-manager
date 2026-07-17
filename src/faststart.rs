@@ -5,7 +5,7 @@
 //!
 //! Copy remux only (no re-encode). Safe to run only after torrent is removed from qB.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -117,7 +117,8 @@ fn probe_streams(cfg: &Config, path: &Path) -> Result<StreamInfo> {
     .with_context(|| format!("run {ffprobe}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffprobe exit {}: {}", output.status, stderr.trim());
+        let stderr = crate::security::redact_diagnostic(stderr.trim(), &[]);
+        bail!("ffprobe exit {}: {}", output.status, stderr);
     }
     let v: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("parse ffprobe json")?;
@@ -233,7 +234,7 @@ fn collect_targets(root: &Path, exts: &[String]) -> Result<Vec<PathBuf>> {
                 // skip our own temp remux outputs
                 if p.file_name()
                     .and_then(|s| s.to_str())
-                    .map(|n| n.starts_with(".faststart.tmp."))
+                    .map(|n| n.starts_with(".qb-manager-faststart."))
                     .unwrap_or(false)
                 {
                     continue;
@@ -246,12 +247,27 @@ fn collect_targets(root: &Path, exts: &[String]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn tmp_path_for(src: &Path) -> PathBuf {
+fn reserve_tmp_path(src: &Path) -> Result<PathBuf> {
     let name = src
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("video.mp4");
-    src.with_file_name(format!(".faststart.tmp.{name}"))
+    for _ in 0..16 {
+        let id = uuid::Uuid::new_v4().simple();
+        let path = src.with_file_name(format!(".qb-manager-faststart.{id}.{name}"));
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => {
+                file.sync_all()?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reserve faststart output {}", path.display()))
+            }
+        }
+    }
+    bail!("could not reserve a unique faststart output after 16 attempts")
 }
 
 fn run_ffmpeg_remux(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -> Result<()> {
@@ -304,7 +320,8 @@ fn run_ffmpeg_remux(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -> Resul
         if cfg.faststart.map_primary_av_only && stderr.contains("0:a:0") {
             return run_ffmpeg_remux_strict(cfg, src, dst, fix_ts);
         }
-        bail!("ffmpeg exit {}: {}", output.status, stderr.trim());
+        let stderr = crate::security::redact_diagnostic(stderr.trim(), &[]);
+        bail!("ffmpeg exit {}: {}", output.status, stderr);
     }
     Ok(())
 }
@@ -346,7 +363,8 @@ fn run_ffmpeg_remux_strict(cfg: &Config, src: &Path, dst: &Path, fix_ts: bool) -
     .with_context(|| format!("run {ffmpeg}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffmpeg exit {}: {}", output.status, stderr.trim());
+        let stderr = crate::security::redact_diagnostic(stderr.trim(), &[]);
+        bail!("ffmpeg exit {}: {}", output.status, stderr);
     }
     Ok(())
 }
@@ -437,10 +455,9 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
 
     let src_size = fs::metadata(path)?.len();
     // ensure free-ish space: require parent has some room — best-effort via trying write
-    let tmp = tmp_path_for(path);
-    if tmp.exists() {
-        let _ = fs::remove_file(&tmp);
-    }
+    // The UUID path is first claimed with create_new. Cleanup below therefore only ever removes
+    // a file this invocation owns; a pre-existing lookalike is never touched.
+    let tmp = reserve_tmp_path(path)?;
 
     if let Err(e) = run_ffmpeg_remux(cfg, path, &tmp, info.need_ts_fix) {
         let _ = fs::remove_file(&tmp);
@@ -451,9 +468,18 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
         bail!("validate: {e:#}");
     }
 
+    let output_metadata = fs::symlink_metadata(&tmp)?;
+    if output_metadata.file_type().is_symlink() || !output_metadata.is_file() {
+        bail!("reserved faststart output was replaced by a non-regular file");
+    }
+    File::open(&tmp)?.sync_all()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()?;
+
     // atomic replace on same filesystem
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    File::open(parent)?.sync_all()?;
 
     Ok(FileResult {
         path: path.to_path_buf(),
@@ -542,5 +568,17 @@ mod tests {
         assert!(is_target_ext(Path::new("/a/b.mov"), &exts));
         assert!(!is_target_ext(Path::new("/a/b.mkv"), &exts));
         assert!(!is_target_ext(Path::new("/a/b.nfo"), &exts));
+    }
+
+    #[test]
+    fn temporary_outputs_are_unique_and_never_reuse_an_existing_name() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("movie.mp4");
+        fs::write(&source, b"source").unwrap();
+        let first = reserve_tmp_path(&source).unwrap();
+        let second = reserve_tmp_path(&source).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_file());
+        assert!(second.is_file());
     }
 }

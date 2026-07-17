@@ -12,14 +12,21 @@ UMask=0077
 ExecStart=/usr/local/bin/qb-manager --config /etc/qb-manager/config.yaml run
 Restart=on-failure
 RestartSec=10s
-TimeoutStopSec=60s
+TimeoutStopSec=6h
 StateDirectory=qb-manager
+StateDirectoryMode=0700
 LogsDirectory=qb-manager
+LogsDirectoryMode=0700
 RuntimeDirectory=qb-manager
+RuntimeDirectoryMode=0700
 
 # Keep /srv paths on their original mount so same-filesystem rename remains atomic.
 ProtectSystem=full
+ProtectHome=true
+PrivateDevices=true
 PrivateTmp=true
+ProtectProc=invisible
+ProcSubset=pid
 NoNewPrivileges=true
 CapabilityBoundingSet=
 AmbientCapabilities=

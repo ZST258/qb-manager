@@ -125,6 +125,19 @@ pub struct HookEvent {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct TorrentObservationUpdate {
+    pub hash: String,
+    /// `None` clears every active reason for this live torrent.
+    pub reason: Option<String>,
+    pub progress: f64,
+    pub amount_left: i64,
+    pub state: String,
+    pub now: i64,
+    pub threshold_secs: i64,
+    pub max_gap_secs: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboxItem {
     pub id: String,
@@ -482,6 +495,81 @@ impl StateStore {
         Ok(())
     }
 
+    /// Reconcile one qB snapshot's dead-torrent observations in a single FULL-synchronous SQLite
+    /// transaction. The returned value is the qualifying episode start for each hash whose
+    /// threshold is currently satisfied.
+    pub fn reconcile_torrent_observations(
+        &self,
+        updates: &[TorrentObservationUpdate],
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut qualified = std::collections::HashMap::new();
+        for update in updates {
+            let Some(reason) = update.reason.as_deref() else {
+                tx.execute(
+                    "DELETE FROM torrent_observations WHERE hash=?1",
+                    params![update.hash],
+                )?;
+                continue;
+            };
+            let previous = tx
+                .query_row(
+                    "SELECT first_qualifying_at, progress, amount_left, state, last_seen_at
+                     FROM torrent_observations WHERE hash=?1 AND reason=?2",
+                    params![update.hash, reason],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, f64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let first = match previous {
+                Some((first, old_progress, old_left, old_state, last_seen_at))
+                    if update.progress <= old_progress
+                        && update.amount_left >= old_left
+                        && update.state == old_state
+                        && update.now >= last_seen_at
+                        && update.now.saturating_sub(last_seen_at)
+                            <= update.max_gap_secs.max(0) =>
+                {
+                    first
+                }
+                _ => update.now,
+            };
+            tx.execute(
+                "INSERT INTO torrent_observations
+                 (hash, reason, first_qualifying_at, progress, amount_left, state, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(hash, reason) DO UPDATE SET
+                   first_qualifying_at=excluded.first_qualifying_at,
+                   progress=excluded.progress,
+                   amount_left=excluded.amount_left,
+                   state=excluded.state,
+                   last_seen_at=excluded.last_seen_at",
+                params![
+                    update.hash,
+                    reason,
+                    first,
+                    update.progress,
+                    update.amount_left,
+                    update.state,
+                    update.now
+                ],
+            )?;
+            if update.now.saturating_sub(first) >= update.threshold_secs {
+                qualified.insert(update.hash.clone(), first);
+            }
+        }
+        tx.commit()?;
+        Ok(qualified)
+    }
+
     pub fn observation_started_at(&self, hash: &str, reason: &str) -> Result<Option<i64>> {
         let conn = self.connection()?;
         conn.query_row(
@@ -754,8 +842,30 @@ impl StateStore {
         }
         let id = Uuid::new_v4().simple().to_string();
         let now = now_unix();
-        let conn = self.connection()?;
-        conn.execute(
+        let payload_json = serde_json::to_string(payload)?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE telegram_proposals SET state='expired',updated_at=?1
+             WHERE state IN ('pending_admin','approved') AND expires_at<=?1",
+            params![now],
+        )?;
+        let group_pending = tx.query_row(
+            "SELECT COUNT(*) FROM telegram_proposals
+             WHERE group_id=?1 AND state IN ('pending_admin','approved','executing')",
+            params![group_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let user_pending = tx.query_row(
+            "SELECT COUNT(*) FROM telegram_proposals
+             WHERE user_id=?1 AND state IN ('pending_admin','approved','executing')",
+            params![user_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        if group_pending >= 10 || user_pending >= 10 {
+            bail!("Telegram proposal limit reached (maximum 10 pending per group and user)");
+        }
+        tx.execute(
             "INSERT INTO telegram_proposals
              (id,group_id,user_id,action,payload_json,state,expires_at,created_at,updated_at)
              VALUES (?1,?2,?3,?4,?5,'pending_admin',?6,?7,?7)",
@@ -764,11 +874,12 @@ impl StateStore {
                 group_id,
                 user_id,
                 action,
-                serde_json::to_string(payload)?,
+                payload_json,
                 now.saturating_add(ttl_secs),
                 now
             ],
         )?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -862,13 +973,21 @@ impl StateStore {
              WHERE state='pending_confirmation' AND expires_at <= ?1",
             params![now],
         )?;
-        tx.execute(
+        let proposal_interrupted = tx.execute(
+            "UPDATE telegram_proposals SET state='stale',updated_at=?1
+             WHERE state='executing'",
+            params![now],
+        )?;
+        let proposal_expired = tx.execute(
             "UPDATE telegram_proposals SET state='expired',updated_at=?1
-             WHERE state='pending_admin' AND expires_at<=?1",
+             WHERE state IN ('pending_admin','approved') AND expires_at<=?1",
             params![now],
         )?;
         tx.commit()?;
-        Ok((interrupted as u64, expired as u64))
+        Ok((
+            interrupted.saturating_add(proposal_interrupted) as u64,
+            expired.saturating_add(proposal_expired) as u64,
+        ))
     }
 
     pub fn create_archive_job(&self, job: &ArchiveJobRecord) -> Result<()> {
@@ -1130,7 +1249,7 @@ impl StateStore {
              WHERE state IN
                ('planned', 'detaching', 'detached', 'optimized', 'committed', 'cleaning')
                AND next_attempt <= ?1
-             ORDER BY created_at",
+             ORDER BY created_at LIMIT 1",
         )?;
         let rows = stmt.query_map(params![now_unix()], archive_job_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1505,6 +1624,50 @@ impl StateStore {
             .context("query library index by code")
     }
 
+    /// Query only duplicate codes needed by the current pass. SQLite parameter batches are
+    /// deliberately capped at 128 so a large torrent set never turns into one unbounded query or
+    /// requires loading the complete media-library index into memory.
+    pub fn library_index_entries_by_codes(
+        &self,
+        normalized_codes: &[String],
+    ) -> Result<Vec<LibraryIndexEntry>> {
+        let mut codes = normalized_codes
+            .iter()
+            .map(|code| normalize_search_text(code))
+            .filter(|code| !code.is_empty())
+            .collect::<Vec<_>>();
+        codes.sort_unstable();
+        codes.dedup();
+        if codes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.connection()?;
+        let mut entries = Vec::new();
+        for batch in codes.chunks(128) {
+            let placeholders = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT library_id, normalized_code, name, relative_path, entry_kind,
+                        size_bytes, modified_at, indexed_at
+                 FROM library_index_entries
+                 WHERE normalized_code IN ({placeholders})
+                 ORDER BY normalized_code, library_id, name, relative_path"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement.query_map(
+                rusqlite::params_from_iter(batch.iter()),
+                library_index_entry_from_row,
+            )?;
+            entries.extend(
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .context("query targeted library index codes")?,
+            );
+        }
+        Ok(entries)
+    }
+
     pub fn set_library_snapshot_status(&self, status: &LibrarySnapshotStatus) -> Result<()> {
         validate_library_id(&status.library_id)?;
         if status.health_state.is_empty() || status.index_state.is_empty() {
@@ -1678,6 +1841,34 @@ impl StateStore {
         Ok((hooks as u64, archives as u64, notifications as u64))
     }
 
+    pub fn archive_phase_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let conn = self.connection()?;
+        let mut statement = conn.prepare(
+            "SELECT state, COUNT(*) FROM archive_jobs
+             WHERE state NOT IN ('completed','cancelled') GROUP BY state ORDER BY state",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+            .context("read archive phase counts")
+    }
+
+    pub fn executing_action_count(&self) -> Result<u64> {
+        let conn = self.connection()?;
+        let pending = conn.query_row(
+            "SELECT COUNT(*) FROM pending_actions WHERE state='executing'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let proposals = conn.query_row(
+            "SELECT COUNT(*) FROM telegram_proposals WHERE state='executing'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(pending.saturating_add(proposals) as u64)
+    }
+
     /// Bound durable operational history without touching pending or failed work.
     pub fn prune_history(&self) -> Result<u64> {
         let now = now_unix();
@@ -1697,6 +1888,12 @@ impl StateStore {
         removed += tx.execute(
             "DELETE FROM pending_actions
              WHERE state IN ('completed', 'cancelled', 'expired', 'failed', 'interrupted')
+               AND updated_at < ?1",
+            params![month_ago],
+        )?;
+        removed += tx.execute(
+            "DELETE FROM telegram_proposals
+             WHERE state IN ('completed', 'denied', 'expired', 'failed', 'stale')
                AND updated_at < ?1",
             params![month_ago],
         )?;
@@ -2149,8 +2346,11 @@ fn truncate(value: &str, max: usize) -> String {
 #[cfg(unix)]
 fn set_private_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 {}", path.display()))
+    if fs::metadata(path)?.permissions().mode() & 0o777 != 0o600 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -2164,7 +2364,7 @@ mod tests {
 
     fn archive_job(hash: &str, state: ArchiveJobState) -> ArchiveJobRecord {
         ArchiveJobRecord {
-            id: format!("job-{}", &hash[..8]),
+            id: format!("job-{}", hash.get(..8).unwrap_or(hash)),
             hash: hash.to_string(),
             state: state.as_str().to_string(),
             source: format!("/downloads/{hash}"),
@@ -2287,6 +2487,40 @@ mod tests {
                 .observe_condition("hash", "stalled", true, 0.2, 90, "stalledDL", 231, 30, 40)
                 .unwrap(),
             Some(200)
+        );
+    }
+
+    #[test]
+    fn torrent_observation_batch_updates_and_clears_one_snapshot_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let update = |hash: &str, now: i64, reason: Option<&str>| TorrentObservationUpdate {
+            hash: hash.to_string(),
+            reason: reason.map(str::to_string),
+            progress: 0.1,
+            amount_left: 90,
+            state: "stalledDL".to_string(),
+            now,
+            threshold_secs: 30,
+            max_gap_secs: 40,
+        };
+        assert!(store
+            .reconcile_torrent_observations(&[
+                update("one", 100, Some("stalled")),
+                update("two", 100, Some("stalled")),
+            ])
+            .unwrap()
+            .is_empty());
+        let qualified = store
+            .reconcile_torrent_observations(&[
+                update("one", 131, Some("stalled")),
+                update("two", 131, None),
+            ])
+            .unwrap();
+        assert_eq!(qualified.get("one"), Some(&100));
+        assert_eq!(
+            store.observation_started_at("two", "stalled").unwrap(),
+            None
         );
     }
 
@@ -2637,6 +2871,37 @@ mod tests {
     }
 
     #[test]
+    fn targeted_library_code_queries_span_bounded_sqlite_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let entries = (0..300)
+            .map(|index| LibraryIndexEntry {
+                library_id: "local-main".to_string(),
+                normalized_code: format!("code-{index:03}"),
+                name: format!("CODE-{index:03}"),
+                relative_path: format!("CODE-{index:03}"),
+                entry_kind: "directory".to_string(),
+                size_bytes: None,
+                modified_at: None,
+                indexed_at: 0,
+            })
+            .collect::<Vec<_>>();
+        store.replace_library_index("local-main", &entries).unwrap();
+        let requested = (0..260)
+            .step_by(2)
+            .map(|index| format!("CODE-{index:03}"))
+            .chain(std::iter::once("missing".to_string()))
+            .collect::<Vec<_>>();
+        let matches = store.library_index_entries_by_codes(&requested).unwrap();
+        assert_eq!(matches.len(), 130);
+        assert!(matches.iter().all(|entry| entry
+            .normalized_code
+            .chars()
+            .last()
+            .is_some_and(|ch| ch.is_ascii_digit())));
+    }
+
+    #[test]
     fn library_health_episode_is_stable_until_the_state_changes() {
         let dir = tempfile::tempdir().unwrap();
         let store = StateStore::open(&dir.path().join("state.db")).unwrap();
@@ -2748,5 +3013,69 @@ mod tests {
             .unwrap());
         store.set_telegram_group_role(-100, 42, None, 7).unwrap();
         assert_eq!(store.telegram_group_role(-100, 42).unwrap(), None);
+    }
+
+    #[test]
+    fn telegram_proposals_are_bounded_and_crash_recovery_never_replays_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..10 {
+            ids.push(
+                store
+                    .create_telegram_proposal(
+                        -100,
+                        42,
+                        "stop",
+                        &serde_json::json!({"selector": format!("{index:040x}")}),
+                        3600,
+                    )
+                    .unwrap(),
+            );
+        }
+        assert!(store
+            .create_telegram_proposal(
+                -100,
+                42,
+                "stop",
+                &serde_json::json!({"selector": "f".repeat(40)}),
+                3600,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("maximum 10"));
+
+        let executing = &ids[0];
+        assert!(store
+            .transition_telegram_proposal(executing, "pending_admin", "approved")
+            .unwrap());
+        assert!(store
+            .transition_telegram_proposal(executing, "approved", "executing")
+            .unwrap());
+        // A second callback cannot acquire execution ownership.
+        assert!(!store
+            .transition_telegram_proposal(executing, "approved", "executing")
+            .unwrap());
+
+        let expiring = &ids[1];
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE telegram_proposals SET expires_at=0 WHERE id=?1",
+                params![expiring],
+            )
+            .unwrap();
+        let (interrupted, expired) = store.recover_actions().unwrap();
+        assert_eq!(interrupted, 1);
+        assert_eq!(expired, 1);
+        assert_eq!(
+            store.telegram_proposal(executing).unwrap().unwrap().state,
+            "stale"
+        );
+        assert_eq!(
+            store.telegram_proposal(expiring).unwrap().unwrap().state,
+            "expired"
+        );
     }
 }

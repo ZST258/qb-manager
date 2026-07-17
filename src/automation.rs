@@ -36,12 +36,16 @@ fn state_version() -> u32 {
 }
 
 impl TorrentAutomationState {
+    pub fn uninitialized() -> Self {
+        Self {
+            version: STATE_VERSION,
+            ..Self::default()
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Self {
-                version: STATE_VERSION,
-                ..Self::default()
-            });
+            return Ok(Self::uninitialized());
         }
         let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         let state: Self =
@@ -101,8 +105,11 @@ impl TorrentAutomationState {
         Ok(true)
     }
 
-    pub fn suppress_retag(torrent: &Torrent, path: &Path) -> Result<()> {
-        let mut state = Self::load(path).unwrap_or_else(|_| Self::fail_closed_baseline(&[]));
+    pub fn suppress_retag(torrent: &Torrent, baseline: &[Torrent], path: &Path) -> Result<()> {
+        let mut state = Self::load(path).unwrap_or_else(|_| Self::fail_closed_baseline(baseline));
+        if !state.auto_tag_enabled {
+            state.processed = torrent_keys(baseline);
+        }
         state.auto_tag_enabled = true;
         state
             .processed
@@ -118,6 +125,7 @@ pub async fn reconcile(
     state: &mut TorrentAutomationState,
     state_path: &Path,
 ) -> Result<AutomationOutcome> {
+    snapshot.require_authoritative()?;
     let torrents = snapshot.to_vec();
     let mut outcome = AutomationOutcome::default();
     let mut dirty = false;

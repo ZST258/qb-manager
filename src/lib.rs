@@ -17,6 +17,7 @@ pub mod process;
 pub mod qb;
 pub mod runtime_settings;
 pub mod search;
+pub mod security;
 pub mod skip_small;
 pub mod snapshot;
 pub mod state;

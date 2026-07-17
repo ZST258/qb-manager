@@ -73,6 +73,7 @@ pub async fn execute(
     selector: &str,
     command: TorrentCommand,
 ) -> Result<TorrentCommandOutcome> {
+    cfg.require_mutation("torrent control operation")?;
     let listed = client.list_torrents().await?;
     let initial = if command == TorrentCommand::Manage {
         if !matches!(selector.len(), 40 | 64)
@@ -142,6 +143,17 @@ pub async fn execute(
             client
                 .delete_torrent(&live.hash, delete_files, false)
                 .await?;
+            match client.torrent_by_hash(&live.hash).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    bail!("qBittorrent accepted delete but still reports the exact torrent hash")
+                }
+                Err(error) => {
+                    return Err(error).context(
+                        "qBittorrent delete was accepted but exact absence could not be verified",
+                    )
+                }
+            }
             return Ok(TorrentCommandOutcome {
                 hash: live.hash,
                 name: live.name,
@@ -160,12 +172,7 @@ pub async fn execute(
             } else {
                 &live.save_path
             };
-            if candidate.is_empty()
-                || !crate::qb::is_under_dir(
-                    &cfg.map_to_host(Path::new(candidate)),
-                    &cfg.paths.download_dir,
-                )
-            {
+            if candidate.is_empty() || cfg.validate_download_path(Path::new(candidate)).is_err() {
                 bail!("unmanaged torrent is outside the managed download directory");
             }
             client
@@ -176,6 +183,7 @@ pub async fn execute(
         TorrentCommand::Unmanage => {
             crate::automation::TorrentAutomationState::suppress_retag(
                 &live,
+                &listed,
                 &cfg.runtime.job_dir.join("torrent-automation-state.json"),
             )?;
             client

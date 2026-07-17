@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,8 +34,14 @@ pub struct CheckReport {
     pub content_path: String,
     pub videos: Vec<VideoProbe>,
     pub bad: Vec<VideoProbe>,
+    #[serde(default)]
+    pub video_count: usize,
+    #[serde(default)]
+    pub bad_count: usize,
     pub status: CheckStatus,
 }
+
+const MAX_RETAINED_PROBE_DIAGNOSTICS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +55,8 @@ pub enum CheckStatus {
 pub struct CodecState {
     /// hash -> status (alerted / ignored / deleted)
     pub entries: HashMap<String, CodecStateEntry>,
+    #[serde(skip)]
+    dirty: Cell<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,7 +80,17 @@ impl CodecState {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::jobs::write_atomic(path, self)
-            .with_context(|| format!("write state {}", path.display()))
+            .with_context(|| format!("write state {}", path.display()))?;
+        self.dirty.set(false);
+        Ok(())
+    }
+
+    pub fn save_if_dirty(&self, path: &Path) -> Result<bool> {
+        if !self.dirty.get() {
+            return Ok(false);
+        }
+        self.save(path)?;
+        Ok(true)
     }
 
     pub fn get(&self, hash: &str) -> Option<&CodecStateEntry> {
@@ -97,6 +116,7 @@ impl CodecState {
                 check_key: String::new(),
             },
         );
+        self.dirty.set(true);
     }
 
     pub fn set_checked(
@@ -115,7 +135,9 @@ impl CodecState {
     }
 
     pub fn remove(&mut self, hash: &str) {
-        self.entries.remove(hash);
+        if self.entries.remove(hash).is_some() {
+            self.dirty.set(true);
+        }
     }
 
     /// Keep every live torrent entry plus the most recent bounded history for callbacks/auditing.
@@ -140,7 +162,11 @@ impl CodecState {
 
         let stale_count = self.entries.keys().filter(|hash| !is_live(hash)).count();
         if stale_count <= history_limit {
-            return before.saturating_sub(self.entries.len());
+            let removed = before.saturating_sub(self.entries.len());
+            if removed > 0 {
+                self.dirty.set(true);
+            }
+            return removed;
         }
 
         let mut stale = self
@@ -155,7 +181,11 @@ impl CodecState {
         for (hash, _) in stale.into_iter().skip(history_limit) {
             self.entries.remove(&hash);
         }
-        before.saturating_sub(self.entries.len())
+        let removed = before.saturating_sub(self.entries.len());
+        if removed > 0 {
+            self.dirty.set(true);
+        }
+        removed
     }
 }
 
@@ -258,6 +288,51 @@ pub fn collect_videos(root: &Path, cfg: &Config) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+fn visit_videos(root: &Path, cfg: &Config, mut visit: impl FnMut(PathBuf)) -> Result<usize> {
+    let min_size = cfg.min_file_size_bytes();
+    if !root.exists() {
+        return Ok(0);
+    }
+    if root.is_file() {
+        let eligible = is_video_ext(root, &cfg.rules.video_exts)
+            && fs::metadata(root).is_ok_and(|metadata| metadata.len() >= min_size);
+        if eligible {
+            visit(root.to_path_buf());
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+
+    let mut count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(%error, path = %directory.display(), "read_dir failed");
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(_) => continue,
+            };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file()
+                && is_video_ext(&path, &cfg.rules.video_exts)
+                && fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= min_size)
+            {
+                count = count.saturating_add(1);
+                visit(path);
+            }
+        }
+    }
+    Ok(count)
 }
 
 pub fn probe_file(cfg: &Config, path: &Path) -> VideoProbe {
@@ -378,7 +453,8 @@ fn probe_file_inner(cfg: &Config, path: &Path) -> Result<VideoProbe> {
     .with_context(|| format!("run {ffprobe}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffprobe exit {}: {}", output.status, stderr.trim());
+        let stderr = crate::security::redact_diagnostic(stderr.trim(), &[]);
+        bail!("ffprobe exit {}: {}", output.status, stderr);
     }
     let v: serde_json::Value =
         serde_json::from_slice(&output.stdout).context("parse ffprobe json")?;
@@ -501,21 +577,11 @@ pub fn check_path(
     hash: &str,
     name: &str,
 ) -> Result<CheckReport> {
-    let videos_paths = collect_videos(content_path, cfg)?;
-    if videos_paths.is_empty() {
-        return Ok(CheckReport {
-            hash: hash.to_string(),
-            name: name.to_string(),
-            content_path: content_path.to_string_lossy().into_owned(),
-            videos: vec![],
-            bad: vec![],
-            status: CheckStatus::NoMedia,
-        });
-    }
     let mut videos = Vec::new();
     let mut bad = Vec::new();
-    for p in videos_paths {
-        let probe = probe_file(cfg, &p);
+    let mut bad_count = 0usize;
+    let video_count = visit_videos(content_path, cfg, |path| {
+        let probe = probe_file(cfg, &path);
         debug!(
             path = %probe.path,
             ok = probe.ok,
@@ -525,11 +591,28 @@ pub fn check_path(
             "probed video"
         );
         if !probe.ok {
-            bad.push(probe.clone());
+            bad_count = bad_count.saturating_add(1);
+            if bad.len() < MAX_RETAINED_PROBE_DIAGNOSTICS {
+                bad.push(probe.clone());
+            }
         }
-        videos.push(probe);
+        if videos.len() < MAX_RETAINED_PROBE_DIAGNOSTICS {
+            videos.push(probe);
+        }
+    })?;
+    if video_count == 0 {
+        return Ok(CheckReport {
+            hash: hash.to_string(),
+            name: name.to_string(),
+            content_path: content_path.to_string_lossy().into_owned(),
+            videos: vec![],
+            bad: vec![],
+            video_count: 0,
+            bad_count: 0,
+            status: CheckStatus::NoMedia,
+        });
     }
-    let status = if bad.is_empty() {
+    let status = if bad_count == 0 {
         CheckStatus::Ok
     } else {
         CheckStatus::Incompatible
@@ -540,6 +623,8 @@ pub fn check_path(
         content_path: content_path.to_string_lossy().into_owned(),
         videos,
         bad,
+        video_count,
+        bad_count,
         status,
     })
 }
@@ -552,8 +637,7 @@ pub fn format_report(report: &CheckReport) -> String {
     lines.push(format!("status={:?}", report.status));
     lines.push(format!(
         "videos={} bad={}",
-        report.videos.len(),
-        report.bad.len()
+        report.video_count, report.bad_count
     ));
     for (i, v) in report.bad.iter().enumerate() {
         let res = match (v.width, v.height) {
@@ -621,8 +705,8 @@ pub fn format_telegram_alert(report: &CheckReport) -> String {
             res
         ));
     }
-    if report.bad.len() > 12 {
-        msg.push_str(&format!("… and {} more\n", report.bad.len() - 12));
+    if report.bad_count > 12 {
+        msg.push_str(&format!("… and {} more\n", report.bad_count - 12));
     }
     msg.push_str("点下方按钮选择处理方式");
     msg
@@ -644,8 +728,8 @@ pub fn log_report(report: &CheckReport) {
         hash = %report.hash,
         name = %report.name,
         status = ?report.status,
-        videos = report.videos.len(),
-        bad = report.bad.len(),
+        videos = report.video_count,
+        bad = report.bad_count,
         "codec check"
     );
 }

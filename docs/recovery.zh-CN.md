@@ -85,10 +85,14 @@ planned -> detaching -> detached -> optimized -> committed -> cleaning -> comple
 
 归档失败会保留当前安全阶段，并持久化 `last_error`、`attempts` 和 `next_attempt`。30、60、
 120、240、480、960、1,800 秒延迟设置的是**最早**重试资格，之后以 1,800 秒资格间隔无限
-继续。真正恢复只在启动或维护轮次执行，因此默认 300 秒轮询和前面的长串行 job 还会继续
-推迟。归档任务不会进入 `dead_letter`。`needs_attention` 仅用于隔离早期预发布版本中已经
+继续。真正恢复只在启动或维护轮次执行，因此默认 300 秒轮询和退避还会继续推迟；单 worker
+每次只推进一个 ready phase。归档任务不会进入 `dead_letter`。`needs_attention` 仅用于隔离早期预发布版本中已经
 丢失执行阶段的兼容任务，系统绝不会自动恢复它。detach 前出现媒体库等待健康事件时，
 torrent 会留在 qB，并在后续维护轮次再次检查。
+
+1.x 绝不会自动执行 `runtime.job_dir` 下的旧 JSON archive journal，无论 qB 是否存在或
+安全模式为何。它们只计入 `legacy_needs_attention`，并让 `status --json` 的 `quiescent`
+保持 false，直到运维人员检查。SQLite schema v3 是唯一自动归档事务来源。
 
 只要存在仍处于优化前的 `planned`、`detaching` 或 `detached` job，就不要修改归档小文件或
 Faststart 策略。之后恢复它的进程会读取当前 `rules.min_file_size_mb` 和 `faststart.*`，但
@@ -97,8 +101,9 @@ Faststart 策略。之后恢复它的进程会读取当前 `rules.min_file_size_
 删除全部文件并卡住 job。先让这些 job 全部进入 `optimized`，或者在可取消阶段终态取消并
 永久人工接管，再修改设置。
 
-首次处理会在认领 `detaching` 前执行最后一次实时 GET；qB 确认 delete 后直接进入清理/
-Faststart，中间不再 GET。恢复路径更严格：`detached` 及之后阶段必须在下一次受保护的修改、
+首次处理会在认领 `detaching` 前执行最后一次实时 GET；qB 对 delete 返回 2xx 后，还必须
+通过精确查询证明哈希消失，才能进入 `detached`。哈希仍存在、查询错误或超时都会让 job
+保持 `detaching` 并保留全部源文件。`detached` 及之后阶段也必须在下一次受保护的修改、
 提交或清理前证明准确哈希不存在。哈希被重新加入，或 qB 查询失败而无法证明不存在时，都会
 阻止推进，并在当前持久化阶段保留 job 自有载荷/证据；受阻的 `cleaning` job 会先退回
 `committed`。请先恢复 qB 可用性或明确实时任务的数据所有权，不要通过编辑 SQLite 或删除
@@ -191,9 +196,11 @@ catalog 默认为 `/var/lib/qb-manager/libraries.yaml`，锁文件位于旁边�
 
 ## Telegram 任务
 
-通知最多重试 12 次，然后进入 `dead_letter`。确认请求五分钟后过期。启动时发现
-`executing` 操作会标记为 `interrupted`，绝不自动重放；请检查 qB 实时状态后重新发起
-审核。
+通知最多重试 12 次，然后进入 `dead_letter`。群组提案一小时后过期，删除数据的最终确认
+为 60 秒；每个群组和请求人最多各有 10 个待处理提案。只有 `approved -> executing` SQLite
+CAS 返回 true 后才会执行。启动时发现执行中提案会标记为 `stale`，旧删除 action 标记为
+`interrupted`，两者都不自动重放；提案/action 终态历史在 30 天后清理。请检查 qB 实时
+状态后重新发起审核。
 
 ## 数据库损坏
 

@@ -10,10 +10,14 @@ the Rust library crate is an internal boundary, not a promised stable API.
 
 [Editable Draw.io source](diagrams/system-architecture.drawio)
 
+Draw.io can open that source directly; both pages remain editable mxGraph XML using built-in
+shapes and Helvetica. Suggested figure title/citation: “qb-manager 1.0 four-layer system
+architecture,” source: this repository's `docs/diagrams/system-architecture.drawio`.
+
 ## Runtime model
 
-The four layers are interfaces and external systems, runtime orchestration, domain workflows, and
-persistence/archive backends. qBittorrent state enters through Web API incremental sync or the
+The four layers are interaction, adapters, business workers, and persistence/external systems.
+qBittorrent state enters through Web API incremental sync or the
 optional Docker finished-hook inbox. Library definitions come from `libraries.yaml`; jobs, retries,
 actions, observations, and the notification outbox live in SQLite WAL. Local archives use filesystem
 operations, while cloud archives write directly through the rclone CLI rather than through the FUSE
@@ -21,9 +25,10 @@ mount.
 
 The qB snapshot normally refreshes every 15 seconds and full maintenance normally runs every five
 minutes. A finished hook wakes a light pass, but it is an analysis hint rather than archive
-authorization. Telegram `getUpdates` and outbox delivery run in separate tasks. A callback is
-acknowledged before its bounded-channel business action reaches the main loop; a long archive can
-therefore delay the action itself even while polling and queued notification delivery continue.
+authorization. The main loop validates candidates and durably enqueues them; a single archive
+worker owns detach through cleanup under the shared disk permit. Telegram `getUpdates`, its
+64-entry callback executor, and outbox delivery are separate tasks. A callback is acknowledged
+within one second of enqueue and never waits behind archive I/O.
 
 ## Module boundaries
 
@@ -108,7 +113,8 @@ The transaction executes as follows:
    policy may fail or choose a suffix; it never merges trees.
 2. Validate the live hash, managed tags, stopped-seeding state, and source path before preflight,
    perform backend-specific preflight, then repeat the live GET at the last safe point. Atomically
-   claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached`.
+   claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached` only after
+   an exact follow-up query proves the hash absent.
 3. Delete manifest files below `rules.min_file_size_mb` only after path, type, size, and identity
    checks; remove empty directories; then run conditional Faststart and record `optimized`.
 4. Capture the optimized layout and cleanup identities durably, require the exact hash to be absent
@@ -131,11 +137,11 @@ keeps its original; the job continues unless `fail_archive_on_error` is true.
 
 ### Live-qB checks and recovery
 
-The normal first pass performs its final live GET immediately before the detach claim. After a
-successful detach response it proceeds directly to small-file cleanup/Faststart; it does not issue
-an extra GET between that response and first-pass optimization. A lookup error before the delete
-response leaves the torrent attached and performs no archive filesystem mutation. Recovery is
-deliberately different:
+The normal first pass performs its final live GET immediately before the detach claim. A 2xx delete
+response is not absence proof: an immediate exact GET must return no matching hash before the job
+becomes `detached` or any archive filesystem mutation begins. A present hash, lookup error, or
+timeout leaves the job `detaching` and preserves the source. Recovery follows the same fail-closed
+rule:
 
 - An interrupted `detaching` job queries qB. Hash present returns it to `planned`; hash absent moves
   it to `detached`. A merely `planned` job with a missing qB entry is never assumed detached.
@@ -147,8 +153,8 @@ deliberately different:
   recovered `cleaning` job is parked back at `committed` before retry when absence cannot be proven.
 
 Post-detach failures retain the exact phase and become eligible for retry indefinitely after an
-exponential delay capped at 30 minutes. Actual attempts occur at startup or a later maintenance
-pass and can be delayed by another serialized task. They do not retarget the job. Operator
+exponential delay capped at 30 minutes. The one-at-a-time background worker attempts them after
+their retry deadline. They do not retarget the job. Operator
 cancellation is limited to `planned`, `detached`, and `optimized`, the phases that can be stopped
 without pretending a partially committed transaction completed.
 
@@ -199,25 +205,24 @@ an end-to-end transaction deadline.
 
 [Editable Draw.io source](diagrams/low-io-serialization.drawio)
 
-The main maintenance loop iterates the snapshot and awaits each whole archive transaction. There is
-no pool of torrent archive workers: torrent A must return before torrent B starts. Snapshot storage
-is a `HashMap`, so simultaneously eligible torrents have no FIFO or creation-time ordering
-guarantee. `disk_io_concurrency` bounds heavy work but raising it alone does not create torrent-level
-parallelism.
+The main maintenance loop refreshes the authoritative snapshot, validates a candidate, captures its
+manifest, and commits a planned SQLite job. One background archive worker processes ready jobs in
+durable order; there is deliberately no pool of torrent archive workers. `LIMIT 1` selection and
+`disk_io_concurrency=1` ensure only one archive owns the HDD-heavy lane at a time.
 
 Inside one torrent, `remux_concurrency` controls Faststart file workers; the HDD default is one.
 Within one rclone transaction, the library's `transfers`, `checkers`, and `multi_thread_streams`
 control rclone, with defaults `1`, `2`, and `1`. Thus the default favors predictable rotational-disk
 load over throughput.
 
-A long rclone or cross-filesystem transaction delays later snapshot refreshes, hook processing,
-dead checks, Telegram action execution, and later archives in the main loop. Telegram polling,
-callback acknowledgement before handoff, and durable outbox delivery are separate tasks. Archive
-phases remain durable across a crash, so this is an availability limitation rather than loss of the
-transaction boundary.
+A long rclone or cross-filesystem transaction delays later archives and other work requiring the
+shared disk permit, but qB snapshot refreshes, filtered hook import, dead checks, Telegram polling,
+callback execution, and durable outbox delivery continue. Shutdown stops accepting callbacks and
+lets workers exit at a durable phase boundary.
 
-Additional low-IO bounds include incremental qB sync with full-refresh fallback, per-library cached
-indexes, codec cache checks before the batch limit, disk/probe semaphores, ffprobe/remux deadlines,
+Additional low-IO bounds include incremental qB sync with full-refresh fallback, targeted library
+code lookup in SQLite batches of 128, one state-file save per pass, background codec probes that
+retain only 64 diagnostics, disk/probe semaphores, ffprobe/remux deadlines,
 bounded rclone stdout/stderr capture, and destination-side staged cross-filesystem copy with 1 MiB
 buffers and `fsync`.
 
@@ -240,6 +245,13 @@ stateDiagram-v2
 
 `interrupted` is deliberately not replayed. qB delete is idempotent, but the process cannot prove
 which side effects took effect before a crash, so an operator must review the live state.
+
+Group proposals use a second durable state machine:
+`pending_admin → approved → executing → completed|failed`; denial/expiry/stale are terminal.
+Execution starts only when the `approved → executing` CAS returns true. Double-clicks, SQLite
+errors, and crash-recovered `stale` proposals therefore make zero duplicate qB writes. Targeted
+proposals persist full hash, `added_on`, path, and name, and approval rechecks requester role,
+required tags, path identity, and unfinished archive ownership.
 
 ## Reliability invariants
 

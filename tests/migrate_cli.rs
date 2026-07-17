@@ -17,6 +17,8 @@ fn migrate_dry_run_never_prints_inline_credentials_or_writes_files() {
         r#"config_version: 1
 qbittorrent:
   endpoint: http://127.0.0.1:8080
+  auth:
+    allow_unauthenticated_localhost: true
   api_key: {api_key}
   username: legacy-user
   password: {password}

@@ -5,9 +5,13 @@ instance:
 
 qbittorrent:
   endpoint: "http://127.0.0.1:8080"
+  # Required before using plain HTTP to a non-loopback address.
+  allow_insecure_remote_http: false
   auth:
     # qBittorrent 5.2+: create an API key and store it in a 0600 file.
     api_key_file: "/etc/qb-manager/credentials/qb-api-key"
+    # Set true only when qB's localhost authentication bypass is deliberately trusted.
+    allow_unauthenticated_localhost: false
     # qBittorrent 4.x alternative:
     # username: "admin"
     # password_file: "/run/credentials/qb-password"
@@ -49,6 +53,8 @@ hooks:
     enabled: true
     inbox_dir: "/srv/qbittorrent/downloads/.qb-manager/inbox"
     max_attempts: 12
+    # Compose/shared-host hooks may opt into shared_group; the secure default is private.
+    access: private
 
 archive:
   enabled: false
