@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::command::output_with_timeout_limits;
+use crate::command::{output_with_timeout_limits_allowing, RCLONE_CONFIG_PASS_ENV};
 
 const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 const RCLONE_FS_TYPE: &str = "fuse.rclone";
@@ -165,11 +165,16 @@ impl RcloneCommandRunner for SystemRcloneCommandRunner {
         // `--config` is always present. Removing this variable avoids an accidental
         // environment override while retaining RCLONE_CONFIG_PASS for encrypted configs.
         command.env_remove("RCLONE_CONFIG");
-        let output = output_with_timeout_limits(
+        let additional_environment: Vec<_> = std::env::var_os(RCLONE_CONFIG_PASS_ENV)
+            .map(|value| (RCLONE_CONFIG_PASS_ENV, value))
+            .into_iter()
+            .collect();
+        let output = output_with_timeout_limits_allowing(
             &mut command,
             invocation.timeout,
             invocation.stdout_limit_bytes,
             invocation.stderr_limit_bytes,
+            &additional_environment,
         )?;
         Ok(RcloneCommandOutput {
             success: output.status.success(),

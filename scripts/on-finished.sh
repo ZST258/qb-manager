@@ -46,8 +46,25 @@ if [ -L "$QUEUE_DIR" ]; then
   exit 1
 fi
 if [ ! -d "$QUEUE_DIR" ]; then
-  if ! mkdir -p "$QUEUE_DIR" || ! chmod "$DIR_MODE" "$QUEUE_DIR"; then
+  if ! mkdir -p "$QUEUE_DIR"; then
     echo "failed to provision hook inbox" >&2
+    exit 1
+  fi
+fi
+if [ -L "$QUEUE_DIR" ] || [ ! -d "$QUEUE_DIR" ]; then
+  echo "hook inbox must be a real directory" >&2
+  exit 1
+fi
+# Existing directories are not trusted to have been provisioned with a safe umask. Fail closed
+# when this identity cannot enforce the selected private/shared-group mode. Avoid chmod when the
+# mode is already correct so a non-owner member of a pre-provisioned shared group remains valid.
+CURRENT_MODE=$(stat -c '%a' "$QUEUE_DIR") || {
+  echo "failed to inspect hook inbox permissions" >&2
+  exit 1
+}
+if [ "$CURRENT_MODE" != "$DIR_MODE" ]; then
+  if ! chmod "$DIR_MODE" "$QUEUE_DIR"; then
+    echo "failed to enforce hook inbox permissions" >&2
     exit 1
   fi
 fi

@@ -11,6 +11,18 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const ALLOWED_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+pub const RCLONE_CONFIG_PASS_ENV: &str = "RCLONE_CONFIG_PASS";
 
 pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output> {
     output_with_timeout_limits(
@@ -31,7 +43,20 @@ pub fn output_with_timeout_limits(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<Output> {
-    harden_environment(command);
+    output_with_timeout_limits_allowing(command, timeout, stdout_limit, stderr_limit, &[])
+}
+
+/// As [`output_with_timeout_limits`], with a deliberately small caller-selected extension to the
+/// inherited environment allowlist. This is used only for tool-specific values such as the
+/// encrypted-rclone-config password; other child tools never receive that secret.
+pub fn output_with_timeout_limits_allowing(
+    command: &mut Command,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    additional_environment: &[(&'static str, std::ffi::OsString)],
+) -> Result<Output> {
+    harden_environment_allowing(command, additional_environment);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().context("spawn external process")?;
     let stdout = child.stdout.take().context("capture child stdout")?;
@@ -78,36 +103,36 @@ pub fn output_with_timeout_limits(
     })
 }
 
-/// Child tools receive only non-secret process settings. In particular, unrelated
-/// `QB_MANAGER_*`, cloud, and CI credentials are never inherited.
+/// Child tools receive only explicitly allowed non-secret process settings. In particular,
+/// unrelated `QB_MANAGER_*`, cloud, and CI credentials are never inherited.
 pub fn harden_environment(command: &mut Command) {
-    let values = allowed_environment();
+    harden_environment_allowing(command, &[]);
+}
+
+fn harden_environment_allowing(
+    command: &mut Command,
+    additional: &[(&'static str, std::ffi::OsString)],
+) {
+    let values = allowed_environment(additional);
     command.env_clear();
     command.envs(values);
 }
 
 pub fn harden_tokio_environment(command: &mut tokio::process::Command) {
-    let values = allowed_environment();
+    let values = allowed_environment(&[]);
     command.env_clear();
     command.envs(values);
 }
 
-fn allowed_environment() -> Vec<(&'static str, std::ffi::OsString)> {
-    const ALLOWED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TZ",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    ];
-    ALLOWED
+fn allowed_environment(
+    additional: &[(&'static str, std::ffi::OsString)],
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut values: Vec<_> = ALLOWED_ENVIRONMENT
         .iter()
         .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
-        .collect()
+        .collect();
+    values.extend(additional.iter().cloned());
+    values
 }
 
 struct BoundedRead {
@@ -160,5 +185,41 @@ mod tests {
         let error =
             output_with_timeout_limits(&mut command, Duration::from_secs(2), 5, 5).unwrap_err();
         assert!(error.to_string().contains("stdout exceeded capture limit"));
+    }
+
+    #[test]
+    fn base_environment_allowlist_excludes_credentials() {
+        assert!(!ALLOWED_ENVIRONMENT.contains(&RCLONE_CONFIG_PASS_ENV));
+        assert!(!ALLOWED_ENVIRONMENT.contains(&"RCLONE_CONFIG"));
+        assert!(!ALLOWED_ENVIRONMENT
+            .iter()
+            .any(|name| name.starts_with("QB_MANAGER_")));
+        assert!(!ALLOWED_ENVIRONMENT.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(!ALLOWED_ENVIRONMENT.contains(&"GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn caller_can_preserve_only_the_rclone_config_password() {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf '%s:%s' \"$RCLONE_CONFIG_PASS\" \"$QB_MANAGER_SECRET\"",
+            ])
+            .env("QB_MANAGER_SECRET", "must-not-leak");
+        let additional = [(
+            RCLONE_CONFIG_PASS_ENV,
+            std::ffi::OsString::from("encrypted-config-pass"),
+        )];
+        let output = output_with_timeout_limits_allowing(
+            &mut command,
+            Duration::from_secs(2),
+            1024,
+            1024,
+            &additional,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"encrypted-config-pass:");
     }
 }

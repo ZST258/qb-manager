@@ -37,7 +37,8 @@ All notable changes are documented here. The format follows
   inode/mtime/size fingerprint changes.
 - Finished-hook watching ignores metadata/access/remove/temp/quarantine events and wakes only for a
   direct-child `.job` create or committed rename. Shared-group inboxes use mode `2770`; hook jobs
-  use `0660` without repeated chmod activity.
+  use `0660` without repeated daemon chmod activity, and the producer repairs an unsafe existing
+  inbox mode while accepting an already-correct group-owned directory.
 
 ### Fixed
 
@@ -63,8 +64,9 @@ All notable changes are documented here. The format follows
   root and the service group at `0640`; empty credential environment variables correctly fall back
   to files. Unauthenticated localhost and non-loopback plain HTTP require separate explicit flags.
 - qB, Telegram, rclone, ffprobe, and ffmpeg diagnostics use bounded generic/known-secret redaction.
-  Child processes inherit a small non-secret environment allowlist rather than arbitrary
-  `QB_MANAGER_*`, cloud, or CI credentials.
+  Child processes inherit a small explicit environment allowlist rather than arbitrary
+  `QB_MANAGER_*`, cloud, or CI credentials; only rclone invocations may additionally inherit
+  `RCLONE_CONFIG_PASS` for encrypted configuration files.
 - Legacy JSON archive journals are permanently non-executable and surface only as
   `needs_attention`; SQLite schema v3 is the sole automatic archive protocol.
 - GitHub workflows use `ubuntu-24.04`, Rust 1.88.0 for MSRV/release, full action commit pins with
