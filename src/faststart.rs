@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -21,6 +22,27 @@ pub enum FaststartAction {
     Skipped,
     Remuxed,
     Failed,
+}
+
+/// A per-file lifecycle update emitted while a tree is processed.
+///
+/// Observers may be called concurrently when `runtime.remux_concurrency` is greater than one.
+/// `completed` is the number of files whose `Finished` event has already been emitted, including
+/// the current file for a `Finished` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaststartEventKind {
+    Started,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaststartEvent {
+    pub kind: FaststartEventKind,
+    pub completed: usize,
+    pub total: usize,
+    pub path: PathBuf,
+    pub action: Option<FaststartAction>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -453,7 +475,11 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
         });
     }
 
-    let src_size = fs::metadata(path)?.len();
+    let source_metadata = fs::symlink_metadata(path)?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        bail!("faststart source was replaced by a non-regular file");
+    }
+    let src_size = source_metadata.len();
     // ensure free-ish space: require parent has some room — best-effort via trying write
     // The UUID path is first claimed with create_new. Cleanup below therefore only ever removes
     // a file this invocation owns; a pre-existing lookalike is never touched.
@@ -472,6 +498,7 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
     if output_metadata.file_type().is_symlink() || !output_metadata.is_file() {
         bail!("reserved faststart output was replaced by a non-regular file");
     }
+    apply_sanitized_source_permissions(&tmp, &source_metadata)?;
     File::open(&tmp)?.sync_all()?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     File::open(parent)?.sync_all()?;
@@ -488,30 +515,115 @@ fn faststart_file_inner(cfg: &Config, path: &Path, dry_run: bool) -> Result<File
     })
 }
 
+#[cfg(unix)]
+fn apply_sanitized_source_permissions(path: &Path, source: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode((source.mode() & 0o777) | 0o400),
+    )
+    .with_context(|| format!("preserve sanitized faststart mode for {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_sanitized_source_permissions(path: &Path, source: &fs::Metadata) -> Result<()> {
+    fs::set_permissions(path, source.permissions())
+        .with_context(|| format!("preserve faststart permissions for {}", path.display()))
+}
+
 /// Process a file or directory tree.
 pub fn faststart_tree(cfg: &Config, root: &Path, dry_run: bool) -> Result<FaststartSummary> {
+    faststart_tree_with_observer(cfg, root, dry_run, &|_| {})
+}
+
+/// Process a file or directory tree while reporting per-file lifecycle updates.
+///
+/// Observer failures should be handled by the observer itself. The callback has no error return
+/// so best-effort telemetry can never change the archive result.
+pub fn faststart_tree_with_observer(
+    cfg: &Config,
+    root: &Path,
+    dry_run: bool,
+    observer: &(dyn Fn(&FaststartEvent) + Sync),
+) -> Result<FaststartSummary> {
+    faststart_tree_with_processor(cfg, root, dry_run, observer, &faststart_file)
+}
+
+fn faststart_tree_with_processor(
+    cfg: &Config,
+    root: &Path,
+    dry_run: bool,
+    observer: &(dyn Fn(&FaststartEvent) + Sync),
+    processor: &(dyn Fn(&Config, &Path, bool) -> FileResult + Sync),
+) -> Result<FaststartSummary> {
     if !cfg.faststart.enabled && !dry_run {
         // CLI may still want to run; enabled gate is for daemon. Caller decides.
     }
     let targets = collect_targets(root, &cfg.faststart.exts)?;
+    let total = targets.len();
     let workers = cfg.runtime.remux_concurrency.min(targets.len()).max(1);
+    let completed = AtomicUsize::new(0);
+    let notifications = std::sync::Mutex::new(());
     let mut indexed_results = Vec::with_capacity(targets.len());
     if workers == 1 {
-        indexed_results.extend(
-            targets
-                .iter()
-                .enumerate()
-                .map(|(index, path)| (index, faststart_file(cfg, path, dry_run))),
-        );
+        for (index, path) in targets.iter().enumerate() {
+            observer(&FaststartEvent {
+                kind: FaststartEventKind::Started,
+                completed: completed.load(Ordering::Relaxed),
+                total,
+                path: path.clone(),
+                action: None,
+                detail: None,
+            });
+            let result = processor(cfg, path, dry_run);
+            let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            observer(&FaststartEvent {
+                kind: FaststartEventKind::Finished,
+                completed: finished,
+                total,
+                path: result.path.clone(),
+                action: Some(result.action),
+                detail: Some(result.detail.clone()),
+            });
+            indexed_results.push((index, result));
+        }
     } else {
         let results = std::sync::Mutex::new(Vec::with_capacity(targets.len()));
         std::thread::scope(|scope| {
             for worker in 0..workers {
                 let results = &results;
                 let targets = &targets;
+                let completed = &completed;
+                let notifications = &notifications;
                 scope.spawn(move || {
                     for (index, path) in targets.iter().enumerate().skip(worker).step_by(workers) {
-                        let result = faststart_file(cfg, path, dry_run);
+                        {
+                            let _notification =
+                                notifications.lock().expect("faststart notification lock");
+                            observer(&FaststartEvent {
+                                kind: FaststartEventKind::Started,
+                                completed: completed.load(Ordering::Relaxed),
+                                total,
+                                path: path.clone(),
+                                action: None,
+                                detail: None,
+                            });
+                        }
+                        let result = processor(cfg, path, dry_run);
+                        {
+                            let _notification =
+                                notifications.lock().expect("faststart notification lock");
+                            let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            observer(&FaststartEvent {
+                                kind: FaststartEventKind::Finished,
+                                completed: finished,
+                                total,
+                                path: result.path.clone(),
+                                action: Some(result.action),
+                                detail: Some(result.detail.clone()),
+                            });
+                        }
                         results
                             .lock()
                             .expect("faststart result lock")
@@ -552,6 +664,41 @@ pub fn format_summary(summary: &FaststartSummary) -> String {
 mod tests {
     use super::*;
 
+    fn test_config(root: &tempfile::TempDir) -> Config {
+        let downloads = root.path().join("downloads");
+        let library = root.path().join("library");
+        fs::create_dir(&downloads).unwrap();
+        fs::create_dir(&library).unwrap();
+        let config_path = root.path().join("config.yaml");
+        fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\n  dest_dir: {}\nrules: {{}}\n",
+                downloads.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        Config::load(&config_path).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitized_faststart_output_keeps_readable_source_mode_without_special_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mp4");
+        let output = root.path().join("output.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&output, b"output").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o6754)).unwrap();
+
+        apply_sanitized_source_permissions(&output, &std::fs::metadata(&source).unwrap()).unwrap();
+
+        assert_eq!(std::fs::metadata(&output).unwrap().mode() & 0o7777, 0o754);
+    }
+
     #[test]
     fn find_moov_fourcc() {
         let mut buf = vec![0u8; 32];
@@ -580,5 +727,79 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.is_file());
         assert!(second.is_file());
+    }
+
+    #[test]
+    fn concurrent_tree_observer_reports_each_file_and_keeps_summary_order() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(&root);
+        cfg.runtime.remux_concurrency = 3;
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            fs::write(media.join(name), b"test").unwrap();
+        }
+
+        let events = std::sync::Mutex::new(Vec::new());
+        let observer = |event: &FaststartEvent| events.lock().unwrap().push(event.clone());
+        let processor = |_cfg: &Config, path: &Path, _dry_run: bool| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name == "a.mp4" {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let action = match name.as_ref() {
+                "a.mp4" => FaststartAction::Remuxed,
+                "b.mp4" => FaststartAction::Skipped,
+                _ => FaststartAction::Failed,
+            };
+            FileResult {
+                path: path.to_path_buf(),
+                action,
+                detail: format!("processed {name}"),
+            }
+        };
+
+        let summary =
+            faststart_tree_with_processor(&cfg, &media, false, &observer, &processor).unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.remuxed, 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(
+            summary
+                .results
+                .iter()
+                .map(|result| result.path.file_name().unwrap().to_string_lossy())
+                .collect::<Vec<_>>(),
+            ["a.mp4", "b.mp4", "c.mp4"]
+        );
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 6);
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            let matching = events
+                .iter()
+                .filter(|event| event.path.file_name().unwrap() == name)
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 2);
+            assert!(matching
+                .iter()
+                .any(|event| event.kind == FaststartEventKind::Started
+                    && event.action.is_none()
+                    && event.detail.is_none()));
+            assert!(matching
+                .iter()
+                .any(|event| event.kind == FaststartEventKind::Finished
+                    && event.action.is_some()
+                    && event.detail.is_some()));
+        }
+        let mut completed = events
+            .iter()
+            .filter(|event| event.kind == FaststartEventKind::Finished)
+            .map(|event| event.completed)
+            .collect::<Vec<_>>();
+        completed.sort_unstable();
+        assert_eq!(completed, [1, 2, 3]);
+        assert!(events.iter().all(|event| event.total == 3));
     }
 }

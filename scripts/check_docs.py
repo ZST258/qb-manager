@@ -59,6 +59,8 @@ def validate_markdown() -> None:
         (Path("docs/deployment.md"), Path("docs/deployment.zh-CN.md")),
         (Path("docs/recovery.md"), Path("docs/recovery.zh-CN.md")),
         (Path("docs/release-checklist.md"), Path("docs/release-checklist.zh-CN.md")),
+        (Path("docs/getting-started.md"), Path("docs/getting-started.zh-CN.md")),
+        (Path("docs/interface-guide.md"), Path("docs/interface-guide.zh-CN.md")),
     ]
     for english_rel, chinese_rel in bilingual:
         english = ROOT / english_rel
@@ -273,10 +275,10 @@ def validate_diagrams() -> None:
         "Single archive worker",
         "durable phase boundaries",
         "disk_io_concurrency = 1",
-        "Bounded queue (64)",
+        "SQLite queue (≤ 1024)",
         "单归档 worker",
         "durable phase 边界",
-        "有界队列（64）",
+        "SQLite 队列（≤ 1024）",
     ):
         if marker not in low_io:
             fail(f"low-I/O diagram is missing current worker/queue marker: {marker}")

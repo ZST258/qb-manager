@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +59,49 @@ pub struct QbittorrentConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// Central daemon request scheduling. Defaults apply to existing configurations unchanged.
+    #[serde(default)]
+    pub broker: QbBrokerConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QbBrokerConfig {
+    #[serde(default = "default_qb_broker_queue_capacity")]
+    pub queue_capacity: usize,
+    #[serde(default = "default_qb_request_min_interval_ms")]
+    pub request_min_interval_ms: u64,
+    #[serde(default = "default_qb_write_min_interval_ms")]
+    pub write_min_interval_ms: u64,
+    #[serde(default = "default_qb_retry_cooldown_ms")]
+    pub retry_cooldown_ms: u64,
+}
+
+impl Default for QbBrokerConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: default_qb_broker_queue_capacity(),
+            request_min_interval_ms: default_qb_request_min_interval_ms(),
+            write_min_interval_ms: default_qb_write_min_interval_ms(),
+            retry_cooldown_ms: default_qb_retry_cooldown_ms(),
+        }
+    }
+}
+
+fn default_qb_broker_queue_capacity() -> usize {
+    32
+}
+
+fn default_qb_request_min_interval_ms() -> u64 {
+    25
+}
+
+fn default_qb_write_min_interval_ms() -> u64 {
+    250
+}
+
+fn default_qb_retry_cooldown_ms() -> u64 {
+    1_000
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -364,7 +407,53 @@ pub struct TelegramConfig {
     #[serde(default)]
     pub notify_startup: bool,
     #[serde(default)]
+    pub update_mode: TelegramUpdateMode,
+    #[serde(default)]
+    pub webhook: TelegramWebhookConfig,
+    #[serde(default)]
     pub management: TelegramManagementConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramUpdateMode {
+    #[default]
+    Polling,
+    Webhook,
+}
+
+impl TelegramUpdateMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Polling => "polling",
+            Self::Webhook => "webhook",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramWebhookConfig {
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default = "default_telegram_webhook_listen")]
+    pub listen_addr: String,
+    #[serde(default)]
+    pub secret_token_file: PathBuf,
+    /// Resolved at startup from `secret_token_file`; never serialized or accepted inline.
+    #[serde(skip)]
+    pub secret_token: String,
+}
+
+impl Default for TelegramWebhookConfig {
+    fn default() -> Self {
+        Self {
+            public_url: String::new(),
+            listen_addr: default_telegram_webhook_listen(),
+            secret_token_file: PathBuf::new(),
+            secret_token: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -400,6 +489,8 @@ impl Default for TelegramConfig {
             allowed_user_ids: Vec::new(),
             message_thread_id: None,
             notify_startup: false,
+            update_mode: TelegramUpdateMode::Polling,
+            webhook: TelegramWebhookConfig::default(),
             management: TelegramManagementConfig::default(),
         }
     }
@@ -649,6 +740,30 @@ fn default_telegram_language() -> String {
     "en".to_string()
 }
 
+fn default_telegram_webhook_listen() -> String {
+    "127.0.0.1:8090".to_string()
+}
+
+fn telegram_webhook_listener_is_private(address: std::net::SocketAddr) -> bool {
+    match address.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn telegram_webhook_path_is_static(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.split('/').skip(1).all(|segment| {
+            !segment.is_empty()
+                && segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                })
+        })
+}
+
 fn default_min_file_size_mb() -> u64 {
     128
 }
@@ -872,6 +987,10 @@ impl Config {
         self.safety.required_tags.sort();
         self.safety.required_tags.dedup();
         self.notify.telegram.language = self.notify.telegram.language.trim().to_ascii_lowercase();
+        self.notify.telegram.webhook.public_url =
+            self.notify.telegram.webhook.public_url.trim().to_string();
+        self.notify.telegram.webhook.listen_addr =
+            self.notify.telegram.webhook.listen_addr.trim().to_string();
         for m in &mut self.paths.path_map {
             m.from = normalize_path(&m.from);
             m.to = normalize_path(&m.to);
@@ -979,6 +1098,18 @@ impl Config {
         } else if !self.notify.telegram.bot_token_file.as_os_str().is_empty() {
             self.notify.telegram.bot_token = read_secret(&self.notify.telegram.bot_token_file)?;
         }
+        if self.notify.telegram.update_mode == TelegramUpdateMode::Webhook
+            && !self
+                .notify
+                .telegram
+                .webhook
+                .secret_token_file
+                .as_os_str()
+                .is_empty()
+        {
+            self.notify.telegram.webhook.secret_token =
+                read_secret(&self.notify.telegram.webhook.secret_token_file)?;
+        }
         Ok(())
     }
 
@@ -1056,6 +1187,18 @@ impl Config {
         if self.qbittorrent.endpoint.is_empty() {
             bail!("qbittorrent.endpoint is required");
         }
+        if !(1..=1_024).contains(&self.qbittorrent.broker.queue_capacity) {
+            bail!("qbittorrent.broker.queue_capacity must be between 1 and 1024");
+        }
+        if self.qbittorrent.broker.write_min_interval_ms > 60_000 {
+            bail!("qbittorrent.broker.write_min_interval_ms must not exceed 60000");
+        }
+        if self.qbittorrent.broker.request_min_interval_ms > 10_000 {
+            bail!("qbittorrent.broker.request_min_interval_ms must not exceed 10000");
+        }
+        if !(100..=60_000).contains(&self.qbittorrent.broker.retry_cooldown_ms) {
+            bail!("qbittorrent.broker.retry_cooldown_ms must be between 100 and 60000");
+        }
         let endpoint = reqwest::Url::parse(&self.qbittorrent.endpoint)
             .context("qbittorrent.endpoint must be an absolute HTTP(S) URL")?;
         if !matches!(endpoint.scheme(), "http" | "https")
@@ -1124,6 +1267,11 @@ impl Config {
             bail!("safety.required_tags must not contain commas when automatic tagging is enabled");
         }
         if self.notify.telegram.management.enabled {
+            if !self.notify.enabled {
+                bail!(
+                    "notifications.telegram.management.enabled requires notifications.enabled=true"
+                );
+            }
             let admin = self.telegram_admin_user_id();
             if admin <= 0 {
                 bail!("notifications.telegram.management requires one positive admin_user_id or private chat_id");
@@ -1165,6 +1313,43 @@ impl Config {
             }
             if !matches!(self.notify.telegram.language.as_str(), "en" | "zh-cn") {
                 bail!("notify.telegram.language must be en or zh-CN");
+            }
+            if self.notify.telegram.update_mode == TelegramUpdateMode::Webhook {
+                let webhook = &self.notify.telegram.webhook;
+                let url = reqwest::Url::parse(&webhook.public_url)
+                    .context("notifications.telegram.webhook.public_url must be an HTTPS URL")?;
+                if url.scheme() != "https"
+                    || url.host_str().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || !telegram_webhook_path_is_static(url.path())
+                {
+                    bail!("notifications.telegram.webhook.public_url must be HTTPS with a static safe ASCII path and no userinfo, query, or fragment");
+                }
+                let listen_addr = webhook
+                    .listen_addr
+                    .parse::<std::net::SocketAddr>()
+                    .context(
+                        "notifications.telegram.webhook.listen_addr must be an IP socket address",
+                    )?;
+                if !telegram_webhook_listener_is_private(listen_addr) {
+                    bail!(
+                        "notifications.telegram.webhook.listen_addr must use a loopback or private IP address"
+                    );
+                }
+                if webhook.secret_token_file.as_os_str().is_empty() {
+                    bail!("notifications.telegram.webhook.secret_token_file is required");
+                }
+                let secret = webhook.secret_token.as_str();
+                if !(32..=256).contains(&secret.len())
+                    || !secret
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                {
+                    bail!("Telegram webhook secret must contain 32-256 ASCII letters, digits, '_' or '-'");
+                }
             }
             let has_destructive_buttons = self.notify.events.codec_incompatible
                 || self.notify.events.duplicate
@@ -1384,6 +1569,10 @@ rules: {}
         assert_eq!(config.safety.required_tags, ["qb-manager"]);
         assert!(!config.safety.auto_tag_new_torrents);
         assert!(!config.safety.clear_force_start_on_download_complete);
+        assert_eq!(config.qbittorrent.broker.queue_capacity, 32);
+        assert_eq!(config.qbittorrent.broker.request_min_interval_ms, 25);
+        assert_eq!(config.qbittorrent.broker.write_min_interval_ms, 250);
+        assert_eq!(config.qbittorrent.broker.retry_cooldown_ms, 1_000);
         assert!(!config.archive.enabled);
         assert!(!config.dead_torrent.enabled);
         assert!(!config.codec_check.enabled);
@@ -1392,6 +1581,10 @@ rules: {}
         assert!(!config.faststart.enabled);
         assert!(config.is_observe());
         assert_eq!(config.runtime.disk_io_concurrency, 1);
+        assert_eq!(
+            config.notify.telegram.update_mode,
+            TelegramUpdateMode::Polling
+        );
     }
 
     #[test]
@@ -1408,10 +1601,12 @@ rules: {}
     fn telegram_management_requires_one_private_admin_and_fixed_ttl() {
         let enabled = MINIMAL.replace(
             "rules: {}",
-            "rules: {}\nnotifications:\n  enabled: false\n  telegram:\n    management:\n      enabled: true\n      admin_user_id: 42\n      proposal_ttl_secs: 3600",
+            "rules: {}\nnotifications:\n  enabled: true\n  telegram:\n    bot_token: test-token\n    chat_id: '42'\n    management:\n      enabled: true\n      admin_user_id: 42\n      proposal_ttl_secs: 3600",
         );
         assert_eq!(parse(&enabled).unwrap().telegram_admin_user_id(), 42);
-        let missing = enabled.replace("admin_user_id: 42", "admin_user_id: 0");
+        let missing = enabled
+            .replace("admin_user_id: 42", "admin_user_id: 0")
+            .replace("chat_id: '42'", "chat_id: '-10042'");
         assert!(parse(&missing)
             .unwrap_err()
             .to_string()
@@ -1449,6 +1644,51 @@ rules: {}
             "rules: {}\nnotifications:\n  enabled: false\n  telegram:\n    bot_token_file: /definitely/missing/token",
         );
         assert!(parse(&raw).is_ok());
+    }
+
+    #[test]
+    fn webhook_requires_https_private_listener_and_a_strong_file_secret() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = root.path().join("webhook-secret");
+        std::fs::write(&secret, "0123456789abcdef0123456789abcdef\n").unwrap(); // gitleaks:allow
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let telegram = format!(
+            "rules: {{}}\nnotifications:\n  enabled: true\n  telegram:\n    bot_token: test-token\n    chat_id: '42'\n    update_mode: webhook\n    webhook:\n      public_url: https://qb.example.test/telegram/webhook\n      listen_addr: 127.0.0.1:8090\n      secret_token_file: {}",
+            secret.display()
+        );
+        let valid = MINIMAL.replace("rules: {}", &telegram);
+        let config = parse(&valid).unwrap();
+        assert_eq!(
+            config.notify.telegram.update_mode,
+            TelegramUpdateMode::Webhook
+        );
+        assert_eq!(
+            config.notify.telegram.webhook.secret_token,
+            "0123456789abcdef0123456789abcdef"
+        );
+        let insecure = valid.replace("https://", "http://");
+        assert!(parse(&insecure).unwrap_err().to_string().contains("HTTPS"));
+        let public_listener = valid.replace("127.0.0.1:8090", "0.0.0.0:8090");
+        assert!(parse(&public_listener)
+            .unwrap_err()
+            .to_string()
+            .contains("loopback or private"));
+        for unsafe_path in [
+            "https://qb.example.test/telegram/{token}",
+            "https://qb.example.test/telegram/*hook",
+            "https://qb.example.test/telegram//hook",
+            "https://qb.example.test/telegram/%2Fhook",
+        ] {
+            let unsafe_url = valid.replace("https://qb.example.test/telegram/webhook", unsafe_path);
+            assert!(parse(&unsafe_url)
+                .unwrap_err()
+                .to_string()
+                .contains("static safe ASCII"));
+        }
     }
 
     #[test]

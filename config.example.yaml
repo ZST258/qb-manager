@@ -15,6 +15,14 @@ qbittorrent:
     # qBittorrent 4.x alternative:
     # username: "admin"
     # password_file: "/run/credentials/qb-password"
+  broker:
+    # Total queued qB operations, including retry-cooldown events.
+    queue_capacity: 32
+    # Global output pacing plus a stricter write-only interval.
+    request_min_interval_ms: 25
+    write_min_interval_ms: 250
+    # Safe read failures cool here, then return ahead of ordinary waiting work.
+    retry_cooldown_ms: 1000
 
 paths:
   download_dir: "/srv/qbittorrent/downloads"
@@ -62,8 +70,8 @@ archive:
   conflict_policy: fail
 
 organizer:
-  # original_name is generic; media_code enables the built-in code extractor.
-  # A regular file directly under download_dir always gets an exact code/stem wrapper directory.
+  # Used by the legacy organizer path. New archive destination folders always use the built-in
+  # media-code extractor for bare files, nested files, and directory torrents.
   strategy: original_name
 
 media:
@@ -93,6 +101,13 @@ notifications:
     allowed_user_ids: []
     # message_thread_id: 123
     notify_startup: false
+    # polling requires no inbound HTTP. webhook requires the private listener below
+    # to be published through an HTTPS reverse proxy.
+    update_mode: polling # polling | webhook
+    webhook:
+      public_url: "" # e.g. https://qb.example.net/telegram/webhook
+      listen_addr: "127.0.0.1:8090"
+      secret_token_file: "" # 0600, 32-256 letters/digits/_/-
     management:
       enabled: false
       # Exactly one private Telegram user. If zero, a positive private chat_id is used.

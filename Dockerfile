@@ -8,6 +8,7 @@ COPY build.rs ./
 COPY config.example.yaml ./
 COPY src ./src
 COPY benches ./benches
+COPY scripts/qb-wrapper.sh ./scripts/qb-wrapper.sh
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim

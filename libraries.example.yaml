@@ -1,6 +1,6 @@
 # Copy this file to the `libraries.catalog_file` path from config.yaml.
 # The catalog is strict: unknown fields and overlapping library roots are rejected.
-catalog_version: 1
+catalog_version: 2
 revision: 1
 assignment_epoch: 0
 active_library: local-main
@@ -10,6 +10,9 @@ libraries:
     name: Local media library
     kind: local
     root: /srv/media/local
+    # Every archive is copied, cleaned, and Faststart-remuxed here. This directory
+    # must be outside every media/download root and on the same filesystem as root.
+    workspace_root: /srv/media/.qb-manager-archive/local-main
     enabled: true
     archive_enabled: true
     index_interval_secs: 1800
@@ -21,7 +24,12 @@ libraries:
     mount_path: /srv/rclone/cloud
     # Archive writes use the rclone CLI and this remote:path directly.
     remote_root: "cloud:Media"
-    rclone_config: /etc/rclone/rclone.conf
+    # Local transforms never run inside the mount or media library.
+    workspace_root: /var/lib/qb-manager/archive/cloud-main
+    # New jobs upload to <media-code>.incomplete beside the final directory. The legacy
+    # remote_workspace_root key may remain for catalog/snapshot compatibility, but new
+    # transactions never read from or write to that remote path.
+    rclone_config: /etc/qb-manager/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
     # Enable both only after the mount, remote, and credentials pass `qb lib check`.
     enabled: false

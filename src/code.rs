@@ -19,6 +19,7 @@ static RE_NOSEP: OnceLock<Regex> = OnceLock::new();
 static RE_IBW: OnceLock<Regex> = OnceLock::new();
 static RE_PURE_NUM: OnceLock<Regex> = OnceLock::new();
 static EXTRA_REGEXES: OnceLock<RwLock<HashMap<String, Regex>>> = OnceLock::new();
+const MAX_EXTRA_REGEX_CACHE_ENTRIES: usize = 128;
 
 fn re_url() -> &'static Regex {
     RE_URL.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("re_url"))
@@ -177,7 +178,11 @@ fn cached_extra_regex(pattern: &str) -> Option<Regex> {
     }
     let regex = Regex::new(pattern).ok()?;
     if let Ok(mut guard) = cache.write() {
-        guard.insert(pattern.to_string(), regex.clone());
+        // Runtime configuration can be reloaded repeatedly in a long-running daemon. Bound the
+        // cache so a sequence of distinct operator-supplied patterns cannot grow memory forever.
+        if guard.len() < MAX_EXTRA_REGEX_CACHE_ENTRIES {
+            guard.insert(pattern.to_string(), regex.clone());
+        }
     }
     Some(regex)
 }

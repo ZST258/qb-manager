@@ -1,15 +1,339 @@
 use anyhow::{bail, Context, Result};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, REFERER, SET_COOKIE};
+use reqwest::header::{HeaderValue, AUTHORIZATION, COOKIE, REFERER, SET_COOKIE};
 use reqwest::Url;
-use reqwest::{Client, Response};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::http::{read_body_limited, read_text_limited};
-
 const SMALL_RESPONSE_LIMIT: usize = 64 * 1024;
 const TORRENT_RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
+static QB_REQUEST_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static QB_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static QB_REQUEST_BROKER: OnceLock<mpsc::Sender<BrokerEnvelope>> = OnceLock::new();
+static QB_REQUEST_BROKER_CAPACITY: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static QB_REQUEST_BROKER_INFLIGHT: AtomicBool = AtomicBool::new(false);
+static QB_REQUEST_BROKER_QUEUED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const QB_REQUEST_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestClass {
+    Sync,
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BrokerPolicy {
+    queue_capacity: usize,
+    request_min_interval: std::time::Duration,
+    write_min_interval: std::time::Duration,
+    retry_cooldown: std::time::Duration,
+}
+
+struct BrokerEnvelope {
+    request: RequestBuilder,
+    context: &'static str,
+    reply: oneshot::Sender<std::result::Result<BrokerResponse, String>>,
+    class: RequestClass,
+    attempt: u8,
+    _capacity_permit: OwnedSemaphorePermit,
+}
+
+struct CoolingEnvelope {
+    ready_at: tokio::time::Instant,
+    envelope: BrokerEnvelope,
+}
+
+struct BrokerResponse {
+    response: Response,
+    release: oneshot::Sender<()>,
+}
+
+enum ResponseLease {
+    Direct { _permit: OwnedSemaphorePermit },
+    Broker { _release: oneshot::Sender<()> },
+}
+
+/// Keeps the global qB request permit until the bounded response body has been consumed.
+/// Releasing the permit when only the response headers arrive would still allow large bodies to
+/// overlap and recreate the same pressure that the gateway is intended to prevent.
+struct GatedResponse {
+    response: Response,
+    _lease: ResponseLease,
+}
+
+impl Deref for GatedResponse {
+    type Target = Response;
+
+    fn deref(&self) -> &Self::Target {
+        &self.response
+    }
+}
+
+impl GatedResponse {
+    async fn read_body_limited(self, limit: usize) -> Result<Vec<u8>> {
+        let Self { response, _lease } = self;
+        let result = crate::http::read_body_limited(response, limit).await;
+        drop(_lease);
+        result
+    }
+
+    async fn read_text_limited(self, limit: usize) -> Result<String> {
+        let Self { response, _lease } = self;
+        let result = crate::http::read_text_limited(response, limit).await;
+        drop(_lease);
+        result
+    }
+}
+
+/// Install the daemon's only qBittorrent transport executor. Snapshot synchronization, special
+/// reads, authentication, and mutations all pass through this bounded FIFO. Offline one-shot
+/// commands deliberately do not install it and remain protected by the process instance lock.
+pub fn install_request_broker(
+    running: Arc<AtomicBool>,
+    config: &crate::config::QbBrokerConfig,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let policy = BrokerPolicy {
+        queue_capacity: config.queue_capacity,
+        request_min_interval: std::time::Duration::from_millis(config.request_min_interval_ms),
+        write_min_interval: std::time::Duration::from_millis(config.write_min_interval_ms),
+        retry_cooldown: std::time::Duration::from_millis(config.retry_cooldown_ms),
+    };
+    let (sender, receiver) = mpsc::channel(policy.queue_capacity);
+    QB_REQUEST_BROKER_CAPACITY
+        .set(Arc::new(Semaphore::new(policy.queue_capacity)))
+        .map_err(|_| anyhow::anyhow!("global qB request broker capacity is already installed"))?;
+    QB_REQUEST_BROKER
+        .set(sender)
+        .map_err(|_| anyhow::anyhow!("global qB request broker is already installed"))?;
+    Ok(tokio::spawn(run_request_broker(receiver, running, policy)))
+}
+
+pub fn request_broker_load() -> (usize, bool) {
+    (
+        QB_REQUEST_BROKER_QUEUED.load(Ordering::Relaxed),
+        QB_REQUEST_BROKER_INFLIGHT.load(Ordering::Relaxed),
+    )
+}
+
+async fn run_request_broker(
+    mut receiver: mpsc::Receiver<BrokerEnvelope>,
+    running: Arc<AtomicBool>,
+    policy: BrokerPolicy,
+) {
+    let mut sync_queue = VecDeque::new();
+    let mut retry_queue = VecDeque::new();
+    let mut normal_queue = VecDeque::new();
+    let mut cooling = VecDeque::<CoolingEnvelope>::new();
+    let mut last_request = None::<tokio::time::Instant>;
+    let mut last_write = None::<tokio::time::Instant>;
+
+    while running.load(Ordering::SeqCst) {
+        while sync_queue.len() + retry_queue.len() + normal_queue.len() + cooling.len()
+            < policy.queue_capacity
+        {
+            match receiver.try_recv() {
+                Ok(envelope) => enqueue_by_class(envelope, &mut sync_queue, &mut normal_queue),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        let now = tokio::time::Instant::now();
+        let mut retained = VecDeque::with_capacity(cooling.len());
+        while let Some(item) = cooling.pop_front() {
+            if item.ready_at <= now {
+                retry_queue.push_back(item.envelope);
+            } else {
+                retained.push_back(item);
+            }
+        }
+        cooling = retained;
+        update_broker_queue_depth(
+            &receiver,
+            sync_queue.len() + retry_queue.len() + normal_queue.len() + cooling.len(),
+        );
+
+        let Some(mut envelope) =
+            next_broker_envelope(&mut sync_queue, &mut retry_queue, &mut normal_queue)
+        else {
+            let wake_at = cooling
+                .iter()
+                .map(|item| item.ready_at)
+                .min()
+                .unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            tokio::select! {
+                value = receiver.recv() => match value {
+                    Some(envelope) => enqueue_by_class(envelope, &mut sync_queue, &mut normal_queue),
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(wake_at) => {}
+            }
+            continue;
+        };
+
+        let mut allowed_at = tokio::time::Instant::now();
+        if let Some(last) = last_request {
+            allowed_at = allowed_at.max(last + policy.request_min_interval);
+        }
+        if envelope.class == RequestClass::Write {
+            if let Some(last) = last_write {
+                allowed_at = allowed_at.max(last + policy.write_min_interval);
+            }
+        }
+        if allowed_at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(allowed_at).await;
+        }
+        let dispatched_at = tokio::time::Instant::now();
+        last_request = Some(dispatched_at);
+        if envelope.class == RequestClass::Write {
+            last_write = Some(dispatched_at);
+        }
+        QB_REQUEST_BROKER_INFLIGHT.store(true, Ordering::Relaxed);
+        let retry = envelope.request.try_clone();
+        match envelope.request.send().await {
+            Ok(response) => {
+                let retryable_status = response.status().is_server_error()
+                    || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                if envelope.class != RequestClass::Write && envelope.attempt < 2 && retryable_status
+                {
+                    if let Some(request) = retry {
+                        envelope.request = request;
+                        envelope.attempt += 1;
+                        cooling.push_back(CoolingEnvelope {
+                            ready_at: tokio::time::Instant::now() + policy.retry_cooldown,
+                            envelope,
+                        });
+                        QB_REQUEST_BROKER_INFLIGHT.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                let (release, released) = oneshot::channel();
+                if envelope
+                    .reply
+                    .send(Ok(BrokerResponse { response, release }))
+                    .is_ok()
+                {
+                    // The response body owns the release sender. Cancellation and every normal
+                    // bounded-body path drop it, so no later qB request overlaps this response.
+                    let _ = released.await;
+                }
+            }
+            Err(error) => {
+                let retryable = envelope.class != RequestClass::Write && envelope.attempt < 2;
+                if retryable {
+                    if let Some(request) = retry {
+                        envelope.request = request;
+                        envelope.attempt += 1;
+                        cooling.push_back(CoolingEnvelope {
+                            ready_at: tokio::time::Instant::now() + policy.retry_cooldown,
+                            envelope,
+                        });
+                    } else {
+                        let error = anyhow::Error::new(error).context(envelope.context);
+                        let _ = envelope.reply.send(Err(format!("{error:#}")));
+                    }
+                } else {
+                    let error = anyhow::Error::new(error).context(envelope.context);
+                    let _ = envelope.reply.send(Err(format!("{error:#}")));
+                }
+            }
+        }
+        QB_REQUEST_BROKER_INFLIGHT.store(false, Ordering::Relaxed);
+    }
+    QB_REQUEST_BROKER_INFLIGHT.store(false, Ordering::Relaxed);
+    QB_REQUEST_BROKER_QUEUED.store(0, Ordering::Relaxed);
+}
+
+fn enqueue_by_class(
+    envelope: BrokerEnvelope,
+    sync_queue: &mut VecDeque<BrokerEnvelope>,
+    normal_queue: &mut VecDeque<BrokerEnvelope>,
+) {
+    if envelope.class == RequestClass::Sync {
+        sync_queue.push_back(envelope);
+    } else {
+        normal_queue.push_back(envelope);
+    }
+}
+
+fn next_broker_envelope(
+    sync_queue: &mut VecDeque<BrokerEnvelope>,
+    retry_queue: &mut VecDeque<BrokerEnvelope>,
+    normal_queue: &mut VecDeque<BrokerEnvelope>,
+) -> Option<BrokerEnvelope> {
+    sync_queue
+        .pop_front()
+        .or_else(|| retry_queue.pop_front())
+        .or_else(|| normal_queue.pop_front())
+}
+
+fn update_broker_queue_depth(receiver: &mpsc::Receiver<BrokerEnvelope>, internal: usize) {
+    QB_REQUEST_BROKER_QUEUED.store(internal.saturating_add(receiver.len()), Ordering::Relaxed);
+}
+
+fn classify_request(request: &RequestBuilder) -> RequestClass {
+    let Some(request) = request.try_clone().and_then(|request| request.build().ok()) else {
+        return RequestClass::Write;
+    };
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        RequestClass::Write
+    } else if request.url().path().ends_with("/api/v2/sync/maindata") {
+        RequestClass::Sync
+    } else {
+        RequestClass::Read
+    }
+}
+
+async fn execute_request(req: RequestBuilder, context: &'static str) -> Result<Response> {
+    let template = req.try_clone();
+    let attempts = if request_is_idempotent(&template) {
+        3
+    } else {
+        1
+    };
+    let mut current = Some(req);
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        let request = if attempt == 0 {
+            current.take().expect("initial request is available")
+        } else {
+            template
+                .as_ref()
+                .and_then(RequestBuilder::try_clone)
+                .context("idempotent qB request cannot be cloned for retry")?
+        };
+        match request.send().await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let timed_out = error.is_timeout();
+                last_error = Some(error);
+                if timed_out {
+                    break;
+                }
+                if attempt + 1 < attempts {
+                    let delay = if attempt == 0 { 100 } else { 300 };
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+            }
+        }
+    }
+    Err(last_error.expect("at least one transport attempt was made")).context(context)
+}
+
+fn request_is_idempotent(template: &Option<RequestBuilder>) -> bool {
+    template
+        .as_ref()
+        .and_then(RequestBuilder::try_clone)
+        .and_then(|request| request.build().ok())
+        .is_some_and(|request| matches!(*request.method(), Method::GET | Method::HEAD))
+}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Torrent {
@@ -120,25 +444,29 @@ pub struct QbClient {
 
 impl QbClient {
     pub fn new(cfg: &Config) -> Result<Self> {
+        let client = if let Some(client) = QB_HTTP_CLIENT.get() {
+            client.clone()
+        } else {
+            // This pool contains no credentials or endpoint-specific default headers. Authentication
+            // and Referer are applied to each request, so sharing it across runtime reloads is safe.
+            let created = Client::builder()
+                // Never forward API keys or login form credentials through an HTTP 307/308. Reverse
+                // proxy users should configure the final qBittorrent endpoint explicitly.
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .context("build http client")?;
+            let _ = QB_HTTP_CLIENT.set(created.clone());
+            QB_HTTP_CLIENT.get().cloned().unwrap_or(created)
+        };
+        Ok(Self::from_client(cfg, client))
+    }
+
+    fn from_client(cfg: &Config, client: Client) -> Self {
         let base = cfg.qbittorrent.endpoint.trim_end_matches('/').to_string();
         let api_key = cfg.qbittorrent.api_key.trim().to_string();
         let using_api_key = !api_key.is_empty();
-
-        let mut headers = HeaderMap::new();
-        if let Ok(referer) = HeaderValue::from_str(&base) {
-            headers.insert(REFERER, referer);
-        }
-
-        let client = Client::builder()
-            .default_headers(headers)
-            // Never forward API keys or login form credentials through an HTTP 307/308. Reverse
-            // proxy users should configure the final qBittorrent endpoint explicitly.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .context("build http client")?;
-
-        Ok(Self {
+        Self {
             client,
             base,
             api_key,
@@ -148,14 +476,12 @@ impl QbClient {
             logged_in: false,
             sid_cookie: None,
             mutations_allowed: cfg.actions_enabled(),
-        })
+        }
     }
 
     /// Reuse an application-wide connection pool.
     pub fn with_client(cfg: &Config, client: Client) -> Result<Self> {
-        let mut value = Self::new(cfg)?;
-        value.client = client;
-        Ok(value)
+        Ok(Self::from_client(cfg, client))
     }
 
     fn url(&self, path: &str) -> Result<Url> {
@@ -192,13 +518,13 @@ impl QbClient {
 
         let url = self.url("api/v2/auth/login")?;
         let resp = self
-            .client
-            .post(url)
-            .form(&[
-                ("username", self.username.as_str()),
-                ("password", self.password.as_str()),
-            ])
-            .send()
+            .send_transport(
+                self.client.post(url).form(&[
+                    ("username", self.username.as_str()),
+                    ("password", self.password.as_str()),
+                ]),
+                "login request",
+            )
             .await
             .context("login request")?;
 
@@ -209,7 +535,8 @@ impl QbClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(';').next())
             .map(str::to_owned);
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+        let body = resp
+            .read_text_limited(SMALL_RESPONSE_LIMIT)
             .await
             .context("read login response")?;
         if !status.is_success() {
@@ -227,39 +554,101 @@ impl QbClient {
         Ok(())
     }
 
-    async fn send(&mut self, req: reqwest::RequestBuilder) -> Result<Response> {
+    async fn send(&mut self, req: reqwest::RequestBuilder) -> Result<GatedResponse> {
         self.ensure_session().await?;
         let retry = req.try_clone();
-        let resp = self.apply_auth(req).send().await.context("http request")?;
-        if resp.status().as_u16() == 403 || resp.status().as_u16() == 401 {
+        let resp = self.send_transport(req, "http request").await?;
+        let status = resp.status();
+        if status.as_u16() == 403 || status.as_u16() == 401 {
             if !self.using_api_key {
+                // The authentication request uses the same single-flight gate. Release the
+                // rejected response first so session recovery cannot deadlock itself.
+                drop(resp);
                 self.logged_in = false;
                 self.sid_cookie = None;
                 self.ensure_session().await?;
                 if let Some(retry) = retry {
-                    let retried = self
-                        .apply_auth(retry)
-                        .send()
-                        .await
-                        .context("retry http request")?;
+                    let retried = self.send_transport(retry, "retry http request").await?;
                     if retried.status().is_success() {
                         return Ok(retried);
                     }
                 }
             }
-            bail!(
-                "unauthorized (HTTP {}): check api_key / credentials / localhost bypass",
-                resp.status()
-            );
+            bail!("unauthorized (HTTP {status}): check api_key / credentials / localhost bypass");
         }
         Ok(resp)
     }
 
+    /// Retry only requests that are safe to replay and only before an HTTP response exists.
+    /// Mutation requests deliberately remain single-shot because a disconnected response cannot
+    /// prove that qBittorrent did not apply the operation.
+    async fn send_transport(
+        &self,
+        req: reqwest::RequestBuilder,
+        context: &'static str,
+    ) -> Result<GatedResponse> {
+        let request = self.apply_auth(req);
+        if let Some(broker) = QB_REQUEST_BROKER.get() {
+            let class = classify_request(&request);
+            let capacity = QB_REQUEST_BROKER_CAPACITY
+                .get()
+                .context("qB request broker capacity is not initialized")?
+                .clone();
+            let capacity_permit =
+                tokio::time::timeout(QB_REQUEST_QUEUE_TIMEOUT, capacity.acquire_owned())
+                    .await
+                    .context("qB request broker capacity timed out")?
+                    .context("qB request broker capacity is closed")?;
+            let (reply, response) = oneshot::channel();
+            tokio::time::timeout(
+                QB_REQUEST_QUEUE_TIMEOUT,
+                broker.send(BrokerEnvelope {
+                    request,
+                    context,
+                    reply,
+                    class,
+                    attempt: 0,
+                    _capacity_permit: capacity_permit,
+                }),
+            )
+            .await
+            .context("qB request broker queue timed out")?
+            .context("qB request broker stopped")?;
+            let BrokerResponse { response, release } = response
+                .await
+                .context("qB request broker dropped its response")?
+                .map_err(anyhow::Error::msg)?;
+            return Ok(GatedResponse {
+                response,
+                _lease: ResponseLease::Broker { _release: release },
+            });
+        }
+
+        let permit = QB_REQUEST_GATE
+            .get_or_init(|| Arc::new(Semaphore::new(1)))
+            .clone()
+            .acquire_owned()
+            .await
+            .context("qB request gateway is closed")?;
+        let response = execute_request(request, context).await?;
+        Ok(GatedResponse {
+            response,
+            _lease: ResponseLease::Direct { _permit: permit },
+        })
+    }
+
     pub async fn version(&mut self) -> Result<String> {
         let url = self.url("api/v2/app/version")?;
-        let resp = self.send(self.client.get(url)).await?;
+        let resp = self
+            .send(
+                self.client
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+            .await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+        let body = resp
+            .read_text_limited(SMALL_RESPONSE_LIMIT)
             .await
             .context("read version body")?;
         if !status.is_success() {
@@ -273,14 +662,21 @@ impl QbClient {
 
     pub async fn list_torrents(&mut self) -> Result<Vec<Torrent>> {
         let url = self.url("api/v2/torrents/info")?;
-        let resp = self.send(self.client.get(url)).await?;
+        let resp = self
+            .send(
+                self.client
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+            .await?;
         let status = resp.status();
         let limit = if status.is_success() {
             TORRENT_RESPONSE_LIMIT
         } else {
             SMALL_RESPONSE_LIMIT
         };
-        let body = read_body_limited(resp, limit)
+        let body = resp
+            .read_body_limited(limit)
             .await
             .context("read torrents body")?;
         if !status.is_success() {
@@ -297,7 +693,12 @@ impl QbClient {
     pub async fn sync_maindata(&mut self, rid: u64) -> Result<SyncDelta> {
         let url = self.url("api/v2/sync/maindata")?;
         let resp = self
-            .send(self.client.get(url).query(&[("rid", rid)]))
+            .send(
+                self.client
+                    .get(url)
+                    .query(&[("rid", rid)])
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
             .await?;
         let status = resp.status();
         let limit = if status.is_success() {
@@ -305,7 +706,8 @@ impl QbClient {
         } else {
             SMALL_RESPONSE_LIMIT
         };
-        let body = read_body_limited(resp, limit)
+        let body = resp
+            .read_body_limited(limit)
             .await
             .context("read sync/maindata body")?;
         if !status.is_success() {
@@ -329,7 +731,8 @@ impl QbClient {
         } else {
             SMALL_RESPONSE_LIMIT
         };
-        let body = read_body_limited(resp, limit)
+        let body = resp
+            .read_body_limited(limit)
             .await
             .context("read torrents body")?;
         if !status.is_success() {
@@ -361,7 +764,7 @@ impl QbClient {
             )
             .await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        let body = resp.read_text_limited(SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
             bail!(
                 "torrents/addTags failed: HTTP {status}: {}",
@@ -477,7 +880,7 @@ impl QbClient {
         let url = self.url("api/v2/torrents/add")?;
         let response = self.send(self.client.post(url).multipart(form)).await?;
         let status = response.status();
-        let body = read_text_limited(response, SMALL_RESPONSE_LIMIT).await?;
+        let body = response.read_text_limited(SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
             bail!(
                 "torrents/add file failed: HTTP {status}: {}",
@@ -521,7 +924,7 @@ impl QbClient {
         let url = self.url(path)?;
         let resp = self.send(self.client.post(url).form(form)).await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        let body = resp.read_text_limited(SMALL_RESPONSE_LIMIT).await?;
         Ok((status, self.diagnostic(&body)))
     }
 
@@ -538,7 +941,7 @@ impl QbClient {
             )
             .await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        let body = resp.read_text_limited(SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
             bail!(
                 "torrents/setForceStart failed: HTTP {status}: {}",
@@ -552,9 +955,15 @@ impl QbClient {
     /// can delete the torrent or payload before qb-manager archives it.
     pub async fn share_limit_action_is_stop(&mut self) -> Result<bool> {
         let url = self.url("api/v2/app/preferences")?;
-        let resp = self.send(self.client.get(url)).await?;
+        let resp = self
+            .send(
+                self.client
+                    .get(url)
+                    .timeout(std::time::Duration::from_secs(5)),
+            )
+            .await?;
         let status = resp.status();
-        let body = read_body_limited(resp, SMALL_RESPONSE_LIMIT).await?;
+        let body = resp.read_body_limited(SMALL_RESPONSE_LIMIT).await?;
         if !status.is_success() {
             let body = self.diagnostic(&String::from_utf8_lossy(&body));
             bail!("app/preferences failed: HTTP {status}: {body}");
@@ -590,7 +999,8 @@ impl QbClient {
             )
             .await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+        let body = resp
+            .read_text_limited(SMALL_RESPONSE_LIMIT)
             .await
             .context("read torrents/delete response")?;
         if !status.is_success() {
@@ -616,7 +1026,8 @@ impl QbClient {
         } else {
             SMALL_RESPONSE_LIMIT
         };
-        let body = read_body_limited(resp, limit)
+        let body = resp
+            .read_body_limited(limit)
             .await
             .context("read torrents/files body")?;
         if !status.is_success() {
@@ -676,7 +1087,8 @@ impl QbClient {
             ]))
             .await?;
         let status = resp.status();
-        let body = read_text_limited(resp, SMALL_RESPONSE_LIMIT)
+        let body = resp
+            .read_text_limited(SMALL_RESPONSE_LIMIT)
             .await
             .context("read torrents/filePrio response")?;
         if !status.is_success() {
@@ -855,6 +1267,106 @@ fn normalize_for_compare(path: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_classifies_sync_reads_and_writes_for_priority_and_pacing() {
+        let client = reqwest::Client::new();
+        assert_eq!(
+            classify_request(&client.get("http://127.0.0.1/api/v2/sync/maindata")),
+            RequestClass::Sync
+        );
+        assert_eq!(
+            classify_request(&client.get("http://127.0.0.1/api/v2/torrents/files")),
+            RequestClass::Read
+        );
+        assert_eq!(
+            classify_request(&client.post("http://127.0.0.1/api/v2/torrents/delete")),
+            RequestClass::Write
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_get_retries_a_connection_closed_before_response() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                if attempt == 1 {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nv5.2.3")
+                        .unwrap();
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: /srv/downloads\n  dest_dir: /srv/library\nrules: {{}}\n"
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let mut client = QbClient::new(&config).unwrap();
+        assert_eq!(client.version().await.unwrap(), "v5.2.3");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutation_post_is_never_retried_after_connection_loss() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let captured = requests.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            captured.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        captured.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("mock qB accept failed: {error}"),
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "qbittorrent:\n  endpoint: {endpoint}\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: /srv/downloads\n  dest_dir: /srv/library\nrules: {{}}\nsafety:\n  mode: active\n  required_tags: [qb-manager]\n"
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let mut client = QbClient::new(&config).unwrap();
+        assert!(client
+            .add_tags(&"a".repeat(40), &["qb-manager".to_string()])
+            .await
+            .is_err());
+        server.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn accepts_qbittorrent_four_and_five_archive_states() {

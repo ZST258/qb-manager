@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use tracing::warn;
 
 use crate::code::{extract_normalized_code_with_strip, normalize_code};
 use crate::config::Config;
-use crate::library::{LibraryCatalog, LibraryKind};
+use crate::library::{
+    is_incomplete_archive_name, path_has_incomplete_archive_component, LibraryCatalog, LibraryKind,
+};
 use crate::qb::Torrent;
 use crate::state::StateStore;
 
@@ -19,6 +21,93 @@ pub struct SearchHit {
     pub library_id: Option<String>,
     pub library_kind: Option<String>,
     pub stale: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSource {
+    All,
+    Library,
+    Qb,
+}
+
+impl SearchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Library => "library",
+            Self::Qb => "qb",
+        }
+    }
+
+    pub fn includes_library(self) -> bool {
+        matches!(self, Self::All | Self::Library)
+    }
+
+    pub fn includes_qb(self) -> bool {
+        matches!(self, Self::All | Self::Qb)
+    }
+
+    pub fn from_callback(value: &str) -> Option<Self> {
+        match value {
+            "a" => Some(Self::All),
+            "l" => Some(Self::Library),
+            "q" => Some(Self::Qb),
+            _ => None,
+        }
+    }
+
+    pub fn callback_code(self) -> &'static str {
+        match self {
+            Self::All => "a",
+            Self::Library => "l",
+            Self::Qb => "q",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchRequest {
+    pub source: SearchSource,
+    pub query: String,
+}
+
+/// Parse the arguments following `/find`.
+///
+/// Telegram input is deliberately bounded here rather than in rendering code so an oversized
+/// query can never be copied into a callback session or sent to either search backend.
+pub fn parse_search_request(arguments: &str) -> Result<SearchRequest> {
+    let mut parts = arguments.split_whitespace();
+    let first = parts.next().unwrap_or_default();
+    let (source, query_parts) = if first == "--source" {
+        let value = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("--source requires all, library, or qb"))?;
+        (parse_source(value)?, parts.collect::<Vec<_>>())
+    } else if let Some(value) = first.strip_prefix("--source=") {
+        (parse_source(value)?, parts.collect::<Vec<_>>())
+    } else {
+        let mut query = Vec::new();
+        if !first.is_empty() {
+            query.push(first);
+        }
+        query.extend(parts);
+        (SearchSource::All, query)
+    };
+    let query = query_parts.join(" ");
+    let length = query.chars().count();
+    if !(1..=128).contains(&length) {
+        bail!("find query must contain 1 to 128 characters");
+    }
+    Ok(SearchRequest { source, query })
+}
+
+fn parse_source(value: &str) -> Result<SearchSource> {
+    match value.to_ascii_lowercase().as_str() {
+        "all" => Ok(SearchSource::All),
+        "library" => Ok(SearchSource::Library),
+        "qb" => Ok(SearchSource::Qb),
+        _ => bail!("--source must be all, library, or qb"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +243,7 @@ pub fn search_library(cfg: &Config, query: &str) -> Result<Vec<SearchHit>> {
 
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || is_incomplete_archive_name(&name) {
             continue;
         }
         let code = extract_normalized_code_with_strip(&name, strip);
@@ -201,6 +290,11 @@ pub fn search_cached_libraries(
             .get(&library.id)
             .is_none_or(|status| status.index_state != "fresh" || status.health_state == "offline");
         for entry in state.list_library_index(&library.id)? {
+            if is_incomplete_archive_name(&entry.name)
+                || path_has_incomplete_archive_component(Path::new(&entry.relative_path))
+            {
+                continue;
+            }
             let code = (!entry.normalized_code.is_empty())
                 .then(|| entry.normalized_code.to_ascii_uppercase());
             if !name_matches(&plan, &entry.name, code.as_deref()) {
@@ -296,6 +390,16 @@ pub fn search_qb(cfg: &Config, torrents: &[Torrent], query: &str) -> Vec<SearchH
     hits
 }
 
+/// Search qBittorrent while enforcing the same required-tag boundary as management views.
+pub fn search_managed_qb(cfg: &Config, torrents: &[Torrent], query: &str) -> Vec<SearchHit> {
+    let managed = torrents
+        .iter()
+        .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+        .cloned()
+        .collect::<Vec<_>>();
+    search_qb(cfg, &managed, query)
+}
+
 pub fn format_hit(hit: &SearchHit, quiet: bool) -> String {
     let code = hit.code.as_deref().unwrap_or("-");
     if quiet {
@@ -365,6 +469,9 @@ pub fn search_paths(paths: &[PathBuf], query: &str, strip: &[String]) -> Vec<Sea
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if is_incomplete_archive_name(&name) {
+            continue;
+        }
         let code = extract_normalized_code_with_strip(&name, strip);
         if name_matches(&plan, &name, code.as_deref()) {
             hits.push(SearchHit {
@@ -402,5 +509,93 @@ mod tests {
         let plan = plan_query("ABP-984", &strip);
         assert_eq!(plan.code.as_deref(), Some("ABP-984"));
         assert!(name_matches(&plan, "ABP-984-UC", Some("ABP-984")));
+    }
+
+    #[test]
+    fn parses_bounded_find_sources_and_queries() {
+        assert_eq!(
+            parse_search_request("SSIS-522").unwrap(),
+            SearchRequest {
+                source: SearchSource::All,
+                query: "SSIS-522".to_string()
+            }
+        );
+        assert_eq!(
+            parse_search_request("--source library a title fragment").unwrap(),
+            SearchRequest {
+                source: SearchSource::Library,
+                query: "a title fragment".to_string()
+            }
+        );
+        assert_eq!(
+            parse_search_request("--source=QB abc").unwrap(),
+            SearchRequest {
+                source: SearchSource::Qb,
+                query: "abc".to_string()
+            }
+        );
+        assert!(parse_search_request("").is_err());
+        assert!(parse_search_request("--source remote abc").is_err());
+        assert!(parse_search_request(&"界".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn search_source_callback_codes_round_trip() {
+        for source in [SearchSource::All, SearchSource::Library, SearchSource::Qb] {
+            assert_eq!(
+                SearchSource::from_callback(source.callback_code()),
+                Some(source)
+            );
+        }
+        assert_eq!(SearchSource::from_callback("other"), None);
+    }
+
+    #[test]
+    fn managed_qb_search_never_returns_an_untagged_torrent() {
+        let cfg: Config = serde_yaml::from_str(
+            r#"
+qbittorrent:
+  endpoint: http://127.0.0.1:8080
+  auth:
+    allow_unauthenticated_localhost: true
+paths:
+  download_dir: /srv/downloads
+  dest_dir: /srv/library
+rules: {}
+"#,
+        )
+        .unwrap();
+        let torrents = vec![
+            Torrent {
+                hash: "a".repeat(40),
+                name: "ABC-123 managed".to_string(),
+                tags: "qb-manager, movies".to_string(),
+                ..Torrent::default()
+            },
+            Torrent {
+                hash: "b".repeat(40),
+                name: "ABC-123 private".to_string(),
+                tags: "movies".to_string(),
+                ..Torrent::default()
+            },
+        ];
+        let hits = search_managed_qb(&cfg, &torrents, "ABC-123");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].hash.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn path_search_excludes_unpublished_archive_names() {
+        let paths = vec![
+            PathBuf::from("/media/ABC-123.incomplete"),
+            PathBuf::from("/media/ABC-123.InCoMpLeTe"),
+            PathBuf::from("/media/ABC-123"),
+        ];
+        let hits = search_paths(&paths, "ABC-123", &[]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "ABC-123");
     }
 }

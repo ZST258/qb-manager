@@ -209,7 +209,7 @@ pub async fn reconcile(
                 );
             }
             for hash in candidates {
-                let Some(live) = client.torrent_by_hash(&hash).await? else {
+                let Some(live) = crate::control::submodule_torrent(client, &hash).await? else {
                     continue;
                 };
                 if !live.force_start
@@ -220,14 +220,16 @@ pub async fn reconcile(
                     continue;
                 }
                 match client.set_force_start(&live.hash, false).await {
-                    Ok(()) => match client.torrent_by_hash(&live.hash).await? {
-                        Some(after) if !after.force_start => {
-                            outcome.force_start_cleared += 1;
-                            outcome.snapshot_changed = true;
-                            info!(hash = %live.hash, "cleared Force Start on completed torrent");
+                    Ok(()) => {
+                        match crate::control::next_submodule_torrent(client, &live.hash).await? {
+                            Some(after) if !after.force_start => {
+                                outcome.force_start_cleared += 1;
+                                outcome.snapshot_changed = true;
+                                info!(hash = %live.hash, "cleared Force Start on completed torrent");
+                            }
+                            _ => warn!(hash = %live.hash, "Force Start remained set; will retry"),
                         }
-                        _ => warn!(hash = %live.hash, "Force Start remained set; will retry"),
-                    },
+                    }
                     Err(error) => warn!(
                         hash = %live.hash,
                         error = %format!("{error:#}"),

@@ -8,7 +8,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-pub const CATALOG_VERSION: u32 = 1;
+pub const CATALOG_VERSION: u32 = 2;
 pub const DEFAULT_LOCAL_INDEX_INTERVAL_SECS: u64 = 30 * 60;
 pub const DEFAULT_RCLONE_INDEX_INTERVAL_SECS: u64 = 60 * 60;
 pub const DEFAULT_RCLONE_TRANSFERS: u32 = 1;
@@ -41,10 +41,16 @@ pub struct Library {
 pub enum LibraryBackend {
     Local {
         root: PathBuf,
+        #[serde(default, skip_serializing_if = "path_buf_is_empty")]
+        workspace_root: PathBuf,
     },
     RcloneMount {
         mount_path: PathBuf,
         remote_root: String,
+        #[serde(default, skip_serializing_if = "path_buf_is_empty")]
+        workspace_root: PathBuf,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        remote_workspace_root: String,
         rclone_config: PathBuf,
         rclone_binary: PathBuf,
         #[serde(default = "default_rclone_transfers")]
@@ -61,6 +67,53 @@ pub enum LibraryBackend {
 pub enum LibraryKind {
     Local,
     RcloneMount,
+}
+
+/// Pure, read-only interpretation of qBittorrent's comma-separated media-library tags.
+/// Unknown `qbm-*` values are reported but never become paths or backend arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryTagRoute {
+    /// Distinct catalog library IDs matched by exact, case-sensitive `qbm-<id>` tags.
+    pub matched_library_ids: Vec<String>,
+    /// `qbm-*`-looking tags that did not exactly match a catalog library ID.
+    pub ignored_tags: Vec<String>,
+}
+
+impl LibraryTagRoute {
+    pub fn selected_library_id(&self) -> Option<&str> {
+        (self.matched_library_ids.len() == 1).then(|| self.matched_library_ids[0].as_str())
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.matched_library_ids.len() > 1
+    }
+}
+
+/// Resolve only the optional tag override. Assignment/default routing remains the caller's job.
+/// The output is sorted and de-duplicated so routing and notification signatures are stable even
+/// when qBittorrent changes tag order.
+pub fn library_tag_route(tags: &str, catalog: &LibraryCatalog) -> LibraryTagRoute {
+    let mut route = LibraryTagRoute::default();
+    for raw in tags.split(',') {
+        let tag = raw.trim();
+        if let Some(id) = tag.strip_prefix("qbm-") {
+            if !id.is_empty() && catalog.find(id).is_some() {
+                route.matched_library_ids.push(id.to_string());
+            } else {
+                route.ignored_tags.push(tag.to_string());
+            }
+        } else if tag
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qbm-"))
+        {
+            route.ignored_tags.push(tag.to_string());
+        }
+    }
+    route.matched_library_ids.sort();
+    route.matched_library_ids.dedup();
+    route.ignored_tags.sort();
+    route.ignored_tags.dedup();
+    route
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +134,8 @@ struct RawLocalLibrary {
     index_interval_secs: u64,
     kind: LocalMarker,
     root: PathBuf,
+    #[serde(default)]
+    workspace_root: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +150,10 @@ struct RawRcloneLibrary {
     kind: RcloneMountMarker,
     mount_path: PathBuf,
     remote_root: String,
+    #[serde(default)]
+    workspace_root: PathBuf,
+    #[serde(default)]
+    remote_workspace_root: String,
     rclone_config: PathBuf,
     rclone_binary: PathBuf,
     #[serde(default = "default_rclone_transfers")]
@@ -131,7 +190,10 @@ impl<'de> Deserialize<'de> for Library {
                     enabled: raw.enabled,
                     archive_enabled: raw.archive_enabled,
                     index_interval_secs: raw.index_interval_secs,
-                    backend: LibraryBackend::Local { root: raw.root },
+                    backend: LibraryBackend::Local {
+                        root: raw.root,
+                        workspace_root: raw.workspace_root,
+                    },
                 })
             }
             RawLibrary::RcloneMount(raw) => {
@@ -145,6 +207,8 @@ impl<'de> Deserialize<'de> for Library {
                     backend: LibraryBackend::RcloneMount {
                         mount_path: raw.mount_path,
                         remote_root: raw.remote_root,
+                        workspace_root: raw.workspace_root,
+                        remote_workspace_root: raw.remote_workspace_root,
                         rclone_config: raw.rclone_config,
                         rclone_binary: raw.rclone_binary,
                         transfers: raw.transfers,
@@ -164,6 +228,7 @@ impl LibraryCatalog {
         root: impl Into<PathBuf>,
     ) -> Self {
         let id = id.into();
+        let workspace_id = id.clone();
         Self {
             catalog_version: CATALOG_VERSION,
             revision: 1,
@@ -175,7 +240,14 @@ impl LibraryCatalog {
                 enabled: true,
                 archive_enabled: true,
                 index_interval_secs: DEFAULT_LOCAL_INDEX_INTERVAL_SECS,
-                backend: LibraryBackend::Local { root: root.into() },
+                backend: {
+                    let root = root.into();
+                    let workspace_root = legacy_workspace_root(&root, &workspace_id);
+                    LibraryBackend::Local {
+                        root,
+                        workspace_root,
+                    }
+                },
             }],
         }
     }
@@ -199,6 +271,7 @@ impl LibraryCatalog {
         let download_dir = checked_absolute_path(download_dir, "download_dir")?;
         let mut ids = HashSet::with_capacity(self.libraries.len());
         let mut roots = Vec::with_capacity(self.libraries.len());
+        let mut workspaces = Vec::with_capacity(self.libraries.len());
 
         for library in &self.libraries {
             library.validate()?;
@@ -216,7 +289,49 @@ impl LibraryCatalog {
                     download_dir.display()
                 );
             }
+            if library.archive_enabled {
+                let workspace = checked_absolute_path(
+                    library.workspace_root(),
+                    &format!("library {} workspace_root", library.id),
+                )?;
+                if paths_overlap(&workspace, &download_dir) {
+                    bail!(
+                        "library {} workspace_root {} overlaps download_dir {}",
+                        library.id,
+                        workspace.display(),
+                        download_dir.display()
+                    );
+                }
+                workspaces.push((library.id.as_str(), workspace));
+            }
             roots.push((library.id.as_str(), root));
+        }
+
+        for (workspace_id, workspace) in &workspaces {
+            for (root_id, root) in &roots {
+                if paths_overlap(workspace, root) {
+                    bail!(
+                        "library workspace overlaps a media root: {} ({}) and {} ({})",
+                        workspace_id,
+                        workspace.display(),
+                        root_id,
+                        root.display()
+                    );
+                }
+            }
+        }
+        for (index, (left_id, left_workspace)) in workspaces.iter().enumerate() {
+            for (right_id, right_workspace) in workspaces.iter().skip(index + 1) {
+                if paths_overlap(left_workspace, right_workspace) {
+                    bail!(
+                        "library workspaces overlap: {} ({}) and {} ({})",
+                        left_id,
+                        left_workspace.display(),
+                        right_id,
+                        right_workspace.display()
+                    );
+                }
+            }
         }
 
         for (index, (left_id, left_root)) in roots.iter().enumerate() {
@@ -258,6 +373,10 @@ impl Library {
         self.backend.root()
     }
 
+    pub fn workspace_root(&self) -> &Path {
+        self.backend.workspace_root()
+    }
+
     fn validate(&self) -> Result<()> {
         if !is_lowercase_slug(&self.id) {
             bail!(
@@ -279,12 +398,26 @@ impl Library {
         }
 
         match &self.backend {
-            LibraryBackend::Local { root } => {
+            LibraryBackend::Local {
+                root,
+                workspace_root,
+            } => {
                 checked_absolute_path(root, &format!("library {} root", self.id))?;
+                if self.archive_enabled {
+                    checked_absolute_path(
+                        workspace_root,
+                        &format!("library {} workspace_root", self.id),
+                    )?;
+                    if paths_overlap(root, workspace_root) {
+                        bail!("library {} workspace_root overlaps its media root", self.id);
+                    }
+                }
             }
             LibraryBackend::RcloneMount {
                 mount_path,
                 remote_root,
+                workspace_root,
+                remote_workspace_root,
                 rclone_config,
                 rclone_binary,
                 transfers,
@@ -301,6 +434,26 @@ impl Library {
                     &format!("library {} rclone_binary", self.id),
                 )?;
                 validate_remote_root(remote_root, &self.id)?;
+                if self.archive_enabled {
+                    checked_absolute_path(
+                        workspace_root,
+                        &format!("library {} workspace_root", self.id),
+                    )?;
+                    if paths_overlap(mount_path, workspace_root) {
+                        bail!("library {} workspace_root overlaps its mount_path", self.id);
+                    }
+                    // `remote_workspace_root` belonged to the legacy copy-and-marker publish
+                    // protocol. Keep validating it when present so historical catalogs remain
+                    // safe to load and edit, but new incomplete-rename archives do not require a
+                    // second remote workspace.
+                    if !remote_workspace_root.is_empty() {
+                        validate_remote_workspace_root(
+                            remote_root,
+                            remote_workspace_root,
+                            &self.id,
+                        )?;
+                    }
+                }
                 if *transfers == 0 || *checkers == 0 || *multi_thread_streams == 0 {
                     bail!(
                         "library {} rclone transfers, checkers and multi_thread_streams must be >= 1",
@@ -323,8 +476,16 @@ impl LibraryBackend {
 
     pub fn root(&self) -> &Path {
         match self {
-            Self::Local { root } => root,
+            Self::Local { root, .. } => root,
             Self::RcloneMount { mount_path, .. } => mount_path,
+        }
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        match self {
+            Self::Local { workspace_root, .. } | Self::RcloneMount { workspace_root, .. } => {
+                workspace_root
+            }
         }
     }
 }
@@ -387,6 +548,30 @@ impl CatalogStore {
         FileExt::unlock(&lock).with_context(|| {
             format!(
                 "unlock catalog {} after locked read",
+                self.lock_path.display()
+            )
+        })?;
+        result
+    }
+
+    /// Run a raw catalog migration or other whole-file operation while excluding every normal
+    /// catalog reader/writer. The callback receives the catalog path and must perform all of its
+    /// reads, validation, backup, and atomic replacement before returning.
+    pub fn with_exclusive_lock<T, F>(&self, operation: F) -> Result<T>
+    where
+        F: FnOnce(&Path) -> Result<T>,
+    {
+        let lock = self.open_lock()?;
+        FileExt::lock_exclusive(&lock).with_context(|| {
+            format!(
+                "lock catalog {} for exclusive operation",
+                self.lock_path.display()
+            )
+        })?;
+        let result = operation(&self.path);
+        FileExt::unlock(&lock).with_context(|| {
+            format!(
+                "unlock catalog {} after exclusive operation",
                 self.lock_path.display()
             )
         })?;
@@ -567,6 +752,124 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)
 }
 
+fn path_buf_is_empty(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
+/// Return true for an unpublished archive directory name.
+///
+/// The suffix is protocol-reserved and case-insensitive so a stale cache, a case-insensitive
+/// mount, or a manually-created spelling variant cannot expose a partially uploaded payload.
+pub fn is_incomplete_archive_name(name: &str) -> bool {
+    const SUFFIX: &[u8] = b".incomplete";
+    let bytes = name.as_bytes();
+    bytes.len() >= SUFFIX.len() && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+}
+
+pub fn path_has_incomplete_archive_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(_))
+            && is_incomplete_archive_name(&component.as_os_str().to_string_lossy())
+    })
+}
+
+/// Ensure rclone can persist an OAuth token refresh without weakening credential permissions.
+pub fn require_rclone_config_writable(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect rclone OAuth config {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "rclone OAuth config must be a non-symlink regular file: {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = metadata.permissions().mode() & 0o777;
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid || mode != 0o600 {
+            bail!(
+                "rclone OAuth config {} must be owned by the running qb-manager identity with mode 0600; refreshed Google Drive tokens cannot otherwise be persisted safely",
+                path.display()
+            );
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_metadata = fs::symlink_metadata(parent).with_context(|| {
+            format!("inspect rclone OAuth config directory {}", parent.display())
+        })?;
+        let parent_mode = parent_metadata.permissions().mode() & 0o777;
+        if parent_metadata.file_type().is_symlink()
+            || !parent_metadata.is_dir()
+            || parent_metadata.uid() != uid
+            || parent_mode != 0o700
+        {
+            bail!(
+                "rclone OAuth config directory {} must be a real directory owned by the running qb-manager identity with mode 0700; rclone cannot otherwise atomically persist refreshed tokens; use a dedicated private service-owned directory",
+                parent.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_metadata = fs::symlink_metadata(parent)?;
+        if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+            bail!("rclone OAuth config parent must be a real directory");
+        }
+    }
+    probe_rclone_config_atomic_replace(path)?;
+    Ok(())
+}
+
+fn probe_rclone_config_atomic_replace(path: &Path) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let id = Uuid::new_v4().simple();
+    let created = parent.join(format!(".qb-manager-rclone-write-probe-{id}"));
+    let renamed = parent.join(format!(".qb-manager-rclone-rename-probe-{id}"));
+    let result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&created)
+            .with_context(|| format!("create OAuth persistence probe in {}", parent.display()))?;
+        file.write_all(b"qb-manager rclone OAuth persistence probe\n")?;
+        file.sync_all()?;
+        fs::rename(&created, &renamed).with_context(|| {
+            format!(
+                "atomically rename OAuth persistence probe in {}",
+                parent.display()
+            )
+        })?;
+        fs::remove_file(&renamed)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&created);
+        let _ = fs::remove_file(&renamed);
+    }
+    result.with_context(|| {
+        format!(
+            "rclone OAuth config directory {} cannot perform create+rename; refreshed Google Drive tokens cannot be persisted",
+            parent.display()
+        )
+    })
+}
+
+fn legacy_workspace_root(root: &Path, id: &str) -> PathBuf {
+    root.parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join(".qb-manager-archive")
+        .join(id)
+}
+
 fn validate_remote_root(remote_root: &str, id: &str) -> Result<()> {
     if remote_root.trim() != remote_root || remote_root.is_empty() {
         bail!("library {id} remote_root is required and must not have surrounding whitespace");
@@ -596,6 +899,25 @@ fn validate_remote_root(remote_root: &str, id: &str) -> Result<()> {
         bail!(
             "library {id} remote_root path must be relative and must not contain traversal components"
         );
+    }
+    Ok(())
+}
+
+fn validate_remote_workspace_root(remote_root: &str, workspace: &str, id: &str) -> Result<()> {
+    validate_remote_root(workspace, id).context("invalid remote_workspace_root")?;
+    let (remote_name, remote_path) = remote_root
+        .split_once(':')
+        .context("validated remote_root has no remote separator")?;
+    let (workspace_name, workspace_path) = workspace
+        .split_once(':')
+        .context("validated remote_workspace_root has no remote separator")?;
+    if remote_name != workspace_name {
+        bail!("library {id} remote_workspace_root must use the same rclone remote as remote_root");
+    }
+    let remote_path = Path::new(remote_path);
+    let workspace_path = Path::new(workspace_path);
+    if paths_overlap(remote_path, workspace_path) {
+        bail!("library {id} remote_workspace_root must not overlap remote_root");
     }
     Ok(())
 }
@@ -685,7 +1007,7 @@ mod tests {
     use super::*;
 
     const VALID: &str = r#"
-catalog_version: 1
+catalog_version: 2
 revision: 7
 assignment_epoch: 2
 active_library: local-main
@@ -696,6 +1018,7 @@ libraries:
     archive_enabled: true
     kind: local
     root: /media/local
+    workspace_root: /archive/local-main
   - id: cloud-backup
     name: Cloud Backup
     enabled: true
@@ -703,6 +1026,8 @@ libraries:
     kind: rclone_mount
     mount_path: /media/cloud
     remote_root: "google:media"
+    workspace_root: /archive/cloud-backup
+    remote_workspace_root: "google:qb-manager-archive/cloud-backup"
     rclone_config: /etc/rclone/rclone.conf
     rclone_binary: /usr/bin/rclone
 "#;
@@ -751,7 +1076,7 @@ libraries:
         assert!(serde_yaml::from_str::<LibraryCatalog>(&unknown_entry).is_err());
 
         let mut catalog = valid_catalog();
-        catalog.catalog_version = 2;
+        catalog.catalog_version = 1;
         assert!(catalog.validate(Path::new("/downloads")).is_err());
     }
 
@@ -769,6 +1094,7 @@ libraries:
         let mut catalog = valid_catalog();
         catalog.libraries[1].backend = LibraryBackend::Local {
             root: PathBuf::from("/media/local/nested"),
+            workspace_root: PathBuf::from("/archive/cloud-backup"),
         };
         assert!(catalog.validate(Path::new("/downloads")).is_err());
 
@@ -776,6 +1102,37 @@ libraries:
         assert!(catalog
             .validate(Path::new("/media/local/incoming"))
             .is_err());
+    }
+
+    #[test]
+    fn qbm_tag_route_is_exact_stable_and_reports_invalid_values() {
+        let catalog = valid_catalog();
+        let route = library_tag_route(
+            "managed, qbm-local-main, qbm-local-main, qbm-, qbm-missing, QBM-local-main",
+            &catalog,
+        );
+        assert_eq!(route.selected_library_id(), Some("local-main"));
+        assert_eq!(
+            route.ignored_tags,
+            vec!["QBM-local-main", "qbm-", "qbm-missing"]
+        );
+
+        let reversed =
+            library_tag_route("qbm-cloud-backup,qbm-local-main,qbm-cloud-backup", &catalog);
+        assert!(reversed.is_conflict());
+        assert_eq!(
+            reversed.matched_library_ids,
+            vec!["cloud-backup", "local-main"]
+        );
+    }
+
+    #[test]
+    fn qbm_tag_route_ignores_unrelated_tags_and_matches_disabled_catalog_entries() {
+        let mut catalog = valid_catalog();
+        catalog.libraries[1].enabled = false;
+        let route = library_tag_route("qbm-cloud-backup, qbmish, other", &catalog);
+        assert_eq!(route.selected_library_id(), Some("cloud-backup"));
+        assert!(route.ignored_tags.is_empty());
     }
 
     #[test]
@@ -805,6 +1162,75 @@ libraries:
         };
         *transfers = 0;
         assert!(catalog.validate(Path::new("/downloads")).is_err());
+
+        for unsafe_workspace in ["other:archive/cloud", "google:media/staging"] {
+            let mut catalog = valid_catalog();
+            let LibraryBackend::RcloneMount {
+                remote_workspace_root,
+                ..
+            } = &mut catalog.libraries[1].backend
+            else {
+                panic!("expected rclone backend");
+            };
+            *remote_workspace_root = unsafe_workspace.to_string();
+            assert!(catalog.validate(Path::new("/downloads")).is_err());
+        }
+
+        let mut catalog = valid_catalog();
+        let LibraryBackend::RcloneMount {
+            remote_workspace_root,
+            ..
+        } = &mut catalog.libraries[1].backend
+        else {
+            panic!("expected rclone backend");
+        };
+        remote_workspace_root.clear();
+        catalog.validate(Path::new("/downloads")).unwrap();
+    }
+
+    #[test]
+    fn incomplete_archive_suffix_is_case_insensitive_and_terminal() {
+        assert!(is_incomplete_archive_name("ABC-123.incomplete"));
+        assert!(is_incomplete_archive_name("ABC-123.InCoMpLeTe"));
+        assert!(!is_incomplete_archive_name("ABC-123.incomplete.extra"));
+        assert!(!is_incomplete_archive_name("ABC-123"));
+        assert!(path_has_incomplete_archive_component(Path::new(
+            "ABC-123.Incomplete/video.mp4"
+        )));
+        assert!(!path_has_incomplete_archive_component(Path::new(
+            "ABC-123/video.mp4"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rclone_oauth_config_requires_private_writable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("rclone.conf");
+        fs::write(&config, "[Google]\ntype = drive\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        require_rclone_config_writable(&config).unwrap();
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = require_rclone_config_writable(&config).unwrap_err();
+        assert!(error.to_string().contains("mode 0600"));
+    }
+
+    #[test]
+    fn non_archiving_library_may_omit_both_workspaces() {
+        let yaml = VALID
+            .replace(
+                "    archive_enabled: true\n    kind: rclone_mount\n    mount_path: /media/cloud\n    remote_root: \"google:media\"\n    workspace_root: /archive/cloud-backup\n    remote_workspace_root: \"google:qb-manager-archive/cloud-backup\"",
+                "    archive_enabled: false\n    kind: rclone_mount\n    mount_path: /media/cloud\n    remote_root: \"google:\"",
+            );
+        let catalog: LibraryCatalog = serde_yaml::from_str(&yaml).unwrap();
+        // The active local archive route remains valid while the disabled cloud library mirrors
+        // bigdisk's browse/index-only `Google:` root without either workspace field.
+        catalog.validate(Path::new("/downloads")).unwrap();
+        assert_eq!(catalog.libraries[1].workspace_root(), Path::new(""));
     }
 
     #[test]
@@ -861,6 +1287,44 @@ libraries:
             .update(Path::new("/downloads"), |_catalog| bail!("cancelled"))
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn exclusive_catalog_operation_serializes_normal_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libraries.yaml");
+        fs::write(&path, VALID).unwrap();
+        let store = CatalogStore::new(&path);
+        let holder_store = store.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            holder_store.with_exclusive_lock(|locked_path| {
+                assert!(locked_path.ends_with("libraries.yaml"));
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            writer_store.update(Path::new("/downloads"), |catalog| {
+                catalog.active_library = "cloud-backup".to_string();
+                Ok(())
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !writer.is_finished(),
+            "catalog writer bypassed exclusive lock"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        let updated = writer.join().unwrap().unwrap();
+        assert_eq!(updated.active_library, "cloud-backup");
     }
 
     #[test]

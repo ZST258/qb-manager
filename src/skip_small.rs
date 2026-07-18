@@ -105,7 +105,7 @@ pub async fn skip_small_files_in_active(
         // The daemon snapshot and file list can be stale by the time a write is about to happen.
         // Re-read this exact hash only when there is actual work, and re-apply every safety gate
         // immediately before changing qBittorrent state.
-        let live = match client.torrent_by_hash(&t.hash).await {
+        let live = match crate::control::submodule_torrent(client, &t.hash).await {
             Ok(Some(live)) => live,
             Ok(None) => {
                 warn!(

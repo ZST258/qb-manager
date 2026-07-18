@@ -100,11 +100,8 @@ pub async fn handle(
             .await;
         }
         TgAction::Codec(CodecAction::RequestDelete { hash_short }) => {
-            let hash = find_hash_by_short(codec_state, &hash_short).or(resolve_hash_from_live(
-                client,
-                &hash_short,
-            )
-            .await);
+            let hash = find_hash_by_short(codec_state, &hash_short)
+                .or_else(|| resolve_hash_from_snapshot(&hash_short));
             let Some(hash) = hash else {
                 answer(notifier, &action.id, "Unknown hash", "未知哈希").await;
                 return;
@@ -116,11 +113,8 @@ pub async fn handle(
             request_confirmation(notifier, state, &action, "codec_delete", &hash, subject).await;
         }
         TgAction::Dup(DupAction::RequestDelete { hash_short }) => {
-            let hash = find_dup_hash_by_short(dup_state, &hash_short).or(resolve_hash_from_live(
-                client,
-                &hash_short,
-            )
-            .await);
+            let hash = find_dup_hash_by_short(dup_state, &hash_short)
+                .or_else(|| resolve_hash_from_snapshot(&hash_short));
             let Some(hash) = hash else {
                 answer(notifier, &action.id, "Unknown hash", "未知哈希").await;
                 return;
@@ -133,21 +127,19 @@ pub async fn handle(
                 .await;
         }
         TgAction::Dead(DeadAction::RequestDelete { hash_short }) => {
-            let Some(hash) = resolve_hash_from_live(client, &hash_short).await else {
+            let Some(hash) = resolve_hash_from_snapshot(&hash_short) else {
                 answer(notifier, &action.id, "Unknown hash", "未知哈希").await;
                 return;
             };
-            let subject = client
-                .torrent_by_hash(&hash)
-                .await
+            let subject = crate::control::current_torrents()
                 .ok()
-                .flatten()
+                .and_then(|torrents| torrents.into_iter().find(|torrent| torrent.hash == hash))
                 .map(|torrent| torrent.name)
                 .unwrap_or_default();
             request_confirmation(notifier, state, &action, "dead_delete", &hash, &subject).await;
         }
         TgAction::Dead(DeadAction::Keep { hash_short }) => {
-            let hash = resolve_hash_from_live(client, &hash_short).await;
+            let hash = resolve_hash_from_snapshot(&hash_short);
             if let Some(hash) = &hash {
                 let _ = state.clear_observations(hash);
             }
@@ -394,7 +386,7 @@ async fn delete_torrent_and_files(
             "safety.mode is observe; deletion is blocked".to_string(),
         ));
     }
-    let live = match client.torrent_by_hash(hash).await {
+    let live = match crate::control::submodule_torrent(client, hash).await {
         Ok(Some(torrent)) => torrent,
         Ok(None) => {
             info!(%hash, "delete callback cancelled: torrent is already gone");
@@ -497,15 +489,17 @@ fn authorize_delete_path(
     Ok(requested_delete_files)
 }
 
-async fn resolve_hash_from_live(client: &mut QbClient, short: &str) -> Option<String> {
-    client.list_torrents().await.ok().and_then(|torrents| {
-        let mut matches = torrents
-            .into_iter()
-            .map(|torrent| torrent.hash)
-            .filter(|hash| hash.starts_with(short));
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
-    })
+fn resolve_hash_from_snapshot(short: &str) -> Option<String> {
+    crate::control::current_torrents()
+        .ok()
+        .and_then(|torrents| {
+            let mut matches = torrents
+                .into_iter()
+                .map(|torrent| torrent.hash)
+                .filter(|hash| hash.starts_with(short));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        })
 }
 
 async fn edit_result(

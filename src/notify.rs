@@ -2,13 +2,18 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::codec::short_hash;
 use crate::config::Config;
 use crate::http::{read_body_limited, read_text_limited};
 use crate::state::StateStore;
+use crate::telegram_ui::{self, CardField};
+
+pub use crate::telegram_ui::escape_html;
 
 const TELEGRAM_RESPONSE_LIMIT: usize = 256 * 1024;
 const TELEGRAM_UPDATES_LIMIT: usize = 4 * 1024 * 1024;
@@ -43,7 +48,7 @@ pub struct Notifier {
     bot_username: Arc<OnceLock<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallbackAction {
     pub id: String,
     pub data: String,
@@ -56,12 +61,26 @@ pub struct CallbackAction {
     pub document: Option<TelegramDocument>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramDocument {
     pub file_id: String,
     pub file_name: String,
     pub mime_type: String,
     pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramUpdateEnvelope {
+    pub update_id: i64,
+    pub action: CallbackAction,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelegramWebhookInfo {
+    pub url: String,
+    pub pending_update_count: u64,
+    pub last_error_date: Option<i64>,
+    pub last_error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +192,99 @@ impl Notifier {
 
     fn api_url(&self, method: &str) -> String {
         format!("https://api.telegram.org/bot{}/{}", self.bot_token, method)
+    }
+
+    pub async fn set_webhook(&self, public_url: &str, secret_token: &str) -> Result<()> {
+        let response = self
+            .client
+            .post(self.api_url("setWebhook"))
+            .json(&json!({
+                "url": public_url,
+                "secret_token": secret_token,
+                "allowed_updates": ["callback_query", "message"],
+                "max_connections": 1,
+                "drop_pending_updates": false
+            }))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram setWebhook: {}", error.without_url()))?;
+        self.require_telegram_ok(response, "setWebhook", &[secret_token])
+            .await
+    }
+
+    pub async fn delete_webhook(&self) -> Result<()> {
+        let response = self
+            .client
+            .post(self.api_url("deleteWebhook"))
+            .json(&json!({"drop_pending_updates":false}))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram deleteWebhook: {}", error.without_url()))?;
+        self.require_telegram_ok(response, "deleteWebhook", &[])
+            .await
+    }
+
+    pub async fn webhook_info(&self) -> Result<TelegramWebhookInfo> {
+        let response = self
+            .client
+            .post(self.api_url("getWebhookInfo"))
+            .timeout(TELEGRAM_SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Telegram getWebhookInfo: {}", error.without_url()))?;
+        let status = response.status();
+        let bytes = read_body_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success() {
+            bail!("Telegram getWebhookInfo failed: HTTP {status}");
+        }
+        let value: Value = serde_json::from_slice(&bytes).context("parse getWebhookInfo")?;
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            bail!("Telegram getWebhookInfo was not accepted");
+        }
+        Ok(TelegramWebhookInfo {
+            url: value
+                .pointer("/result/url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            pending_update_count: value
+                .pointer("/result/pending_update_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            last_error_date: value
+                .pointer("/result/last_error_date")
+                .and_then(Value::as_i64),
+            last_error_message: value
+                .pointer("/result/last_error_message")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    async fn require_telegram_ok(
+        &self,
+        response: reqwest::Response,
+        operation: &str,
+        extra_secrets: &[&str],
+    ) -> Result<()> {
+        let status = response.status();
+        let body = read_text_limited(response, TELEGRAM_RESPONSE_LIMIT).await?;
+        if !status.is_success()
+            || serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("ok").and_then(Value::as_bool))
+                != Some(true)
+        {
+            let mut secrets = vec![self.bot_token.as_str()];
+            secrets.extend_from_slice(extra_secrets);
+            bail!(
+                "Telegram {operation} failed: HTTP {status}: {}",
+                crate::security::redact_diagnostic(&body, &secrets)
+            );
+        }
+        Ok(())
     }
 
     pub async fn download_management_document(
@@ -642,6 +754,60 @@ impl Notifier {
         self.send_rendered(&html, None).await;
     }
 
+    /// Send one durable, de-duplicated warning for a qB tag routing anomaly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notify_archive_route_anomaly(
+        &self,
+        hash: &str,
+        name: &str,
+        kind_en: &str,
+        kind_zh: &str,
+        tags: &str,
+        detail_en: &str,
+        detail_zh: &str,
+        blocking: bool,
+    ) -> bool {
+        if !self.enabled || !self.events_archive_error {
+            return false;
+        }
+        let signature = format!("{kind_en}\0{tags}\0{detail_en}\0{blocking}");
+        let event_key = format!(
+            "archive_route:{}:{:x}",
+            hash.to_ascii_lowercase(),
+            Sha256::digest(signature.as_bytes())
+        );
+        let short = short_hash(hash);
+        let bounded_tags = truncate_tg(tags, 500);
+        let kind = self.label(kind_en, kind_zh);
+        let bounded_detail = truncate_tg(self.label(detail_en, detail_zh), 900);
+        let action = if blocking {
+            self.label(
+                "The torrent remains attached. Review its tags and media-library settings.",
+                "任务会保持连接。请检查标签和媒体库设置。",
+            )
+        } else {
+            self.label(
+                "The invalid tag was ignored; normal assignment/default routing continues.",
+                "无效标签已忽略；任务会继续使用单任务指定或默认归档库。",
+            )
+        };
+        let html = self.render_card(
+            "⚠️",
+            "Archive route warning",
+            "归档路由异常",
+            Some(name),
+            &[
+                (self.label("Hash", "哈希"), short.as_str()),
+                (self.label("Issue", "异常"), kind),
+                (self.label("Tag", "标签"), bounded_tags.as_str()),
+            ],
+            Some(&bounded_detail),
+            Some(action),
+        );
+        self.queue_or_send(&event_key, "archive_route_warning", &html, None)
+            .await
+    }
+
     pub async fn notify_archive_success(&self, hash: &str, name: &str, dest: &str) {
         if !self.enabled || !self.events_archive_success {
             return;
@@ -889,33 +1055,20 @@ impl Notifier {
         warning: Option<&str>,
     ) -> String {
         let title = self.label(title_en, title_zh);
-        let mut html = format!(
-            "{icon} <b>{} · {}</b>",
-            escape_html(&truncate_tg(&self.instance_name, 40)),
-            escape_html(title)
-        );
-        if let Some(summary) = summary.filter(|value| !value.is_empty()) {
-            html.push('\n');
-            html.push_str(&escape_html(&truncate_tg(summary, 240)));
-        }
-        for (label, value) in fields {
-            html.push_str(&format!(
-                "\n<b>{}:</b> <code>{}</code>",
-                escape_html(label),
-                escape_html(&truncate_tg(value, 300))
-            ));
-        }
-        if let Some(details) = details.filter(|value| !value.is_empty()) {
-            html.push_str("\n\n<pre>");
-            html.push_str(&escape_html(&truncate_tg(details, 2200)));
-            html.push_str("</pre>");
-        }
-        if let Some(warning) = warning.filter(|value| !value.is_empty()) {
-            html.push_str("\n<i>");
-            html.push_str(&escape_html(&truncate_tg(warning, 300)));
-            html.push_str("</i>");
-        }
-        html
+        let fields = fields
+            .iter()
+            .map(|(label, value)| CardField { label, value })
+            .collect::<Vec<_>>();
+        telegram_ui::render_card(
+            icon,
+            &self.instance_name,
+            title,
+            None,
+            summary,
+            &fields,
+            details,
+            warning,
+        )
     }
 
     async fn send_rendered(&self, html: &str, reply_markup: Option<Value>) -> bool {
@@ -1071,13 +1224,25 @@ impl Notifier {
 
     /// Result-returning polling API used by the daemon so transport failures can be backed off.
     pub async fn try_poll_callbacks(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+        Ok(self
+            .try_poll_update_envelopes(offset)
+            .await?
+            .into_iter()
+            .map(|envelope| envelope.action)
+            .collect())
+    }
+
+    pub async fn try_poll_update_envelopes(
+        &self,
+        offset: &mut i64,
+    ) -> Result<Vec<TelegramUpdateEnvelope>> {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        self.poll_callbacks_inner(offset).await
+        self.poll_updates_inner(offset).await
     }
 
-    async fn poll_callbacks_inner(&self, offset: &mut i64) -> Result<Vec<CallbackAction>> {
+    async fn poll_updates_inner(&self, offset: &mut i64) -> Result<Vec<TelegramUpdateEnvelope>> {
         let url = self.api_url("getUpdates");
         let body = json!({
             "offset": *offset,
@@ -1115,98 +1280,116 @@ impl Notifier {
             if let Some(id) = upd.get("update_id").and_then(|x| x.as_i64()) {
                 *offset = id + 1;
             }
-            let (cq, is_message) = if let Some(value) = upd.get("callback_query") {
-                (value, false)
-            } else if let Some(value) = upd.get("message") {
-                (value, true)
-            } else {
-                continue;
-            };
-            let data = cq
-                .get(if is_message { "text" } else { "data" })
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let id = if is_message {
-                String::new()
-            } else {
-                cq.get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let chat_id = cq
-                .pointer(if is_message {
-                    "/chat/id"
-                } else {
-                    "/message/chat/id"
-                })
-                .and_then(|x| {
-                    x.as_i64()
-                        .map(|n| n.to_string())
-                        .or_else(|| x.as_str().map(|s| s.to_string()))
-                })
-                .unwrap_or_default();
-            let message_id = cq
-                .pointer(if is_message {
-                    "/message_id"
-                } else {
-                    "/message/message_id"
-                })
-                .and_then(|x| x.as_i64());
-            let from_user_id = cq
-                .pointer("/from/id")
-                .and_then(|value| value.as_i64())
-                .unwrap_or_default();
-            let from_username = cq
-                .pointer("/from/username")
+            if let Some(envelope) = self.parse_update(upd)? {
+                out.push(envelope);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse and authorize one Telegram update identically for polling and webhook transports.
+    pub fn parse_update(&self, update: &Value) -> Result<Option<TelegramUpdateEnvelope>> {
+        let update_id = update
+            .get("update_id")
+            .and_then(Value::as_i64)
+            .context("Telegram update is missing update_id")?;
+        if update_id < 0 {
+            bail!("Telegram update_id cannot be negative");
+        }
+        let (cq, is_message) = if let Some(value) = update.get("callback_query") {
+            (value, false)
+        } else if let Some(value) = update.get("message") {
+            (value, true)
+        } else {
+            return Ok(None);
+        };
+        let data = cq
+            .get(if is_message { "text" } else { "data" })
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = if is_message {
+            String::new()
+        } else {
+            cq.get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_string();
-            let chat_type = cq
-                .pointer(if is_message {
-                    "/chat/type"
-                } else {
-                    "/message/chat/type"
-                })
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let is_group = matches!(chat_type, "group" | "supergroup");
-            let document = if is_message {
-                cq.get("document").and_then(|value| {
-                    Some(TelegramDocument {
-                        file_id: value.get("file_id")?.as_str()?.to_string(),
-                        file_name: value
-                            .get("file_name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        mime_type: value
-                            .get("mime_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        file_size: value
-                            .get("file_size")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(u64::MAX),
-                    })
-                })
+                .to_string()
+        };
+        let chat_id = cq
+            .pointer(if is_message {
+                "/chat/id"
             } else {
-                None
-            };
-            if !self.management_enabled && chat_id != self.chat_id {
-                warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
-                continue;
-            }
-            if !self.management_enabled
-                && !self.allowed_user_ids.is_empty()
-                && !self.allowed_user_ids.contains(&from_user_id)
-            {
-                warn!(from_user_id, "ignore callback from unauthorized user");
-                continue;
-            }
-            out.push(CallbackAction {
+                "/message/chat/id"
+            })
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .map(|number| number.to_string())
+                    .or_else(|| value.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let message_id = cq
+            .pointer(if is_message {
+                "/message_id"
+            } else {
+                "/message/message_id"
+            })
+            .and_then(Value::as_i64);
+        let from_user_id = cq
+            .pointer("/from/id")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        let from_username = cq
+            .pointer("/from/username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let chat_type = cq
+            .pointer(if is_message {
+                "/chat/type"
+            } else {
+                "/message/chat/type"
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_group = matches!(chat_type, "group" | "supergroup");
+        let document = is_message
+            .then(|| cq.get("document"))
+            .flatten()
+            .and_then(|value| {
+                Some(TelegramDocument {
+                    file_id: value.get("file_id")?.as_str()?.to_string(),
+                    file_name: value
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    mime_type: value
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    file_size: value
+                        .get("file_size")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX),
+                })
+            });
+        if !self.management_enabled && chat_id != self.chat_id {
+            warn!(%chat_id, expected = %self.chat_id, "ignore callback from other chat");
+            return Ok(None);
+        }
+        if !self.management_enabled
+            && !self.allowed_user_ids.is_empty()
+            && !self.allowed_user_ids.contains(&from_user_id)
+        {
+            warn!(from_user_id, "ignore callback from unauthorized user");
+            return Ok(None);
+        }
+        Ok(Some(TelegramUpdateEnvelope {
+            update_id,
+            action: CallbackAction {
                 id,
                 data,
                 message_id,
@@ -1216,9 +1399,8 @@ impl Notifier {
                 is_group,
                 is_message,
                 document,
-            });
-        }
-        Ok(out)
+            },
+        }))
     }
 
     pub async fn answer_callback(&self, callback_id: &str, text: Option<&str>) -> Result<()> {
@@ -1522,140 +1704,5 @@ fn truncate_tg(s: &str, max: usize) -> String {
     out
 }
 
-pub fn escape_html(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn notifier(language: &str) -> Notifier {
-        Notifier {
-            enabled: true,
-            client: Client::new(),
-            bot_token: "test-token".to_string(),
-            chat_id: "123".to_string(),
-            instance_name: "storage-node <primary>".to_string(),
-            language: language.to_string(),
-            allowed_user_ids: vec![42],
-            message_thread_id: Some(9),
-            notify_startup_enabled: false,
-            events_dead: true,
-            events_archive_error: true,
-            events_poll_error: true,
-            events_archive_success: true,
-            events_codec_incompatible: true,
-            events_duplicate: true,
-            events_library_health: true,
-            batch_dead: true,
-            poll_error_threshold: 3,
-            poll_fail_streak: 0,
-            dry_run: false,
-            state: None,
-            management_enabled: false,
-            admin_user_id: 123,
-            bot_username: Arc::new(OnceLock::new()),
-        }
-    }
-
-    #[test]
-    fn escapes_untrusted_telegram_html() {
-        assert_eq!(
-            escape_html("A&B <video> \"name\""),
-            "A&amp;B &lt;video&gt; &quot;name&quot;"
-        );
-    }
-
-    #[test]
-    fn truncates_unicode_on_character_boundaries() {
-        let value = "种子".repeat(100);
-        let truncated = truncate_tg(&value, 20);
-        assert!(truncated.is_char_boundary(truncated.len()));
-        assert!(truncated.contains("truncated"));
-    }
-
-    #[test]
-    fn renders_escaped_html_card_with_clear_hierarchy() {
-        let notifier = notifier("en");
-        let html = notifier.render_card(
-            "⚠️",
-            "Archive failed",
-            "归档失败",
-            Some("movie <unsafe>"),
-            &[("Hash", "a&b")],
-            Some("disk <I/O> error"),
-            Some("Source retained"),
-        );
-        assert!(html.starts_with("⚠️ <b>storage-node &lt;primary&gt; · Archive failed</b>"));
-        assert!(html.contains("movie &lt;unsafe&gt;"));
-        assert!(html.contains("<b>Hash:</b> <code>a&amp;b</code>"));
-        assert!(html.contains("<pre>disk &lt;I/O&gt; error</pre>"));
-        assert!(html.ends_with("<i>Source retained</i>"));
-        assert!(!html.contains("<unsafe>"));
-    }
-
-    #[test]
-    fn telegram_payload_explicitly_uses_html_and_thread() {
-        let notifier = notifier("zh-cn");
-        let body = notifier
-            .send_message_body("✅ <b>服务已就绪</b>", Some(json!({"inline_keyboard": []})));
-        assert_eq!(body["parse_mode"], "HTML");
-        assert_eq!(body["message_thread_id"], 9);
-        assert_eq!(body["disable_web_page_preview"], true);
-        assert_eq!(body["text"], "✅ <b>服务已就绪</b>");
-        assert!(body.get("reply_markup").is_some());
-    }
-
-    #[tokio::test]
-    async fn library_waiting_is_deduplicated_for_one_health_episode() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(StateStore::open(&dir.path().join("state.db")).unwrap());
-        let mut notifier = notifier("zh-cn");
-        notifier.state = Some(Arc::clone(&state));
-
-        for detail in ["mount offline", "mount still offline"] {
-            notifier
-                .notify_library_waiting(
-                    "cloud-main",
-                    "Cloud <Main>",
-                    "rclone_mount",
-                    detail,
-                    "12345",
-                )
-                .await;
-        }
-
-        let pending = state.pending_notifications(10).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].event_key, "library_waiting:cloud-main:12345");
-        assert_eq!(pending[0].kind, "library_waiting");
-        let html = pending[0].payload["html"].as_str().unwrap();
-        assert!(html.contains("Cloud &lt;Main&gt;"));
-        assert!(!html.contains("Cloud <Main>"));
-    }
-
-    #[test]
-    fn parses_two_step_callback_actions() {
-        assert!(matches!(
-            Notifier::parse_tg_action("confirm:abc"),
-            Some(TgAction::Confirm { action_id }) if action_id == "abc"
-        ));
-        assert!(matches!(
-            Notifier::parse_tg_action("deadask:123456789abc"),
-            Some(TgAction::Dead(DeadAction::RequestDelete { hash_short }))
-                if hash_short == "123456789abc"
-        ));
-        assert!(Notifier::parse_tg_action("delete-now").is_none());
-    }
-}
+include!("notify_tests.rs");
