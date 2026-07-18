@@ -21,7 +21,11 @@ Draw.io 可直接打开该源文件；两个页面都是使用内置形状与 He
 outbox 保存在 SQLite WAL 中。所有归档变换都在外部本地 workspace 中进行；本地库只接收
 一次最终文件系统发布，云库则通过 rclone CLI 而非 FUSE 发布。
 
-qB 快照通常每 15 秒刷新一次，完整维护通常每五分钟执行一次。完成钩子可唤醒轻量处理，
+唯一 daemon broker 只以 `sync/maindata?rid=0` 初始化 qB 状态，随后在固定的一秒节拍上应用增量
+diff 并发布不可变共享快照。CLI、Telegram、归档和自动化读取只消费该快照，不能唤醒 broker，
+也不能自行发起实时列表请求。`maindata` 不包含的数据、认证和写操作统一进入同一 broker 的
+有界、限流、串行输出队列；可安全重放的读取错误进入冷却区，冷却完成后优先于普通等待项，
+而结果不确定的写操作绝不自动重放。完整维护通常每五分钟执行一次。完成钩子可唤醒轻量处理，
 但它只是分析提示，不是归档授权。主循环只校验候选并持久化入队，单归档 worker 在共享磁盘
 permit 下负责 detach 到 cleanup。Telegram polling 或私有 webhook receiver 只负责规范化并持久化
 update，单 executor 消费该队列，outbox 另为独立任务；归档 IO 不会阻塞 update 接收。
@@ -32,8 +36,8 @@ update，单 executor 消费该队列，outbox 另为独立任务；归档 IO �
 | --- | --- |
 | `config` | 严格的带版本 schema、凭据文件、Docker 路径映射和安全门禁 |
 | `library` | 已校验 catalog、加锁原子更新和本地/rclone 后端定义 |
-| `qb` | qBittorrent Web API v2，以及 qB 4.x/5.x 兼容 |
-| `snapshot` | 以全有或全无方式应用 qB 增量同步差异 |
+| `qb` | 唯一、有界且限流的 qB 请求 broker，以及 Web API 4.x/5.x 兼容 |
+| `snapshot` | 以全有或全无方式应用并以不可变形式发布 qB 增量同步差异 |
 | `automation` | 失败关闭的新任务标签与按完整哈希复核的强制启动归一化 |
 | `runtime_settings` | 类型化热更新白名单、加锁原子覆盖与脱敏查询 |
 | `hooks` | 原子 inbox 监听、校验、SQLite 导入、重试和隔离 |
@@ -105,8 +109,8 @@ planned → detaching → detached → optimized → committed → cleaning → 
    hash，并保留媒体 basename；媒体库已有内容不会被重命名。
 2. 预检前校验并冻结实时源身份、外部 workspace/root 身份、管理标签、停止做种状态和
    源路径。预检可创建并移除精确 workspace probe，但不创建 job payload，也不探测媒体库根。再在最后安全点
-   重复实时 GET。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；只有后续
-   精确查询证明哈希消失后才记录 `detached`。
+   复核当前新鲜 broker 快照。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；
+   只有下一次自然增量 generation 证明哈希消失后才记录 `detached`。
 3. 把未变更的冻结源复制到 `<workspace_root>/<job-id>/payload`，验证完整布局。只从该副本
    删除清单中低于 `rules.min_file_size_mb` 的文件，移除空目录，再只在其中执行条件式
    Faststart，验证并记录 `optimized`。
@@ -126,18 +130,18 @@ planned → detaching → detached → optimized → committed → cleaning → 
 额外音视频轨、封面和附件都可能被丢弃。单文件失败时保留原文件；除非
 `fail_archive_on_error` 为真，否则任务继续归档。
 
-### qB 实时检查与恢复
+### broker 快照检查与恢复
 
-正常首次处理会在 detach 认领前立即执行最后一次实时 GET。delete 返回 2xx 并不能证明任务
-已消失；必须立即精确 GET 且没有匹配哈希，才能进入 `detached` 或创建外部 job workspace。
+正常首次处理会在 detach 认领前读取最后一次新鲜快照。delete 返回 2xx 并不能证明任务
+已消失；必须由下一次自然 broker generation 证明没有匹配哈希，才能进入 `detached` 或创建外部 job workspace。
 哈希仍存在、查询错误或超时都会让 job 保持 `detaching`，保留源并且不触碰媒体库根。恢复使用相同的失败关闭
 规则：
 
-- 中断于 `detaching` 的任务会查询 qB：哈希仍存在则退回 `planned`，不存在才进入
+- 中断于 `detaching` 的任务会读取新鲜快照：哈希仍存在则退回 `planned`，不存在才进入
   `detached`。仅处于 `planned` 且 qB 条目缺失的任务绝不会被推断为已经脱离。
 - 被恢复流程选中的持久化 `detached` job 必须先证明准确哈希不存在，才能恢复优化；
-  `optimized`、`committed` 和 `cleaning` 边界也必须在提交或源清理前通过成功的实时 GET 证明
-  哈希不存在。哈希存在或查询失败都会阻止下一阶段。
+  `optimized`、`committed` 和 `cleaning` 边界也必须在提交或源清理前通过新鲜快照证明
+  哈希不存在。哈希存在或快照陈旧/错误都会阻止下一阶段。
 - 如果同一哈希被重新加入，系统会保留当前仍属于该 job 的载荷与证据。恢复的 `cleaning`
   job 无法证明哈希不存在时，会先退回 `committed` 再重试。
 
@@ -189,7 +193,7 @@ Unix 上的源/根身份包含 device、inode、纳秒 mtime/ctime、mode、路�
 
 [可编辑 Draw.io 源文件](diagrams/low-io-serialization.drawio)
 
-主维护循环刷新权威快照、校验候选、捕获 manifest，并提交 planned SQLite job。后台单归档
+一秒 broker 流独立刷新权威快照；主维护循环校验候选、捕获 manifest，并提交 planned SQLite job。后台单归档
 worker 按 durable job 处理；系统刻意不建立 torrent worker 池。`LIMIT 1` 与
 `disk_io_concurrency=1` 保证任一时刻只有一个归档占用 HDD 重型通道。
 
@@ -201,7 +205,7 @@ rclone 事务内，媒体库的 `transfers`、`checkers` 和 `multi_thread_strea
 快照刷新、过滤后的 Hook 导入、死种检查、Telegram update 接收/执行和 outbox 仍继续。
 停机时先停止 receiver，worker 在 durable phase 边界退出。
 
-其它低 IO 边界包括：带全量刷新回退的 qB 增量同步、SQLite 每批 128 个 code 的定向媒体库
+其它低 IO 边界包括：不在线回退全量列表的严格 qB 增量同步、SQLite 每批 128 个 code 的定向媒体库
 查询、每轮一次状态文件保存、只保留 64 条诊断的后台 codec probe、磁盘/探测信号量、
 ffprobe/remux 截止时间、有界 rclone stdout/stderr 捕获，
 以及使用 1 MiB 缓冲和 `fsync` 的冻结源到外部 workspace 复制。

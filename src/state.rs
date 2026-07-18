@@ -107,6 +107,40 @@ impl InstanceLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// System-wide daemon lock, independent of the configured SQLite path. The systemd unit owns
+    /// this private runtime directory, so an alternate config cannot create a second broker and
+    /// unlink the live control socket.
+    pub fn acquire_global_daemon() -> Result<Self> {
+        let path = PathBuf::from("/run/qb-manager/instance.lock");
+        let parent = path.parent().expect("global daemon lock has a parent");
+        if !parent.is_dir() {
+            bail!(
+                "global daemon runtime directory does not exist: {}; start qb-manager through its systemd unit",
+                parent.display()
+            );
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("open global daemon lock {}", path.display()))?;
+        if !file.metadata()?.is_file() {
+            bail!(
+                "global daemon lock is not a regular file: {}",
+                path.display()
+            );
+        }
+        file.try_lock_exclusive()
+            .with_context(|| format!("another qb-manager daemon holds {}", path.display()))?;
+        set_private_permissions(&path)?;
+        Ok(Self { _file: file, path })
+    }
 }
 
 #[derive(Debug)]

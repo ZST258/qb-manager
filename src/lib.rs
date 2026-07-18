@@ -6,6 +6,7 @@ pub mod code;
 pub mod codec;
 pub mod command;
 pub mod config;
+pub mod control;
 pub mod dead;
 pub mod deployment_gate;
 pub mod dup;

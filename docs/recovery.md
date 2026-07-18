@@ -122,11 +122,12 @@ precheck, produce an empty workspace payload, and strand the job. Let every
 such job reach `optimized`, or cancel a cancellable phase and take permanent manual ownership,
 before changing these settings.
 
-The initial path performs its last live GET before claiming `detaching`; after qB returns 2xx for
-delete, an exact query must prove the hash absent before the job becomes `detached`. A still-present
-hash, query error, or timeout leaves it `detaching` and preserves every source file. `detached` and
-later stages again prove the exact hash absent before their next guarded mutation, commit, or cleanup.
-A re-added hash—or a qB query error that cannot prove absence—stops progress and preserves the
+The initial path reads its last fresh broker snapshot before claiming `detaching`; after qB returns
+2xx for delete, the next natural incremental generation must prove the hash absent before the job
+becomes `detached`. A still-present hash, stale/error snapshot, or timeout leaves it `detaching` and
+preserves every source file. `detached` and later stages again prove the exact hash absent from a
+fresh snapshot before their next guarded mutation, commit, or cleanup. A re-added hash—or a broker
+snapshot error that cannot prove absence—stops progress and preserves the
 current job-owned payload/evidence at its durable phase. A blocked `cleaning` job returns to
 `committed` before retry. Resolve qB availability or ownership of the live task first; never bypass
 this gate by editing SQLite or deleting markers. A merely `planned` job whose qB entry is missing is

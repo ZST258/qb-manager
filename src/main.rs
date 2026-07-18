@@ -38,7 +38,6 @@ use qb_manager::library::{
 };
 use qb_manager::notify::{CallbackAction, Notifier};
 use qb_manager::qb::{is_archive_state, is_download_complete, is_eligible, QbClient};
-use qb_manager::search::{format_hit, search_cached_libraries, search_library, search_qb};
 use qb_manager::skip_small::{skip_small_files_in_active, SkipSmallState};
 use qb_manager::status_tui::{
     ActivityState, ArchiveActivityView, ArchivePipelineView, ConnectionView, HealthState,
@@ -1150,16 +1149,28 @@ async fn run() -> Result<()> {
     }
 }
 
+async fn daemon_torrents() -> Result<Vec<qb_manager::qb::Torrent>> {
+    let response = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Torrents,
+    )
+    .await
+    .context("query qb-manager daemon torrent snapshot")?;
+    response
+        .torrents
+        .map(Arc::unwrap_or_clone)
+        .context("daemon torrent response omitted snapshot")
+}
+
 async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()> {
     use qb_manager::torrent_control::{managed_torrents, resolve_managed};
-    let mut client = QbClient::new(cfg)?;
     match command {
         TorrentCliCommand::List {
             state: wanted,
             query,
             json,
         } => {
-            let mut torrents = managed_torrents(cfg, client.list_torrents().await?);
+            let mut torrents = managed_torrents(cfg, daemon_torrents().await?);
             if let Some(wanted) = wanted {
                 torrents.retain(|torrent| torrent.state.eq_ignore_ascii_case(&wanted));
             }
@@ -1192,7 +1203,7 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
             }
         }
         TorrentCliCommand::Show { torrent, json } => {
-            let listed = client.list_torrents().await?;
+            let listed = daemon_torrents().await?;
             let torrent = resolve_managed(cfg, &listed, &torrent)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&torrent)?);
@@ -1212,6 +1223,7 @@ async fn run_torrent_cli(cfg: &Config, command: TorrentCliCommand) -> Result<()>
         }
         mutation => {
             cfg.require_mutation("CLI torrent mutation")?;
+            let mut client = QbClient::new(cfg)?;
             let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)
                 .context(
                     "torrent mutation refused while another qb-manager instance is running; stop only qb-manager before retrying",
@@ -1479,8 +1491,7 @@ async fn run_check_target(
         return run_check_format(cfg, None, Some(path), None, notify).await;
     }
 
-    let mut client = QbClient::new(cfg)?;
-    let torrents = client.list_torrents().await?;
+    let torrents = daemon_torrents().await?;
     let mut matching = torrents
         .iter()
         .filter(|t| t.hash.eq_ignore_ascii_case(target) || t.hash.starts_with(target));
@@ -1615,9 +1626,24 @@ fn run_init(output: &Path, catalog_output: Option<&Path>, language: UiLanguage) 
 /// Build a plan without creating state, importing hooks, probing media, sending Telegram, or
 /// calling a mutating qBittorrent endpoint.
 async fn run_once_dry(cfg: &Config) -> Result<()> {
-    let mut client = QbClient::new(cfg)?;
-    let version = client.version().await?;
-    let torrents = client.list_torrents().await?;
+    let daemon_status = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Status,
+    )
+    .await
+    .ok()
+    .and_then(|response| response.status);
+    let (version, torrents) = if let Some(status) = daemon_status {
+        (
+            status.version.unwrap_or_else(|| "unknown".to_string()),
+            daemon_torrents().await?,
+        )
+    } else {
+        // Pre-installation dry runs have no broker. Once the daemon is online this branch is never
+        // used, so an interactive CLI cannot add an independent qB read stream.
+        let mut client = QbClient::new(cfg)?;
+        (client.version().await?, client.list_torrents().await?)
+    };
     let catalog = load_library_catalog_read_only(cfg)?;
     let read_only_state = if cfg.runtime.state_db.is_file() {
         Some(qb_manager::state::StateStore::open_read_only(
@@ -1802,6 +1828,7 @@ async fn run_once(cfg: &Config) -> Result<()> {
         &mut skip_state,
         &mut secs_since_dup_scan,
         &mut snapshot,
+        None,
         &mut automation_state,
         &automation_state_path,
         &state,
@@ -1853,6 +1880,7 @@ fn recover_runtime_state(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TorrentLifecycle {
     Downloading,
@@ -1860,6 +1888,7 @@ enum TorrentLifecycle {
     ArchiveReady,
 }
 
+#[cfg(test)]
 fn torrent_lifecycle(progress: f64, amount_left: i64, state: &str) -> TorrentLifecycle {
     if progress < 1.0 || amount_left > 0 {
         TorrentLifecycle::Downloading
@@ -1973,39 +2002,26 @@ fn disconnected_status_view(cfg: &Config, detail: String) -> StatusViewModel {
 async fn run_status_once(cfg: &Config, json: bool, color: ColorPolicy) -> Result<()> {
     let deployment_gate =
         qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())?;
-    let mut client = QbClient::new(cfg)?;
-    let version = client.version().await?;
-    let torrents = client.list_torrents().await?;
-    let managed = torrents
-        .iter()
-        .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
-        .count();
-    let download_speed: i64 = torrents.iter().map(|torrent| torrent.dlspeed.max(0)).sum();
-    let upload_speed: i64 = torrents.iter().map(|torrent| torrent.upspeed.max(0)).sum();
-    let completed = torrents
-        .iter()
-        .filter(|torrent| is_download_complete(torrent))
-        .count();
-    let force_started = torrents
-        .iter()
-        .filter(|torrent| torrent.force_start)
-        .count();
-    let errors = torrents
-        .iter()
-        .filter(|torrent| torrent.state.contains("error") || torrent.state.contains("missing"))
-        .count();
-    let (downloading, seeding, archive_ready) = torrents.iter().fold(
-        (0_usize, 0_usize, 0_usize),
-        |(downloading, seeding, archive_ready), torrent| match torrent_lifecycle(
-            torrent.progress,
-            torrent.amount_left,
-            &torrent.state,
-        ) {
-            TorrentLifecycle::Downloading => (downloading + 1, seeding, archive_ready),
-            TorrentLifecycle::Seeding => (downloading, seeding + 1, archive_ready),
-            TorrentLifecycle::ArchiveReady => (downloading, seeding, archive_ready + 1),
-        },
-    );
+    let response = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Status,
+    )
+    .await
+    .context("query qb-manager daemon status snapshot")?;
+    let qb = response
+        .status
+        .context("daemon status response omitted qB snapshot")?;
+    let version = qb.version.as_deref().unwrap_or("unknown");
+    let total = qb.total;
+    let managed = qb.managed;
+    let download_speed = qb.download_speed_bytes_sec;
+    let upload_speed = qb.upload_speed_bytes_sec;
+    let completed = qb.completed;
+    let force_started = qb.force_started;
+    let errors = qb.errors;
+    let downloading = qb.downloading;
+    let seeding = qb.seeding;
+    let archive_ready = qb.archive_ready;
     let state_initialized = cfg.runtime.state_db.is_file();
     let state = if state_initialized {
         Some(qb_manager::state::StateStore::open_read_only(
@@ -2250,9 +2266,14 @@ async fn run_status_once(cfg: &Config, json: bool, color: ColorPolicy) -> Result
                 "mode": if cfg.is_observe() { "observe" } else { "active" },
                 "deployment_ingress_gated": deployment_gate.is_active(),
                 "deployment_ingress_gate": deployment_gate.status(),
-                "qbittorrent": { "version": version, "connected": true },
+                "qbittorrent": {
+                    "version": version,
+                    "connected": qb.connected,
+                    "broker_queue_depth": qb.broker_queue_depth,
+                    "broker_inflight": qb.broker_inflight
+                },
                 "torrents": {
-                    "total": torrents.len(),
+                    "total": total,
                     "managed": managed,
                     "downloading": downloading,
                     "seeding": seeding,
@@ -2336,14 +2357,19 @@ async fn run_status_once(cfg: &Config, json: bool, color: ColorPolicy) -> Result
         println!();
         status_heading("QBITTORRENT", terminal_style);
         println!("  Version        {version}");
-        println!("  Tasks          {managed} managed / {} total  ·  {completed} complete  ·  {errors} error", torrents.len());
+        println!("  Tasks          {managed} managed / {total} total  ·  {completed} complete  ·  {errors} error");
         println!("  Lifecycle      {downloading} downloading  ·  {seeding} seeding  ·  {archive_ready} archive ready");
         println!(
             "  Transfer       ↓ {}/s  ·  ↑ {}/s",
-            human_bytes(download_speed.max(0) as u64),
-            human_bytes(upload_speed.max(0) as u64)
+            human_bytes(download_speed),
+            human_bytes(upload_speed)
         );
         println!("  Force Start    {force_started}");
+        println!(
+            "  Broker         queue={}  ·  {}",
+            qb.broker_queue_depth,
+            if qb.broker_inflight { "active" } else { "idle" }
+        );
         println!();
         status_heading("JOBS", terminal_style);
         println!("  Hooks          {hooks}");
@@ -2515,46 +2541,17 @@ async fn collect_status_view(cfg: &Config) -> Result<StatusViewModel> {
 
     let deployment_gate =
         qb_manager::deployment_gate::DeploymentIngressGate::load(cfg.is_observe())?;
-
-    let qb_snapshot = async {
-        let mut client = QbClient::new(cfg)?;
-        let version = client.version().await?;
-        let torrents = client.list_torrents().await?;
-        Ok::<_, anyhow::Error>((version, torrents))
-    }
-    .await;
-    let (version, torrents, qb_error) = match qb_snapshot {
-        Ok((version, torrents)) => (Some(version), torrents, None),
-        Err(error) => (None, Vec::new(), Some(status_error_detail(cfg, &error))),
-    };
-    let managed = torrents
-        .iter()
-        .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
-        .count();
-    let download_speed = torrents
-        .iter()
-        .map(|torrent| torrent.dlspeed.max(0) as u64)
-        .sum();
-    let upload_speed = torrents
-        .iter()
-        .map(|torrent| torrent.upspeed.max(0) as u64)
-        .sum();
-    let errors = torrents
-        .iter()
-        .filter(|torrent| torrent.state.contains("error") || torrent.state.contains("missing"))
-        .count();
-    let (downloading, seeding, archive_ready) = torrents.iter().fold(
-        (0_usize, 0_usize, 0_usize),
-        |(downloading, seeding, archive_ready), torrent| match torrent_lifecycle(
-            torrent.progress,
-            torrent.amount_left,
-            &torrent.state,
-        ) {
-            TorrentLifecycle::Downloading => (downloading + 1, seeding, archive_ready),
-            TorrentLifecycle::Seeding => (downloading, seeding + 1, archive_ready),
-            TorrentLifecycle::ArchiveReady => (downloading, seeding, archive_ready + 1),
-        },
-    );
+    let response = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Status,
+    )
+    .await
+    .context("query qb-manager daemon status snapshot")?;
+    let qb = response
+        .status
+        .context("daemon status response omitted qB snapshot")?;
+    let version = qb.version.clone();
+    let qb_error = qb.detail.clone();
 
     let state_initialized = cfg.runtime.state_db.is_file();
     let state = state_initialized
@@ -2980,19 +2977,19 @@ async fn collect_status_view(cfg: &Config) -> Result<StatusViewModel> {
         .to_string(),
         generated_at: now_unix().to_string(),
         qbittorrent: ConnectionView {
-            connected: qb_error.is_none(),
+            connected: qb.connected,
             version,
             detail: qb_error.clone(),
         },
         torrents: TorrentSummaryView {
-            total: torrents.len(),
-            managed,
-            downloading,
-            seeding,
-            archive_ready,
-            errors,
-            download_speed_bytes_sec: download_speed,
-            upload_speed_bytes_sec: upload_speed,
+            total: qb.total,
+            managed: qb.managed,
+            downloading: qb.downloading,
+            seeding: qb.seeding,
+            archive_ready: qb.archive_ready,
+            errors: qb.errors,
+            download_speed_bytes_sec: qb.download_speed_bytes_sec,
+            upload_speed_bytes_sec: qb.upload_speed_bytes_sec,
         },
         jobs: JobSummaryView {
             hooks: hooks as usize,
@@ -3080,7 +3077,34 @@ async fn check_binary(bin: &str) -> Result<()> {
 async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
     let mut checks = Vec::new();
     let mut client = QbClient::new(cfg)?;
-    match client.version().await {
+    let daemon_qb = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Status,
+    )
+    .await
+    .ok()
+    .and_then(|response| response.status);
+    let qb_check = if let Some(status) = &daemon_qb {
+        if status.connected {
+            Ok(status
+                .version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()))
+        } else {
+            Err(anyhow::anyhow!(
+                "{}",
+                status
+                    .detail
+                    .as_deref()
+                    .unwrap_or("daemon snapshot is stale")
+            ))
+        }
+    } else {
+        // Doctor remains useful before first installation. This is an explicit offline diagnostic
+        // exception; when the daemon exists it always consumes the broker status above.
+        client.version().await
+    };
+    match qb_check {
         Ok(version) => doctor_check(
             &mut checks,
             DoctorLevel::Pass,
@@ -3099,7 +3123,21 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
         }
     }
     if cfg.safety.clear_force_start_on_download_complete {
-        match client.share_limit_action_is_stop().await {
+        let share_limit_action = if daemon_qb.is_some() {
+            qb_manager::control::request(
+                Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+                &qb_manager::control::ControlRequest::ShareLimitActionIsStop,
+            )
+            .await
+            .and_then(|response| {
+                response
+                    .share_limit_action_is_stop
+                    .context("daemon response omitted qB share-limit action")
+            })
+        } else {
+            client.share_limit_action_is_stop().await
+        };
+        match share_limit_action {
             Ok(true) => doctor_check(
                 &mut checks,
                 DoctorLevel::Pass,
@@ -3370,11 +3408,18 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
         }
     }
 
-    if let Ok(torrents) = client.list_torrents().await {
-        let managed = torrents
-            .iter()
-            .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
-            .count();
+    let managed_scope = if let Some(status) = daemon_qb {
+        Some((status.managed, status.total))
+    } else {
+        client.list_torrents().await.ok().map(|torrents| {
+            let managed = torrents
+                .iter()
+                .filter(|torrent| cfg.tags_are_managed(&torrent.tags))
+                .count();
+            (managed, torrents.len())
+        })
+    };
+    if let Some((managed, total)) = managed_scope {
         doctor_check(
             &mut checks,
             if managed == 0 {
@@ -3383,10 +3428,7 @@ async fn run_doctor(cfg: &Config, json: bool) -> Result<()> {
                 DoctorLevel::Pass
             },
             "managed_scope",
-            format!(
-                "{managed}/{} torrents have all required tags",
-                torrents.len()
-            ),
+            format!("{managed}/{total} torrents have all required tags",),
             (managed == 0).then_some("tag intended torrents with every safety.required_tags value"),
         );
     }
@@ -4522,8 +4564,7 @@ async fn assign_torrents(
     library_id: &str,
     selectors: &[String],
 ) -> Result<()> {
-    let mut client = QbClient::new(cfg)?;
-    let torrents = client.list_torrents().await?;
+    let torrents = daemon_torrents().await?;
     let selected = resolve_live_torrent_selectors(&torrents, selectors)?;
     let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
     store.with_locked_catalog(&cfg.paths.download_dir, |catalog| {
@@ -4569,8 +4610,7 @@ async fn assign_torrents(
 async fn unassign_torrents(cfg: &Config, selectors: &[String]) -> Result<()> {
     let state = qb_manager::state::StateStore::open(&cfg.runtime.state_db)?;
     let assignments = state.list_torrent_library_assignments()?;
-    let mut client = QbClient::new(cfg)?;
-    let live = client.list_torrents().await?;
+    let live = daemon_torrents().await?;
     let mut candidate_hashes = live
         .iter()
         .map(|torrent| torrent.hash.to_ascii_lowercase())
@@ -5185,7 +5225,7 @@ fn cli_field(value: &str) -> String {
 
 /// Exit: 0 = hits, 1 = no match, 2 = error (via Result)
 async fn run_grep(
-    cfg: &Config,
+    _cfg: &Config,
     query: &str,
     lib_only: bool,
     qb_only: bool,
@@ -5198,24 +5238,23 @@ async fn run_grep(
         bail!("--lib-only and --qb-only are mutually exclusive");
     }
 
-    let mut hits = Vec::new();
-    if !qb_only {
-        if cfg.uses_library_catalog() {
-            let catalog = load_library_catalog(cfg)?;
-            if !cfg.runtime.state_db.is_file() {
-                bail!("library index is not initialized; run `qb lib refresh` before searching");
-            }
-            let state = qb_manager::state::StateStore::open_read_only(&cfg.runtime.state_db)?;
-            hits.extend(search_cached_libraries(cfg, &catalog, &state, query)?);
-        } else {
-            hits.extend(search_library(cfg, query)?);
-        }
-    }
-    if !lib_only {
-        let mut client = QbClient::new(cfg)?;
-        let torrents = client.list_torrents().await?;
-        hits.extend(search_qb(cfg, &torrents, query));
-    }
+    let source = if lib_only {
+        "library"
+    } else if qb_only {
+        "qb"
+    } else {
+        "all"
+    };
+    let response = qb_manager::control::request(
+        Path::new(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+        &qb_manager::control::ControlRequest::Find {
+            query: query.to_string(),
+            source: source.to_string(),
+        },
+    )
+    .await
+    .context("query qb-manager daemon search index")?;
+    let hits = response.hits.unwrap_or_default();
 
     if hits.is_empty() {
         if !quiet {
@@ -5231,7 +5270,19 @@ async fn run_grep(
 
     if quiet {
         for hit in &hits {
-            println!("{}", cli_field(&format_hit(hit, true)));
+            let rendered = if hit.source == "library" {
+                hit.path.clone().unwrap_or_else(|| hit.name.clone())
+            } else {
+                format!(
+                    "{} {}",
+                    hit.hash
+                        .as_deref()
+                        .map(qb_manager::qb::short_hash)
+                        .unwrap_or("-"),
+                    hit.name
+                )
+            };
+            println!("{}", cli_field(&rendered));
         }
     } else {
         print_cli_heading("SEARCH RESULTS");
@@ -5461,6 +5512,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         );
     }
 
+    let _global_instance_lock = qb_manager::state::InstanceLock::acquire_global_daemon()?;
     let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
     let state = Arc::new(qb_manager::state::StateStore::open(&cfg.runtime.state_db)?);
     recover_runtime_state(&state, ingress_policy.stateful_maintenance)?;
@@ -5493,6 +5545,37 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
         .context("install signal handler")?;
     }
 
+    let qb_request_broker_task =
+        qb_manager::qb::install_request_broker(running.clone(), &cfg.qbittorrent.broker)?;
+
+    let control_model = qb_manager::control::QbReadModel::default();
+    qb_manager::control::install_global_read_model(control_model.clone())?;
+    let control_broker_task = {
+        let config = runtime_cfg.clone();
+        let model = control_model.clone();
+        let running = running.clone();
+        tokio::spawn(async move {
+            qb_manager::control::run_snapshot_broker(config, model, running).await;
+        })
+    };
+    let control_server_task = {
+        let config = runtime_cfg.clone();
+        let model = control_model.clone();
+        let running = running.clone();
+        tokio::spawn(async move {
+            if let Err(error) = qb_manager::control::serve(
+                PathBuf::from(qb_manager::control::DEFAULT_CONTROL_SOCKET),
+                config,
+                model,
+                running,
+            )
+            .await
+            {
+                error!(error = %format!("{error:#}"), "control server stopped");
+            }
+        })
+    };
+
     let qb_http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
@@ -5506,14 +5589,17 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     let mut notifier = Notifier::with_client_and_state(&cfg, telegram_http, state.clone());
 
     let mut client = QbClient::with_client(&cfg, qb_http.clone())?;
-    let connected = match client.version().await {
-        Ok(version) => {
-            info!(%version, "connected to qBittorrent");
-            true
+    let initial_torrents = match control_model.wait_until_ready().await {
+        Ok(torrents) => {
+            info!(
+                count = torrents.len(),
+                "connected to daemon qBittorrent snapshot broker"
+            );
+            Some(torrents)
         }
         Err(error) => {
-            warn!(error = %error, "failed to query app/version; runtime will retry");
-            false
+            warn!(error = %error, "initial daemon qB snapshot is unavailable; runtime will retry");
+            None
         }
     };
     if notifier.is_enabled() && ingress_policy.notification_delivery {
@@ -5530,20 +5616,9 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     let skip_state_path = cfg.runtime.job_dir.join("skip-small-state.json");
     let mut skip_small_state = SkipSmallState::load(&skip_state_path);
     let mut secs_since_dup_scan: u64 = cfg.dup_check.new_torrent_scan_secs; // scan on first loop
-    let mut snapshot = if connected {
-        match qb_manager::snapshot::TorrentSnapshot::initialize(&mut client).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                warn!(
-                    error = %format!("{error:#}"),
-                    "initial torrent snapshot is not authoritative; mutation planning remains disabled"
-                );
-                qb_manager::snapshot::TorrentSnapshot::default()
-            }
-        }
-    } else {
-        qb_manager::snapshot::TorrentSnapshot::default()
-    };
+    let mut snapshot = initial_torrents
+        .map(qb_manager::snapshot::TorrentSnapshot::from_torrents)
+        .unwrap_or_default();
     let automation_state_path = cfg.runtime.job_dir.join("torrent-automation-state.json");
     let mut automation_state = match qb_manager::automation::TorrentAutomationState::load(
         &automation_state_path,
@@ -6137,10 +6212,9 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                             && candidate.safety.auto_tag_new_torrents;
                         let transition = async {
                             if enabling_auto_tag {
-                                let fresh = qb_manager::snapshot::TorrentSnapshot::initialize(
-                                    &mut client,
-                                )
-                                .await?;
+                                let fresh = qb_manager::snapshot::TorrentSnapshot::from_torrents(
+                                    control_model.torrents()?,
+                                );
                                 automation_state.prepare_enabled_baseline(
                                     &fresh.to_vec(),
                                     &automation_state_path,
@@ -6205,6 +6279,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             &mut skip_small_state,
             &mut secs_since_dup_scan,
             &mut snapshot,
+            Some(&control_model),
             &mut automation_state,
             &automation_state_path,
             &state,
@@ -6266,6 +6341,9 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     if let Some(task) = callback_task {
         let _ = task.await;
     }
+    let _ = control_broker_task.await;
+    let _ = qb_request_broker_task.await;
+    let _ = control_server_task.await;
     let _ = archive_worker.await;
     if let Some(task) = outbox_task {
         task.abort();
@@ -6286,11 +6364,11 @@ async fn run_check_format(
         bail!("codec_check.enabled is false");
     }
 
-    let mut client = QbClient::new(cfg)?;
     let (hash_s, name_s, host_path) = if let Some(h) = hash {
-        let t = client
-            .torrent_by_hash(&h)
+        let t = daemon_torrents()
             .await?
+            .into_iter()
+            .find(|torrent| torrent.hash.eq_ignore_ascii_case(&h))
             .with_context(|| format!("torrent not found: {h}"))?;
         let host = cfg.map_to_host(std::path::Path::new(&t.content_path));
         (t.hash, t.name, host)
@@ -6422,7 +6500,7 @@ async fn process_codec_hash(
     hash: &str,
     force_notify: bool,
 ) -> Result<bool> {
-    let t = match client.torrent_by_hash(hash).await? {
+    let t = match qb_manager::control::submodule_torrent(client, hash).await? {
         Some(t) => t,
         None => {
             warn!(%hash, "codec queue: torrent not found");
@@ -6520,12 +6598,12 @@ async fn run_check_dup(
         bail!("dup_check.enabled is false");
     }
 
-    let mut client = QbClient::new(cfg)?;
-    let torrents = client.list_torrents().await?;
+    let torrents = daemon_torrents().await?;
     let (hash_s, name_s, content_path) = if let Some(h) = hash {
-        let t = client
-            .torrent_by_hash(&h)
-            .await?
+        let t = torrents
+            .iter()
+            .find(|torrent| torrent.hash.eq_ignore_ascii_case(&h))
+            .cloned()
             .with_context(|| format!("torrent not found: {h}"))?;
         let host = cfg.map_to_host(std::path::Path::new(&t.content_path));
         (t.hash, t.name, host.to_string_lossy().into_owned())
@@ -6673,7 +6751,7 @@ async fn process_dup_hash(
         .cloned()
     {
         Some(t) => Some(t),
-        None => client.torrent_by_hash(hash).await?,
+        None => qb_manager::control::submodule_torrent(client, hash).await?,
     };
     let Some(t) = t else {
         warn!(%hash, "dup: torrent not found");
@@ -6943,6 +7021,7 @@ async fn poll_once(
     skip_small_state: &mut SkipSmallState,
     secs_since_dup_scan: &mut u64,
     snapshot: &mut qb_manager::snapshot::TorrentSnapshot,
+    read_model: Option<&qb_manager::control::QbReadModel>,
     automation_state: &mut qb_manager::automation::TorrentAutomationState,
     automation_state_path: &Path,
     state: &qb_manager::state::StateStore,
@@ -6953,7 +7032,11 @@ async fn poll_once(
     stateful_maintenance_allowed: bool,
     maintenance: bool,
 ) -> Result<()> {
-    snapshot.refresh(client).await?;
+    if let Some(read_model) = read_model {
+        *snapshot = qb_manager::snapshot::TorrentSnapshot::from_torrents(read_model.torrents()?);
+    } else {
+        snapshot.refresh(client).await?;
+    }
     if !stateful_maintenance_allowed {
         if maintenance {
             info!(
@@ -6972,7 +7055,13 @@ async fn poll_once(
     .await?;
     if automation.snapshot_changed {
         // qB tag/force mutations must be visible before finished-hook and archive gates run.
-        snapshot.refresh(client).await?;
+        if let Some(read_model) = read_model {
+            *snapshot = qb_manager::snapshot::TorrentSnapshot::from_torrents(
+                read_model.next_torrents().await?,
+            );
+        } else {
+            snapshot.refresh(client).await?;
+        }
     }
     if automation.tagged > 0 || automation.force_start_cleared > 0 {
         info!(
@@ -7776,7 +7865,7 @@ async fn poll_once(
             // reached. Refresh and re-authorize every safety boundary immediately before the
             // audit/delete pair; a removed tag, recovered torrent, changed reason, or unsafe path
             // cancels the episode instead of deleting from stale state.
-            let live = match client.torrent_by_hash(&t.hash).await {
+            let live = match qb_manager::control::submodule_torrent(client, &t.hash).await {
                 Ok(Some(live)) => live,
                 Ok(None) => {
                     state.clear_observations(&t.hash)?;
@@ -7961,7 +8050,7 @@ mod cli_tests {
     }
 
     #[tokio::test]
-    async fn interactive_status_keeps_local_state_when_qb_is_offline() {
+    async fn interactive_status_fails_fast_when_daemon_control_socket_is_offline() {
         let root = tempfile::tempdir().unwrap();
         let downloads = root.path().join("downloads");
         let media = root.path().join("media");
@@ -8010,15 +8099,8 @@ mod cli_tests {
         .unwrap();
         let config = Config::load(&config_path).unwrap();
 
-        let view = collect_status_view(&config).await.unwrap();
-
-        assert!(!view.qbittorrent.connected);
-        assert!(view.stale);
-        assert_eq!(view.libraries.len(), 1);
-        assert!(view
-            .issues
-            .iter()
-            .any(|issue| issue.source == "qbittorrent"));
+        let error = collect_status_view(&config).await.unwrap_err();
+        assert!(format!("{error:#}").contains("control socket"));
     }
 
     fn spawn_read_only_qb_server() -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
@@ -8566,6 +8648,7 @@ mod cli_tests {
             &mut skip_state,
             &mut secs_since_dup_scan,
             &mut snapshot,
+            None,
             &mut automation_state,
             &automation_path,
             &state,

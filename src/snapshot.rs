@@ -19,6 +19,17 @@ pub struct TorrentSnapshot {
 }
 
 impl TorrentSnapshot {
+    pub fn from_torrents(torrents: Vec<Torrent>) -> Self {
+        Self {
+            rid: 0,
+            by_hash: torrents
+                .into_iter()
+                .map(|torrent| (torrent.hash.to_ascii_lowercase(), torrent))
+                .collect(),
+            authority: SnapshotAuthority::Authoritative,
+        }
+    }
+
     pub async fn initialize(client: &mut QbClient) -> Result<Self> {
         match client.sync_maindata(0).await {
             Ok(delta) if delta.full_update => {
@@ -37,6 +48,18 @@ impl TorrentSnapshot {
         }
     }
 
+    /// Initialize the daemon broker exclusively from qBittorrent's synchronization feed.
+    /// Unlike one-shot compatibility paths, this never falls back to `torrents/info`.
+    pub async fn initialize_incremental(client: &mut QbClient) -> Result<Self> {
+        let delta = client.sync_maindata(0).await?;
+        if !delta.full_update {
+            bail!("sync/maindata with rid=0 did not return an authoritative full update");
+        }
+        let mut snapshot = Self::default();
+        snapshot.apply(delta)?;
+        Ok(snapshot)
+    }
+
     pub async fn refresh(&mut self, client: &mut QbClient) -> Result<()> {
         if !self.is_authoritative() {
             *self = Self::initialize(client).await?;
@@ -52,6 +75,17 @@ impl TorrentSnapshot {
                 Ok(())
             }
         }
+    }
+
+    /// Refresh from qB's incremental feed without falling back to a full torrent listing.
+    /// Interactive/read-model callers use this to avoid turning one transient sync failure into
+    /// an expensive full-list request storm. The snapshot is unchanged when the request fails.
+    pub async fn refresh_incremental(&mut self, client: &mut QbClient) -> Result<()> {
+        if !self.is_authoritative() {
+            bail!("incremental qBittorrent sync requires an authoritative snapshot");
+        }
+        let delta = client.sync_maindata(self.rid).await?;
+        self.apply(delta)
     }
 
     fn apply(&mut self, delta: SyncDelta) -> Result<()> {

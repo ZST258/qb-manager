@@ -5,6 +5,28 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0-rc.3] - 2026-07-18
+
+### Changed
+
+- Archive, automation, live status, CLI search, and Telegram read paths consume one daemon-owned
+  qBittorrent snapshot. The broker initializes only with `sync/maindata?rid=0`, advances on one
+  fixed one-second incremental stream, and cannot be refreshed on demand by child modules.
+- Idempotent qBittorrent reads retry short transport interruptions before a durable archive retry
+  is scheduled; mutation requests remain single-shot.
+- The private control socket shares immutable torrent vectors, bounds bulk response concurrency and
+  I/O time, and moves blocking catalog/SQLite search work off the async reactor.
+- All supplemental qB reads, authentication, and mutations now pass through one bounded broker.
+  Configurable global/write pacing limits output frequency; safe read failures cool before
+  returning ahead of ordinary queued work, while ambiguous mutations remain single-shot.
+- Unix SIGTERM/SIGHUP now use the same phase-boundary shutdown path as SIGINT, so systemd stop does
+  not bypass durable archive-worker shutdown.
+
+### Fixed
+
+- High-frequency `qb status` and concurrent `qb find` calls no longer amplify qBittorrent WebAPI
+  connection pressure or cause otherwise-ready archive jobs to rotate through exponential backoff.
+
 ## [2.0.0-rc.2] - 2026-07-18
 
 ### Changed

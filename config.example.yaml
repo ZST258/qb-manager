@@ -15,6 +15,14 @@ qbittorrent:
     # qBittorrent 4.x alternative:
     # username: "admin"
     # password_file: "/run/credentials/qb-password"
+  broker:
+    # Total queued qB operations, including retry-cooldown events.
+    queue_capacity: 32
+    # Global output pacing plus a stricter write-only interval.
+    request_min_interval_ms: 25
+    write_min_interval_ms: 250
+    # Safe read failures cool here, then return ahead of ordinary waiting work.
+    retry_cooldown_ms: 1000
 
 paths:
   download_dir: "/srv/qbittorrent/downloads"

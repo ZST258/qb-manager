@@ -1159,7 +1159,7 @@ fn localized_safety_error(zh: bool, error: &anyhow::Error) -> String {
 
 async fn prepare_proposal_payload(
     cfg: &Config,
-    client: &mut QbClient,
+    _client: &mut QbClient,
     state: &StateStore,
     action: &str,
     mut payload: Value,
@@ -1171,7 +1171,7 @@ async fn prepare_proposal_payload(
         .get("selector")
         .and_then(Value::as_str)
         .context("missing torrent selector")?;
-    let listed = client.list_torrents().await?;
+    let listed = crate::control::current_torrents()?;
     let torrent = resolve_managed(cfg, &listed, selector)?;
     if let Some(job) = state.archive_job(&torrent.hash)? {
         if !matches!(job.state.as_str(), "completed" | "cancelled") {
@@ -1759,8 +1759,7 @@ async fn execute_payload(
         return Ok(());
     }
     if let Some(expected_hash) = payload.get("expected_hash").and_then(Value::as_str) {
-        let live = client
-            .torrent_by_hash(expected_hash)
+        let live = crate::control::submodule_torrent(client, expected_hash)
             .await?
             .context("proposal target disappeared before approval")?;
         let expected_added_on = payload
@@ -2050,7 +2049,7 @@ async fn send_library_missing(
 #[allow(clippy::too_many_arguments)]
 async fn send_find(
     cfg: &Config,
-    client: &mut QbClient,
+    _client: &mut QbClient,
     notifier: &Notifier,
     state: &StateStore,
     chat_id: i64,
@@ -2075,7 +2074,7 @@ async fn send_find(
         }
     }
     if request.source.includes_qb() {
-        let torrents = client.list_torrents().await?;
+        let torrents = crate::control::current_torrents()?;
         hits.extend(search_managed_qb(cfg, &torrents, &request.query));
     }
     let total = hits.len();
@@ -2632,14 +2631,14 @@ async fn send_menu(
 
 async fn send_status(
     cfg: &Config,
-    client: &mut QbClient,
+    _client: &mut QbClient,
     notifier: &Notifier,
     state: &StateStore,
     chat_id: i64,
     message_id: Option<i64>,
     role: TorrentRole,
 ) -> Result<()> {
-    let torrents = managed_torrents(cfg, client.list_torrents().await?);
+    let torrents = managed_torrents(cfg, crate::control::current_torrents()?);
     let downloading = torrents
         .iter()
         .filter(|torrent| torrent.progress < 1.0)
@@ -2716,14 +2715,14 @@ async fn send_status(
 
 async fn send_list(
     cfg: &Config,
-    client: &mut QbClient,
+    _client: &mut QbClient,
     notifier: &Notifier,
     chat_id: i64,
     message_id: Option<i64>,
     page: usize,
 ) -> Result<()> {
     const PAGE_SIZE: usize = 6;
-    let mut torrents = managed_torrents(cfg, client.list_torrents().await?);
+    let mut torrents = managed_torrents(cfg, crate::control::current_torrents()?);
     torrents.sort_by(|left, right| {
         torrent_sort_rank(left)
             .cmp(&torrent_sort_rank(right))
@@ -2795,14 +2794,14 @@ async fn send_list(
 
 async fn send_detail(
     cfg: &Config,
-    client: &mut QbClient,
+    _client: &mut QbClient,
     notifier: &Notifier,
     chat_id: i64,
     message_id: Option<i64>,
     selector: &str,
     role: TorrentRole,
 ) -> Result<()> {
-    let torrents = client.list_torrents().await?;
+    let torrents = crate::control::current_torrents()?;
     let torrent = resolve_managed(cfg, &torrents, selector)?;
     let short = crate::qb::short_hash(&torrent.hash);
     let zh = is_zh(cfg);

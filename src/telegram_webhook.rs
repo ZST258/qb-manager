@@ -16,12 +16,14 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tower::limit::ConcurrencyLimitLayer;
 
 use crate::notify::{CallbackAction, Notifier, TelegramUpdateEnvelope};
 use crate::state::{StateStore, TelegramUpdateInput};
 
 pub const WEBHOOK_BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub const WEBHOOK_SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
+const WEBHOOK_CONCURRENCY_LIMIT: usize = 32;
 
 #[derive(Clone)]
 struct WebhookState {
@@ -51,6 +53,9 @@ pub fn router(
         .route(path, post(receive_update))
         .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(WEBHOOK_BODY_LIMIT))
+        // Applied outermost, before body extraction, so parallel large requests cannot multiply
+        // the body limit into unbounded resident memory or SQLite writer contention.
+        .layer(ConcurrencyLimitLayer::new(WEBHOOK_CONCURRENCY_LIMIT))
         .with_state(state))
 }
 

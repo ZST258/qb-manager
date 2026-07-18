@@ -74,22 +74,26 @@ pub async fn execute(
     command: TorrentCommand,
 ) -> Result<TorrentCommandOutcome> {
     cfg.require_mutation("torrent control operation")?;
-    let listed = client.list_torrents().await?;
+    let listed = if crate::control::global_read_model_is_installed() {
+        crate::control::current_torrents()?
+    } else {
+        // Offline administrative commands have no daemon snapshot. The instance lock held by
+        // their caller guarantees that this cannot compete with the daemon's read broker.
+        client.list_torrents().await?
+    };
     let initial = if command == TorrentCommand::Manage {
         if !matches!(selector.len(), 40 | 64)
             || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             bail!("manage requires one full 40- or 64-character hash");
         }
-        client
-            .torrent_by_hash(selector)
+        crate::control::submodule_torrent(client, selector)
             .await?
             .context("torrent not found")?
     } else {
         resolve_managed(cfg, &listed, selector)?
     };
-    let live = client
-        .torrent_by_hash(&initial.hash)
+    let live = crate::control::submodule_torrent(client, &initial.hash)
         .await?
         .context("torrent disappeared before operation")?;
     if live.added_on != initial.added_on {
@@ -143,7 +147,7 @@ pub async fn execute(
             client
                 .delete_torrent(&live.hash, delete_files, false)
                 .await?;
-            match client.torrent_by_hash(&live.hash).await {
+            match crate::control::next_submodule_torrent(client, &live.hash).await {
                 Ok(None) => {}
                 Ok(Some(_)) => {
                     bail!("qBittorrent accepted delete but still reports the exact torrent hash")
@@ -192,7 +196,7 @@ pub async fn execute(
             "unmanage"
         }
     };
-    let after = client.torrent_by_hash(&live.hash).await?;
+    let after = crate::control::next_submodule_torrent(client, &live.hash).await?;
     if command == TorrentCommand::Unmanage {
         if after
             .as_ref()

@@ -509,12 +509,14 @@ async fn detach_planned_job(
     route_source: &str,
     mut job: ArchiveJobRecord,
 ) -> Result<ArchiveJobRecord> {
-    let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
-        format!(
-            "planned torrent {} is absent from qBittorrent; refusing to infer detach",
-            job.hash
-        )
-    })?;
+    let live = crate::control::submodule_torrent(client, &job.hash)
+        .await?
+        .with_context(|| {
+            format!(
+                "planned torrent {} is absent from qBittorrent; refusing to infer detach",
+                job.hash
+            )
+        })?;
     validate_live_torrent_before_detach(cfg, &live, &job)?;
     if job.library_id != target.id
         || job.catalog_digest != catalog_digest
@@ -588,7 +590,7 @@ async fn detach_planned_job(
         None,
         None,
     );
-    match client.torrent_by_hash(&job.hash).await {
+    match crate::control::next_submodule_torrent(client, &job.hash).await {
         Ok(None) => {}
         Ok(Some(_)) => {
             bail!(
@@ -636,12 +638,14 @@ async fn revalidate_live_torrent_before_detach(
     client: &mut QbClient,
     job: &ArchiveJobRecord,
 ) -> Result<()> {
-    let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
-        format!(
-            "torrent {} disappeared before the detach safety check",
-            job.hash
-        )
-    })?;
+    let live = crate::control::submodule_torrent(client, &job.hash)
+        .await?
+        .with_context(|| {
+            format!(
+                "torrent {} disappeared before the detach safety check",
+                job.hash
+            )
+        })?;
     validate_live_torrent_before_detach(cfg, &live, job)
 }
 
@@ -891,7 +895,10 @@ async fn recover_detaching_job(
     job: &ArchiveJobRecord,
 ) -> Result<ArchiveJobState> {
     require_archive_destination_reservation(state, job)?;
-    let next = if client.torrent_by_hash(&job.hash).await?.is_some() {
+    let next = if crate::control::submodule_torrent(client, &job.hash)
+        .await?
+        .is_some()
+    {
         ArchiveJobState::Planned
     } else {
         ArchiveJobState::Detached
@@ -1460,8 +1467,7 @@ async fn require_qb_hash_absent(
     job: &ArchiveJobRecord,
     boundary: &str,
 ) -> Result<()> {
-    if client
-        .torrent_by_hash(&job.hash)
+    if crate::control::submodule_torrent(client, &job.hash)
         .await
         .with_context(|| format!("query qBittorrent {boundary}"))?
         .is_some()
@@ -1654,12 +1660,14 @@ pub async fn process_next_archive_job(
             .unwrap_or_else(|| job.hash.clone());
         match ArchiveJobState::parse(&job.state)? {
             ArchiveJobState::Planned => {
-                let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
-                    format!(
-                        "planned torrent {} is absent; worker refuses to infer detach",
-                        job.hash
-                    )
-                })?;
+                let live = crate::control::submodule_torrent(&mut client, &job.hash)
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "planned torrent {} is absent; worker refuses to infer detach",
+                            job.hash
+                        )
+                    })?;
                 if job.library_kind == "rclone_mount"
                     && publish_protocol == ArchivePublishProtocol::CopyMarkerV1
                 {

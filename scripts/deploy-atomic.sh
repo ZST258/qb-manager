@@ -825,7 +825,9 @@ runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" jobs list -
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" doctor
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" lib check
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" run --once --dry-run
-STATUS=$(runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" status --json)
+# RC.3 status is daemon-backed. Before the candidate daemon starts, use the installed release for
+# the quiescence/gate read; candidate schema and qB access were already verified above.
+STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
 printf '%s\n' "$STATUS" | grep -Eq '"mode"[[:space:]]*:[[:space:]]*"observe"' ||
   die "staged binary does not see observe mode"
 printf '%s\n' "$STATUS" | grep -Eq '"quiescent"[[:space:]]*:[[:space:]]*true' ||
@@ -836,7 +838,7 @@ printf '%s\n' "$STATUS" | grep -Eq '"quiescent"[[:space:]]*:[[:space:]]*true' ||
 # The marker lives in persistent root-owned /etc/qb-manager so the service cannot remove it and a
 # host reboot during the validation window remains fail-closed.
 install_deployment_gate
-STATUS=$(runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" status --json)
+STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
 printf '%s\n' "$STATUS" | grep -Eq '"deployment_ingress_gated"[[:space:]]*:[[:space:]]*true' ||
   die "staged binary does not recognize the deployment ingress gate"
 printf '%s\n' "$STATUS" | grep -F '"release":' | grep -F "$VERSION" >/dev/null ||
@@ -874,6 +876,17 @@ START_NRESTARTS=$(systemctl show "$SERVICE" -p NRestarts --value)
 case "$START_NRESTARTS" in
   *[!0-9]*|'') die "cannot read $SERVICE restart count" ;;
 esac
+control_ready=false
+control_attempt=0
+while [ "$control_attempt" -lt 15 ]; do
+  if runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" status --json >/dev/null 2>&1; then
+    control_ready=true
+    break
+  fi
+  sleep 1
+  control_attempt=$((control_attempt + 1))
+done
+[ "$control_ready" = true ] || die "candidate daemon control socket did not become ready"
 runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" doctor
 runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" lib check
 runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" run --once --dry-run

@@ -59,6 +59,49 @@ pub struct QbittorrentConfig {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// Central daemon request scheduling. Defaults apply to existing configurations unchanged.
+    #[serde(default)]
+    pub broker: QbBrokerConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QbBrokerConfig {
+    #[serde(default = "default_qb_broker_queue_capacity")]
+    pub queue_capacity: usize,
+    #[serde(default = "default_qb_request_min_interval_ms")]
+    pub request_min_interval_ms: u64,
+    #[serde(default = "default_qb_write_min_interval_ms")]
+    pub write_min_interval_ms: u64,
+    #[serde(default = "default_qb_retry_cooldown_ms")]
+    pub retry_cooldown_ms: u64,
+}
+
+impl Default for QbBrokerConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: default_qb_broker_queue_capacity(),
+            request_min_interval_ms: default_qb_request_min_interval_ms(),
+            write_min_interval_ms: default_qb_write_min_interval_ms(),
+            retry_cooldown_ms: default_qb_retry_cooldown_ms(),
+        }
+    }
+}
+
+fn default_qb_broker_queue_capacity() -> usize {
+    32
+}
+
+fn default_qb_request_min_interval_ms() -> u64 {
+    25
+}
+
+fn default_qb_write_min_interval_ms() -> u64 {
+    250
+}
+
+fn default_qb_retry_cooldown_ms() -> u64 {
+    1_000
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1144,6 +1187,18 @@ impl Config {
         if self.qbittorrent.endpoint.is_empty() {
             bail!("qbittorrent.endpoint is required");
         }
+        if !(1..=1_024).contains(&self.qbittorrent.broker.queue_capacity) {
+            bail!("qbittorrent.broker.queue_capacity must be between 1 and 1024");
+        }
+        if self.qbittorrent.broker.write_min_interval_ms > 60_000 {
+            bail!("qbittorrent.broker.write_min_interval_ms must not exceed 60000");
+        }
+        if self.qbittorrent.broker.request_min_interval_ms > 10_000 {
+            bail!("qbittorrent.broker.request_min_interval_ms must not exceed 10000");
+        }
+        if !(100..=60_000).contains(&self.qbittorrent.broker.retry_cooldown_ms) {
+            bail!("qbittorrent.broker.retry_cooldown_ms must be between 100 and 60000");
+        }
         let endpoint = reqwest::Url::parse(&self.qbittorrent.endpoint)
             .context("qbittorrent.endpoint must be an absolute HTTP(S) URL")?;
         if !matches!(endpoint.scheme(), "http" | "https")
@@ -1514,6 +1569,10 @@ rules: {}
         assert_eq!(config.safety.required_tags, ["qb-manager"]);
         assert!(!config.safety.auto_tag_new_torrents);
         assert!(!config.safety.clear_force_start_on_download_complete);
+        assert_eq!(config.qbittorrent.broker.queue_capacity, 32);
+        assert_eq!(config.qbittorrent.broker.request_min_interval_ms, 25);
+        assert_eq!(config.qbittorrent.broker.write_min_interval_ms, 250);
+        assert_eq!(config.qbittorrent.broker.retry_cooldown_ms, 1_000);
         assert!(!config.archive.enabled);
         assert!(!config.dead_torrent.enabled);
         assert!(!config.codec_check.enabled);

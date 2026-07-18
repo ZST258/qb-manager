@@ -23,8 +23,13 @@ actions, observations, archive activity/events, normalized Telegram updates, and
 outbox live in SQLite WAL. Every archive transforms an external local workspace. Local libraries
 receive one final filesystem publish; cloud libraries publish through rclone CLI rather than FUSE.
 
-The qB snapshot normally refreshes every 15 seconds and full maintenance normally runs every five
-minutes. A finished hook wakes a light pass, but it is an analysis hint rather than archive
+One daemon-owned broker initializes qB state only with `sync/maindata?rid=0`, applies incremental
+diffs on one fixed one-second stream, and publishes an immutable shared snapshot. CLI, Telegram,
+archive, and automation reads consume that snapshot; they cannot wake the broker or open their own
+live-list request. qB data absent from `maindata`, authentication, and mutations pass through the
+same broker's bounded, rate-limited serial output queue. Safe read failures enter a cooldown lane
+and return ahead of ordinary waiting work; an ambiguously completed mutation is never replayed.
+Full maintenance normally runs every five minutes. A finished hook wakes a light pass, but it is an analysis hint rather than archive
 authorization. The main loop validates candidates and durably enqueues them; a single archive
 worker owns detach through cleanup under the shared disk permit. Telegram polling or the private
 webhook receiver only normalizes and durably inserts updates; one executor consumes that queue,
@@ -36,8 +41,8 @@ while outbox delivery is a separate task. Archive I/O therefore does not block u
 | --- | --- |
 | `config` | Strict versioned schema, credential files, Docker path mapping, and safety gates |
 | `library` | Validated catalog, locked atomic updates, and local/rclone backend definitions |
-| `qb` | qBittorrent Web API v2 plus qB 4.x/5.x compatibility |
-| `snapshot` | All-or-nothing application of qB incremental sync deltas |
+| `qb` | The sole bounded/rate-limited qB request broker plus Web API 4.x/5.x compatibility |
+| `snapshot` | All-or-nothing application and immutable publication of qB incremental sync deltas |
 | `automation` | Fail-closed new-torrent tagging and exact-hash Force Start normalization |
 | `runtime_settings` | Typed hot-setting allow-list, locked atomic overrides, and redacted inspection |
 | `hooks` | Atomic inbox watcher, validation, SQLite import, retry, and quarantine |
@@ -116,9 +121,9 @@ The transaction executes as follows:
 2. Validate and freeze the live source identity plus the external workspace/root identities,
    managed tags, stopped-seeding state, and source path before preflight. Preflight may create and
    remove an exact workspace probe, but it creates no job payload and never probes the media root.
-   Repeat the live GET at the last safe point. Atomically
+   Recheck the current fresh broker snapshot at the last safe point. Atomically
    claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached` only after
-   an exact follow-up query proves the hash absent.
+   the next natural incremental generation proves the hash absent.
 3. Copy the unchanged frozen source into `<workspace_root>/<job-id>/payload` and verify its complete
    layout. Delete manifest files below `rules.min_file_size_mb` from that copy only; remove empty
    directories; then run conditional Faststart there, verify it, and record `optimized`.
@@ -142,20 +147,22 @@ copy, not transcoding. With the default
 subtitles, additional audio/video tracks, covers, and attachments can be dropped. A failed file
 keeps its original; the job continues unless `fail_archive_on_error` is true.
 
-### Live-qB checks and recovery
+### Broker-snapshot checks and recovery
 
-The normal first pass performs its final live GET immediately before the detach claim. A 2xx delete
-response is not absence proof: an immediate exact GET must return no matching hash before the job
-becomes `detached` or its external job workspace is created. A present hash, lookup error, or
-timeout leaves the job `detaching`, preserves the source, and leaves the media root untouched.
+The normal first pass performs its final fresh-snapshot check immediately before the detach claim.
+A 2xx delete response is not absence proof: the next natural broker generation must contain no
+matching hash before the job becomes `detached` or its external job workspace is created. A
+present hash, stale/error snapshot, or timeout leaves the job `detaching`, preserves the source,
+and leaves the media root untouched.
 Recovery follows the same fail-closed rule:
 
-- An interrupted `detaching` job queries qB. Hash present returns it to `planned`; hash absent moves
-  it to `detached`. A merely `planned` job with a missing qB entry is never assumed detached.
+- An interrupted `detaching` job reads the fresh snapshot. Hash present returns it to `planned`;
+  hash absent moves it to `detached`. A merely `planned` job with a missing qB entry is never
+  assumed detached.
 - A durable `detached` job selected by reconciliation must prove the exact hash absent before
-  recovered optimization. `optimized`, `committed`, and `cleaning` boundaries also require a
-  successful absence GET before commit or source cleanup; a present hash or query error blocks the
-  next stage.
+  recovered optimization. `optimized`, `committed`, and `cleaning` boundaries also require a fresh
+  absence snapshot before commit or source cleanup; a present hash or stale/error snapshot blocks
+  the next stage.
 - If the same hash is re-added, the current job-owned payload and evidence are preserved. A
   recovered `cleaning` job is parked back at `committed` before retry when absence cannot be proven.
 
@@ -216,7 +223,7 @@ an end-to-end transaction deadline.
 
 [Editable Draw.io source](diagrams/low-io-serialization.drawio)
 
-The main maintenance loop refreshes the authoritative snapshot, validates a candidate, captures its
+The one-second broker stream refreshes the authoritative snapshot independently. The main maintenance loop validates a candidate, captures its
 manifest, and commits a planned SQLite job. One background archive worker processes ready jobs in
 durable order; there is deliberately no pool of torrent archive workers. `LIMIT 1` selection and
 `disk_io_concurrency=1` ensure only one archive owns the HDD-heavy lane at a time.
@@ -231,8 +238,8 @@ shared disk permit, but qB snapshot refreshes, filtered hook import, dead checks
 Telegram update reception/execution, and durable outbox delivery continue. Shutdown stops the
 receivers and lets workers exit at a durable phase boundary.
 
-Additional low-IO bounds include incremental qB sync with full-refresh fallback, targeted library
-code lookup in SQLite batches of 128, one state-file save per pass, background codec probes that
+Additional low-IO bounds include strict incremental qB sync without an online full-list fallback,
+targeted library code lookup in SQLite batches of 128, one state-file save per pass, background codec probes that
 retain only 64 diagnostics, disk/probe semaphores, ffprobe/remux deadlines,
 bounded rclone stdout/stderr capture, and frozen-source-to-workspace copy with 1 MiB
 buffers and `fsync`.

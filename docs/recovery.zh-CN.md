@@ -105,10 +105,11 @@ Faststart 策略。之后恢复它的进程会读取当前 `rules.min_file_size_
 `optimized`，或者在可取消阶段终态取消并
 永久人工接管，再修改设置。
 
-首次处理会在认领 `detaching` 前执行最后一次实时 GET；qB 对 delete 返回 2xx 后，还必须
-通过精确查询证明哈希消失，才能进入 `detached`。哈希仍存在、查询错误或超时都会让 job
-保持 `detaching` 并保留全部源文件。`detached` 及之后阶段也必须在下一次受保护的修改、
-提交或清理前证明准确哈希不存在。哈希被重新加入，或 qB 查询失败而无法证明不存在时，都会
+首次处理会在认领 `detaching` 前读取最后一次新鲜 broker 快照；qB 对 delete 返回 2xx 后，
+还必须由下一次自然增量 generation 证明哈希消失，才能进入 `detached`。哈希仍存在、快照
+陈旧/错误或超时都会让 job 保持 `detaching` 并保留全部源文件。`detached` 及之后阶段也必须
+在下一次受保护的修改、提交或清理前通过新鲜快照证明准确哈希不存在。哈希被重新加入，或
+broker 快照无法证明不存在时，都会
 阻止推进，并在当前持久化阶段保留 job 自有载荷/证据；受阻的 `cleaning` job 会先退回
 `committed`。请先恢复 qB 可用性或明确实时任务的数据所有权，不要通过编辑 SQLite 或删除
 marker 绕过门禁。仅处于 `planned` 且 qB 条目缺失的 job 绝不会被推断为已经 detach。

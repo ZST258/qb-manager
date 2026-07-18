@@ -1484,14 +1484,14 @@ impl Drop for TerminalSession {
 }
 
 struct EventPump {
-    receiver: mpsc::UnboundedReceiver<std::result::Result<StatusControl, String>>,
+    receiver: mpsc::Receiver<std::result::Result<StatusControl, String>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EventPump {
     fn start(poll_interval: Duration) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(16);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let poll_interval = poll_interval.clamp(Duration::from_millis(20), Duration::from_secs(1));
@@ -1503,19 +1503,19 @@ impl EventPump {
                         Ok(true) => match event::read() {
                             Ok(event) => {
                                 if let Some(control) = control_from_event(event) {
-                                    if sender.send(Ok(control)).is_err() {
+                                    if sender.try_send(Ok(control)).is_err() && sender.is_closed() {
                                         break;
                                     }
                                 }
                             }
                             Err(error) => {
-                                let _ = sender.send(Err(error.to_string()));
+                                let _ = sender.try_send(Err(error.to_string()));
                                 break;
                             }
                         },
                         Ok(false) => {}
                         Err(error) => {
-                            let _ = sender.send(Err(error.to_string()));
+                            let _ = sender.try_send(Err(error.to_string()));
                             break;
                         }
                     }
