@@ -644,8 +644,10 @@ complete snapshot as `stale`; it is never interpreted as an empty library. Use
 `qb lib check` performs a live health check.
 
 On an interactive terminal, `qb status` is a responsive color dashboard and refreshes every second
-until `q`, `Q`, or Ctrl+C. Set `--interval 1..60`, or use `--once` for a human snapshot. JSON and
-non-TTY output always remain one-shot; global `--color auto|always|never` follows TTY,
+with read-only Overview, Archive, Libraries, and Issues pages. Use `Tab` or `1`–`4` to change pages
+and `q`, `Q`, or Ctrl+C to exit. Color falls back automatically across truecolor, 256-color,
+16-color, and monochrome terminals. Set `--interval 1..60`, or use `--once` for a human snapshot.
+JSON and non-TTY output always remain one-shot; global `--color auto|always|never` follows TTY,
 `NO_COLOR`, and `TERM=dumb` conventions. Refresh errors retain the last snapshot and mark it stale.
 
 `status --json` preserves all existing fields and meanings, including `archive_ready` and

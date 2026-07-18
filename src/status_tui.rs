@@ -28,10 +28,11 @@ use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::cli_ui::truncate_width;
+use crate::cli_ui::{truncate_width, ColorDepth};
 
 const WIDE_WIDTH: u16 = 105;
 const MEDIUM_WIDTH: u16 = 70;
+const MAX_DASHBOARD_WIDTH: u16 = 180;
 
 /// A source-independent view model for the status dashboard.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -265,6 +266,8 @@ pub struct StatusTuiConfig {
     /// Whether semantic colors are rendered. Alternate-screen control still
     /// requires terminal escape sequences even when this is false.
     pub color: bool,
+    /// Terminal color fidelity selected by the shared CLI capability detector.
+    pub color_depth: ColorDepth,
 }
 
 impl Default for StatusTuiConfig {
@@ -273,6 +276,102 @@ impl Default for StatusTuiConfig {
             refresh_interval: Duration::from_secs(1),
             event_poll_interval: Duration::from_millis(100),
             color: true,
+            color_depth: ColorDepth::Ansi16,
+        }
+    }
+}
+
+/// Read-only dashboard pages. They all consume the same collected snapshot;
+/// switching pages never performs network, SQLite, or filesystem work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardTab {
+    #[default]
+    Overview,
+    Archive,
+    Libraries,
+    Issues,
+}
+
+impl DashboardTab {
+    const ALL: [Self; 4] = [Self::Overview, Self::Archive, Self::Libraries, Self::Issues];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Archive => 1,
+            Self::Libraries => 2,
+            Self::Issues => 3,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "OVERVIEW",
+            Self::Archive => "ARCHIVE",
+            Self::Libraries => "LIBRARIES",
+            Self::Issues => "ISSUES",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DashboardState {
+    tab: DashboardTab,
+    selected: usize,
+}
+
+impl DashboardState {
+    fn select_tab(&mut self, tab: DashboardTab) {
+        self.tab = tab;
+        self.selected = 0;
+    }
+
+    fn item_count(self, view: &StatusViewModel) -> usize {
+        match self.tab {
+            DashboardTab::Overview => 0,
+            DashboardTab::Archive => view.archive.items.len(),
+            DashboardTab::Libraries => view.libraries.len(),
+            DashboardTab::Issues => view.issues.len(),
+        }
+    }
+
+    fn apply(&mut self, control: StatusControl, view: &StatusViewModel) {
+        match control {
+            StatusControl::NextTab => {
+                self.select_tab(
+                    DashboardTab::ALL[(self.tab.index() + 1) % DashboardTab::ALL.len()],
+                );
+            }
+            StatusControl::PreviousTab => {
+                self.select_tab(
+                    DashboardTab::ALL[(self.tab.index() + DashboardTab::ALL.len() - 1)
+                        % DashboardTab::ALL.len()],
+                );
+            }
+            StatusControl::SelectTab(tab) => self.select_tab(tab),
+            StatusControl::Move(delta) => {
+                let count = self.item_count(view);
+                if count > 0 {
+                    self.selected = self.selected.saturating_add_signed(delta).min(count - 1);
+                }
+            }
+            StatusControl::Page(delta) => {
+                let count = self.item_count(view);
+                if count > 0 {
+                    self.selected = self
+                        .selected
+                        .saturating_add_signed(delta * 8)
+                        .min(count - 1);
+                }
+            }
+            StatusControl::Home => {
+                self.selected = 0;
+            }
+            StatusControl::End => {
+                let count = self.item_count(view);
+                self.selected = count.saturating_sub(1);
+            }
+            StatusControl::Quit(_) | StatusControl::Redraw => {}
         }
     }
 }
@@ -287,6 +386,13 @@ pub enum TuiExit {
 pub enum StatusControl {
     Quit(TuiExit),
     Redraw,
+    NextTab,
+    PreviousTab,
+    SelectTab(DashboardTab),
+    Move(isize),
+    Page(isize),
+    Home,
+    End,
 }
 
 /// True when stdin/stdout can support the interactive status dashboard.
@@ -309,6 +415,23 @@ pub fn control_from_event(event: Event) -> Option<StatusControl> {
             KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(StatusControl::Quit(TuiExit::CtrlC))
             }
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                Some(StatusControl::PreviousTab)
+            }
+            KeyCode::BackTab => Some(StatusControl::PreviousTab),
+            KeyCode::Tab => Some(StatusControl::NextTab),
+            KeyCode::Char('1') => Some(StatusControl::SelectTab(DashboardTab::Overview)),
+            KeyCode::Char('2') => Some(StatusControl::SelectTab(DashboardTab::Archive)),
+            KeyCode::Char('3') => Some(StatusControl::SelectTab(DashboardTab::Libraries)),
+            KeyCode::Char('4') => Some(StatusControl::SelectTab(DashboardTab::Issues)),
+            KeyCode::Up | KeyCode::Char('k') => Some(StatusControl::Move(-1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(StatusControl::Move(1)),
+            KeyCode::Left | KeyCode::Char('h') => Some(StatusControl::PreviousTab),
+            KeyCode::Right | KeyCode::Char('l') => Some(StatusControl::NextTab),
+            KeyCode::PageUp => Some(StatusControl::Page(-1)),
+            KeyCode::PageDown => Some(StatusControl::Page(1)),
+            KeyCode::Home => Some(StatusControl::Home),
+            KeyCode::End => Some(StatusControl::End),
             _ => None,
         },
         _ => None,
@@ -344,7 +467,13 @@ where
     let mut terminal = TerminalSession::enter()?;
     let mut events = EventPump::start(config.event_poll_interval);
     let mut view = initial;
-    terminal.draw(&view, config.color)?;
+    let mut dashboard = DashboardState::default();
+    let depth = if config.color {
+        config.color_depth
+    } else {
+        ColorDepth::Monochrome
+    };
+    terminal.draw(&view, dashboard, depth)?;
 
     let mut ticker = tokio::time::interval(config.refresh_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -357,7 +486,10 @@ where
             maybe_event = events.recv() => {
                 match decode_pump_event(maybe_event)? {
                     Some(StatusControl::Quit(exit)) => return Ok(exit),
-                    Some(StatusControl::Redraw) => terminal.draw(&view, config.color)?,
+                    Some(control) => {
+                        dashboard.apply(control, &view);
+                        terminal.draw(&view, dashboard, depth)?;
+                    }
                     None => bail!("terminal event reader stopped unexpectedly"),
                 }
             }
@@ -371,13 +503,17 @@ where
                                 Ok(refreshed) => view = refreshed,
                                 Err(error) => view.record_refresh_error(format!("{error:#}")),
                             }
-                            terminal.draw(&view, config.color)?;
+                            dashboard.selected = dashboard.selected.min(dashboard.item_count(&view).saturating_sub(1));
+                            terminal.draw(&view, dashboard, depth)?;
                             break;
                         }
                         maybe_event = events.recv() => {
                             match decode_pump_event(maybe_event)? {
                                 Some(StatusControl::Quit(exit)) => return Ok(exit),
-                                Some(StatusControl::Redraw) => terminal.draw(&view, config.color)?,
+                                Some(control) => {
+                                    dashboard.apply(control, &view);
+                                    terminal.draw(&view, dashboard, depth)?;
+                                }
                                 None => bail!("terminal event reader stopped unexpectedly"),
                             }
                         }
@@ -400,107 +536,517 @@ fn decode_pump_event(
 
 /// Render the dashboard using its full semantic palette.
 pub fn render_status(frame: &mut Frame<'_>, view: &StatusViewModel) {
-    render_status_with_color(frame, view, true);
+    render_status_with_depth(
+        frame,
+        view,
+        DashboardState::default(),
+        ColorDepth::TrueColor,
+    );
 }
 
 /// Render the dashboard, optionally suppressing all semantic colors.
 pub fn render_status_with_color(frame: &mut Frame<'_>, view: &StatusViewModel, color: bool) {
-    let palette = Palette::new(color);
+    render_status_with_depth(
+        frame,
+        view,
+        DashboardState::default(),
+        if color {
+            ColorDepth::Ansi16
+        } else {
+            ColorDepth::Monochrome
+        },
+    );
+}
+
+fn render_status_with_depth(
+    frame: &mut Frame<'_>,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    depth: ColorDepth,
+) {
+    let palette = Palette::new(depth);
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(palette.background)),
         area,
     );
 
-    if area.width < 44 || area.height < 16 {
-        render_tiny(frame, area, view, palette);
-    } else if area.width >= WIDE_WIDTH {
-        render_wide(frame, area, view, palette);
-    } else if area.width >= MEDIUM_WIDTH {
-        render_medium(frame, area, view, palette);
+    let content = centered_dashboard_area(area);
+    if content.width < 44 || content.height < 16 {
+        render_tiny(frame, content, view, dashboard, palette);
+    } else if content.width >= WIDE_WIDTH {
+        render_wide(frame, content, view, dashboard, palette);
+    } else if content.width >= MEDIUM_WIDTH {
+        render_medium(frame, content, view, dashboard, palette);
     } else {
-        render_narrow(frame, area, view, palette);
+        render_narrow(frame, content, view, dashboard, palette);
     }
 }
 
-fn render_wide(frame: &mut Frame<'_>, area: Rect, view: &StatusViewModel, palette: Palette) {
+fn centered_dashboard_area(area: Rect) -> Rect {
+    if area.width <= MAX_DASHBOARD_WIDTH {
+        return area;
+    }
+    Rect {
+        x: area.x + (area.width - MAX_DASHBOARD_WIDTH) / 2,
+        width: MAX_DASHBOARD_WIDTH,
+        ..area
+    }
+}
+
+fn render_wide(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
     let regions = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(5),
+        Constraint::Length(4),
+        Constraint::Min(12),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    render_header(frame, regions[0], view, dashboard, palette, false);
+    render_tab_body(
+        frame,
+        regions[1],
+        view,
+        dashboard,
+        palette,
+        LayoutMode::Wide,
+    );
+    render_footer(frame, regions[2], dashboard, palette);
+}
+
+fn render_medium(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
+    let regions = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(12),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    render_header(frame, regions[0], view, dashboard, palette, false);
+    render_tab_body(
+        frame,
+        regions[1],
+        view,
+        dashboard,
+        palette,
+        LayoutMode::Medium,
+    );
+    render_footer(frame, regions[2], dashboard, palette);
+}
+
+fn render_narrow(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
+    let regions = Layout::vertical([
+        Constraint::Length(4),
         Constraint::Min(10),
         Constraint::Length(1),
     ])
     .split(area);
-    render_header(frame, regions[0], view, palette, false);
-    render_metric_grid(frame, regions[1], view, 4, palette);
-
-    let columns = Layout::horizontal([Constraint::Percentage(66), Constraint::Percentage(34)])
-        .spacing(1)
-        .split(regions[2]);
-    render_archive_pipeline(frame, columns[0], &view.archive, palette);
-    let side = Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
-        .split(columns[1]);
-    render_libraries(frame, side[0], &view.libraries, palette);
-    render_issues(frame, side[1], &view.issues, view.issue_total, palette);
-    render_footer(frame, regions[3], palette);
+    render_header(frame, regions[0], view, dashboard, palette, true);
+    render_tab_body(
+        frame,
+        regions[1],
+        view,
+        dashboard,
+        palette,
+        LayoutMode::Narrow,
+    );
+    render_footer(frame, regions[2], dashboard, palette);
 }
 
-fn render_medium(frame: &mut Frame<'_>, area: Rect, view: &StatusViewModel, palette: Palette) {
-    let regions = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(10),
-        Constraint::Percentage(48),
-        Constraint::Min(7),
-        Constraint::Length(1),
-    ])
-    .split(area);
-    render_header(frame, regions[0], view, palette, false);
-    render_metric_grid(frame, regions[1], view, 2, palette);
-    render_archive_pipeline(frame, regions[2], &view.archive, palette);
-    let lower = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .spacing(1)
-        .split(regions[3]);
-    render_libraries(frame, lower[0], &view.libraries, palette);
-    render_issues(frame, lower[1], &view.issues, view.issue_total, palette);
-    render_footer(frame, regions[4], palette);
-}
-
-fn render_narrow(frame: &mut Frame<'_>, area: Rect, view: &StatusViewModel, palette: Palette) {
+fn render_tiny(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
     let regions = Layout::vertical([
         Constraint::Length(4),
-        Constraint::Length(7),
-        Constraint::Percentage(48),
-        Constraint::Percentage(24),
         Constraint::Min(5),
         Constraint::Length(1),
     ])
     .split(area);
-    render_header(frame, regions[0], view, palette, true);
-    render_compact_summary(frame, regions[1], view, palette);
-    render_archive_pipeline(frame, regions[2], &view.archive, palette);
-    render_libraries(frame, regions[3], &view.libraries, palette);
-    render_issues(frame, regions[4], &view.issues, view.issue_total, palette);
-    render_footer(frame, regions[5], palette);
+    render_header(frame, regions[0], view, dashboard, palette, true);
+    match dashboard.tab {
+        DashboardTab::Overview => {
+            let body =
+                Layout::vertical([Constraint::Length(5), Constraint::Min(4)]).split(regions[1]);
+            render_compact_summary(frame, body[0], view, palette);
+            render_archive_pipeline(frame, body[1], &view.archive, palette);
+        }
+        DashboardTab::Archive => render_archive_pipeline(frame, regions[1], &view.archive, palette),
+        DashboardTab::Libraries => render_libraries(frame, regions[1], &view.libraries, palette),
+        DashboardTab::Issues => {
+            render_issues(frame, regions[1], &view.issues, view.issue_total, palette)
+        }
+    }
+    render_footer(frame, regions[2], dashboard, palette);
 }
 
-fn render_tiny(frame: &mut Frame<'_>, area: Rect, view: &StatusViewModel, palette: Palette) {
-    let regions = Layout::vertical([
-        Constraint::Length(4),
-        Constraint::Length(5),
-        Constraint::Min(5),
-        Constraint::Length(1),
-    ])
-    .split(area);
-    render_header(frame, regions[0], view, palette, true);
-    render_compact_summary(frame, regions[1], view, palette);
-    render_archive_pipeline(frame, regions[2], &view.archive, palette);
-    render_footer(frame, regions[3], palette);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Wide,
+    Medium,
+    Narrow,
+}
+
+fn render_tab_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+    mode: LayoutMode,
+) {
+    match dashboard.tab {
+        DashboardTab::Overview => render_overview(frame, area, view, palette, mode),
+        DashboardTab::Archive => render_archive_view(frame, area, view, dashboard, palette, mode),
+        DashboardTab::Libraries => render_libraries_view(frame, area, view, dashboard, palette),
+        DashboardTab::Issues => render_issues_view(frame, area, view, dashboard, palette),
+    }
+}
+
+fn render_overview(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    palette: Palette,
+    mode: LayoutMode,
+) {
+    match mode {
+        LayoutMode::Wide => {
+            let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(7)]).split(area);
+            render_metric_grid(frame, rows[0], view, 4, palette);
+            let columns =
+                Layout::horizontal([Constraint::Percentage(68), Constraint::Percentage(32)])
+                    .spacing(1)
+                    .split(rows[1]);
+            render_archive_pipeline(frame, columns[0], &view.archive, palette);
+            let side = Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
+                .split(columns[1]);
+            render_libraries(frame, side[0], &view.libraries, palette);
+            render_issues(frame, side[1], &view.issues, view.issue_total, palette);
+        }
+        LayoutMode::Medium => {
+            let rows = Layout::vertical([
+                Constraint::Length(10),
+                Constraint::Percentage(52),
+                Constraint::Min(6),
+            ])
+            .split(area);
+            render_metric_grid(frame, rows[0], view, 2, palette);
+            render_archive_pipeline(frame, rows[1], &view.archive, palette);
+            let lower =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .spacing(1)
+                    .split(rows[2]);
+            render_libraries(frame, lower[0], &view.libraries, palette);
+            render_issues(frame, lower[1], &view.issues, view.issue_total, palette);
+        }
+        LayoutMode::Narrow => {
+            let rows = Layout::vertical([
+                Constraint::Length(7),
+                Constraint::Percentage(55),
+                Constraint::Min(5),
+            ])
+            .split(area);
+            render_compact_summary(frame, rows[0], view, palette);
+            render_archive_pipeline(frame, rows[1], &view.archive, palette);
+            render_issues(frame, rows[2], &view.issues, view.issue_total, palette);
+        }
+    }
+}
+
+fn render_archive_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+    mode: LayoutMode,
+) {
+    let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(6)]).split(area);
+    render_archive_rail(frame, rows[0], &view.archive, palette);
+    if view.archive.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled("No archive work is active", palette.primary_style())),
+                Line::from(Span::styled(
+                    "Completed work remains in durable history; this view wakes only for real activity.",
+                    palette.muted_style(),
+                )),
+            ])
+            .block(panel("ACTIVITY", palette))
+            .alignment(Alignment::Center),
+            rows[1],
+        );
+        return;
+    }
+
+    let visible = rows[1].height.saturating_sub(2) as usize;
+    let start = visible_start(dashboard.selected, view.archive.items.len(), visible);
+    let lines = view
+        .archive
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(index, activity)| {
+            let selected = index == dashboard.selected;
+            let marker = if selected {
+                "›"
+            } else {
+                activity_symbol(activity.state)
+            };
+            let title = format!(
+                "{marker} {:<8} {:<14} {}",
+                short_job_id(&activity.job_id),
+                activity_operation(activity),
+                clean_single_line(
+                    &activity.name,
+                    if mode == LayoutMode::Narrow { 24 } else { 70 }
+                )
+            );
+            let style = if selected {
+                palette.selection_style()
+            } else {
+                activity_style(activity.state, palette)
+            };
+            Line::from(Span::styled(title, style))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel_owned(
+                format!(
+                    "ACTIVITY  {} / {}",
+                    dashboard.selected + 1,
+                    view.archive.items.len()
+                ),
+                palette,
+            ))
+            .wrap(Wrap { trim: true }),
+        rows[1],
+    );
+}
+
+fn render_archive_rail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    archive: &ArchivePipelineView,
+    palette: Palette,
+) {
+    let stages = [
+        ("QUEUED", archive.queued, palette.queue_style()),
+        ("ACTIVE", archive.running, palette.archive_style()),
+        ("WAIT", archive.waiting, palette.warning_style()),
+        ("RETRY", archive.retrying, palette.warning_style()),
+        ("FAILED", archive.failed, palette.error_style()),
+        (
+            "DONE 24H",
+            archive.completed_recently,
+            palette.success_style(),
+        ),
+    ];
+    let mut rail = Vec::new();
+    for (index, (label, count, style)) in stages.into_iter().enumerate() {
+        if index > 0 {
+            rail.push(Span::styled(" ─── ", palette.border_style()));
+        }
+        rail.push(Span::styled(format!("● {count} {label}"), style));
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "SOURCE  →  WORKSPACE  →  OPTIMIZE  →  PUBLISH  →  VERIFY",
+                palette.muted_style(),
+            )),
+            Line::from(rail),
+        ])
+        .block(panel("ARCHIVE RAIL", palette))
+        .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_libraries_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
+    let visible = area.height.saturating_sub(2) as usize;
+    let start = visible_start(dashboard.selected, view.libraries.len(), visible);
+    let lines = view
+        .libraries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(index, library)| {
+            let used = match (library.used_bytes, library.total_bytes) {
+                (Some(used), Some(total)) if total > 0 => {
+                    format!("{:>5.1}%", used as f64 * 100.0 / total as f64)
+                }
+                _ => "    —".to_owned(),
+            };
+            let marker = if index == dashboard.selected {
+                "›"
+            } else if library.active {
+                "◆"
+            } else {
+                "·"
+            };
+            let line = format!(
+                "{marker} {:<20} {:<12} {:<9} {:>8} entries  {used}",
+                clean_single_line(&library.id, 20),
+                clean_single_line(&library.kind, 12),
+                library.health.label(),
+                library.entries,
+            );
+            Line::from(Span::styled(
+                line,
+                if index == dashboard.selected {
+                    palette.selection_style()
+                } else {
+                    health_style(library.health, palette)
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    let title = if view.libraries.is_empty() {
+        "LIBRARIES  NONE".to_owned()
+    } else {
+        format!(
+            "LIBRARIES  {} / {}",
+            dashboard.selected + 1,
+            view.libraries.len()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(if lines.is_empty() {
+            vec![Line::from(Span::styled(
+                "No libraries are configured",
+                palette.muted_style(),
+            ))]
+        } else {
+            lines
+        })
+        .block(panel_owned(title, palette))
+        .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_issues_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &StatusViewModel,
+    dashboard: DashboardState,
+    palette: Palette,
+) {
+    let visible = area.height.saturating_sub(2) as usize;
+    let start = visible_start(dashboard.selected, view.issues.len(), visible);
+    let lines = view
+        .issues
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(index, issue)| {
+            let (symbol, base) = match issue.level {
+                IssueLevel::Error => ("×", palette.error_style()),
+                IssueLevel::Warning => ("!", palette.warning_style()),
+                IssueLevel::Info => ("·", palette.transfer_style()),
+            };
+            let retry = issue
+                .retry_at
+                .as_deref()
+                .map(|at| format!(" · retry {at}"))
+                .unwrap_or_default();
+            let line = format!(
+                "{} {:<18} {}{}",
+                if index == dashboard.selected {
+                    "›"
+                } else {
+                    symbol
+                },
+                clean_single_line(&issue.source, 18),
+                clean_single_line(&issue.summary, 100),
+                retry,
+            );
+            Line::from(Span::styled(
+                line,
+                if index == dashboard.selected {
+                    palette.selection_style()
+                } else {
+                    base
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    let title = if view.issues.is_empty() {
+        "ISSUES  CLEAR".to_owned()
+    } else {
+        format!(
+            "ISSUES  {} / {}",
+            dashboard.selected + 1,
+            view.issue_total.max(view.issues.len())
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(if lines.is_empty() {
+            vec![
+                Line::from(Span::styled(
+                    "● No issues need attention",
+                    palette.success_style(),
+                )),
+                Line::from(Span::styled(
+                    "The dashboard will keep monitoring retries and transport health.",
+                    palette.muted_style(),
+                )),
+            ]
+        } else {
+            lines
+        })
+        .block(panel_owned(title, palette))
+        .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn visible_start(selected: usize, total: usize, visible: usize) -> usize {
+    if total == 0 || visible == 0 {
+        return 0;
+    }
+    selected
+        .min(total - 1)
+        .saturating_sub(visible.saturating_sub(1))
 }
 
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
     view: &StatusViewModel,
+    dashboard: DashboardState,
     palette: Palette,
     compact: bool,
 ) {
@@ -560,7 +1106,27 @@ fn render_header(
         }
     }
 
-    let widget = Paragraph::new(vec![Line::from(top), Line::from(detail)]).block(
+    let mut tabs = Vec::new();
+    for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
+        if index > 0 {
+            tabs.push(Span::styled("  ", palette.muted_style()));
+        }
+        let label = if compact {
+            format!("{} {}", index + 1, &tab.label()[..1])
+        } else {
+            format!(" {} {} ", index + 1, tab.label())
+        };
+        tabs.push(Span::styled(
+            label,
+            if tab == dashboard.tab {
+                palette.tab_selected_style()
+            } else {
+                palette.muted_style()
+            },
+        ));
+    }
+
+    let widget = Paragraph::new(vec![Line::from(top), Line::from(detail), Line::from(tabs)]).block(
         Block::default()
             .borders(Borders::BOTTOM)
             .border_style(palette.border_style()),
@@ -1124,15 +1690,36 @@ fn render_issues(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, palette: Palette) {
-    let help = Line::from(vec![
+fn render_footer(frame: &mut Frame<'_>, area: Rect, dashboard: DashboardState, palette: Palette) {
+    let mut spans = vec![Span::styled(
+        format!(" {} ", dashboard.tab.label()),
+        palette.archive_style(),
+    )];
+    if area.width >= 70 {
+        spans.extend([
+            Span::styled("  Tab ", palette.footer_key_style()),
+            Span::styled("view", palette.muted_style()),
+            Span::styled("  ↑↓ ", palette.footer_key_style()),
+            Span::styled("select", palette.muted_style()),
+        ]);
+    } else if area.width >= 44 {
+        spans.extend([
+            Span::styled(" Tab ", palette.footer_key_style()),
+            Span::styled("view", palette.muted_style()),
+        ]);
+    } else {
+        spans.clear();
+    }
+    spans.extend([
         Span::styled(" q ", palette.footer_key_style()),
         Span::styled("quit", palette.muted_style()),
-        Span::styled("   ", Style::default()),
         Span::styled(" Ctrl+C ", palette.footer_key_style()),
         Span::styled("quit", palette.muted_style()),
-        Span::styled("   ·   live refresh", palette.muted_style()),
     ]);
+    if area.width >= 70 {
+        spans.push(Span::styled("  ·  live", palette.success_style()));
+    }
+    let help = Line::from(spans);
     frame.render_widget(Paragraph::new(help).alignment(Alignment::Right), area);
 }
 
@@ -1278,6 +1865,7 @@ fn clean_single_line(value: &str, max_width: usize) -> String {
 
 #[derive(Debug, Clone, Copy)]
 struct Palette {
+    depth: ColorDepth,
     background: Color,
     foreground: Color,
     primary: Color,
@@ -1290,27 +1878,62 @@ struct Palette {
     warning: Color,
     error: Color,
     key_background: Color,
+    selection_background: Color,
 }
 
 impl Palette {
-    const fn new(color: bool) -> Self {
-        if color {
-            Self {
+    const fn new(depth: ColorDepth) -> Self {
+        match depth {
+            ColorDepth::TrueColor => Self {
+                depth,
                 background: Color::Reset,
-                foreground: Color::Rgb(218, 226, 235),
+                foreground: Color::Rgb(216, 226, 236),
                 primary: Color::Rgb(242, 246, 250),
-                muted: Color::Rgb(119, 135, 151),
-                border: Color::Rgb(58, 72, 87),
-                transfer: Color::Rgb(53, 202, 237),
-                queue: Color::Rgb(80, 140, 255),
-                archive: Color::Rgb(220, 92, 183),
-                success: Color::Rgb(76, 195, 138),
-                warning: Color::Rgb(241, 196, 83),
-                error: Color::Rgb(244, 91, 105),
-                key_background: Color::Rgb(44, 58, 72),
-            }
-        } else {
-            Self {
+                muted: Color::Rgb(113, 128, 150),
+                border: Color::Rgb(54, 68, 84),
+                transfer: Color::Rgb(68, 199, 232),
+                queue: Color::Rgb(107, 148, 255),
+                archive: Color::Rgb(139, 124, 246),
+                success: Color::Rgb(82, 214, 160),
+                warning: Color::Rgb(242, 198, 109),
+                error: Color::Rgb(255, 107, 120),
+                key_background: Color::Rgb(45, 55, 72),
+                selection_background: Color::Rgb(45, 55, 86),
+            },
+            ColorDepth::Ansi256 => Self {
+                depth,
+                background: Color::Reset,
+                foreground: Color::Indexed(253),
+                primary: Color::Indexed(255),
+                muted: Color::Indexed(245),
+                border: Color::Indexed(239),
+                transfer: Color::Indexed(80),
+                queue: Color::Indexed(111),
+                archive: Color::Indexed(141),
+                success: Color::Indexed(79),
+                warning: Color::Indexed(221),
+                error: Color::Indexed(210),
+                key_background: Color::Indexed(238),
+                selection_background: Color::Indexed(60),
+            },
+            ColorDepth::Ansi16 => Self {
+                depth,
+                background: Color::Reset,
+                foreground: Color::Gray,
+                primary: Color::White,
+                muted: Color::DarkGray,
+                border: Color::DarkGray,
+                transfer: Color::Cyan,
+                queue: Color::Blue,
+                archive: Color::Magenta,
+                success: Color::Green,
+                warning: Color::Yellow,
+                error: Color::Red,
+                key_background: Color::DarkGray,
+                selection_background: Color::DarkGray,
+            },
+            ColorDepth::Monochrome => Self {
+                depth,
                 background: Color::Reset,
                 foreground: Color::Reset,
                 primary: Color::Reset,
@@ -1323,7 +1946,8 @@ impl Palette {
                 warning: Color::Reset,
                 error: Color::Reset,
                 key_background: Color::Reset,
-            }
+                selection_background: Color::Reset,
+            },
         }
     }
 
@@ -1368,10 +1992,33 @@ impl Palette {
     }
 
     const fn footer_key_style(self) -> Style {
-        Style::new()
-            .fg(self.primary)
-            .bg(self.key_background)
-            .add_modifier(Modifier::BOLD)
+        if matches!(self.depth, ColorDepth::Monochrome) {
+            Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+                .fg(self.primary)
+                .bg(self.key_background)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    const fn tab_selected_style(self) -> Style {
+        self.footer_key_style()
+    }
+
+    const fn selection_style(self) -> Style {
+        if matches!(self.depth, ColorDepth::Monochrome) {
+            Style::new()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+                .fg(self.primary)
+                .bg(self.selection_background)
+                .add_modifier(Modifier::BOLD)
+        }
     }
 }
 
@@ -1418,9 +2065,14 @@ impl TerminalSession {
         }
     }
 
-    fn draw(&mut self, view: &StatusViewModel, color: bool) -> Result<()> {
+    fn draw(
+        &mut self,
+        view: &StatusViewModel,
+        dashboard: DashboardState,
+        depth: ColorDepth,
+    ) -> Result<()> {
         self.terminal
-            .draw(|frame| render_status_with_color(frame, view, color))
+            .draw(|frame| render_status_with_depth(frame, view, dashboard, depth))
             .context("draw status dashboard")?;
         Ok(())
     }
@@ -1544,240 +2196,4 @@ impl Drop for EventPump {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::KeyEvent;
-    use ratatui::backend::TestBackend;
-
-    fn fixture() -> StatusViewModel {
-        StatusViewModel {
-            instance: "bigdisk".to_owned(),
-            mode: "active".to_owned(),
-            generated_at: "12:34:56".to_owned(),
-            qbittorrent: ConnectionView {
-                connected: true,
-                version: Some("5.1.0".to_owned()),
-                detail: None,
-            },
-            torrents: TorrentSummaryView {
-                total: 24,
-                managed: 20,
-                downloading: 3,
-                seeding: 12,
-                archive_ready: 5,
-                errors: 1,
-                download_speed_bytes_sec: 20 * 1024 * 1024,
-                upload_speed_bytes_sec: 3 * 1024 * 1024,
-            },
-            jobs: JobSummaryView {
-                hooks: 2,
-                archives: 3,
-                notifications: 1,
-                executing_actions: 1,
-                legacy_needs_attention: 0,
-            },
-            archive: ArchivePipelineView {
-                queued: 2,
-                running: 1,
-                waiting: 1,
-                retrying: 0,
-                failed: 1,
-                completed_recently: 4,
-                total_items: 2,
-                items: vec![
-                    ArchiveActivityView {
-                        job_id: "f60810f012345678".to_owned(),
-                        name: "电影示例 2026".to_owned(),
-                        library: "cloud-main".to_owned(),
-                        phase: "detached".to_owned(),
-                        operation: "faststart_remux".to_owned(),
-                        state: ActivityState::Running,
-                        progress: ProgressView {
-                            bytes_done: 700,
-                            bytes_total: Some(1_000),
-                            ..ProgressView::default()
-                        },
-                        current_file: Some("feature.mp4".to_owned()),
-                        detail: None,
-                        updated_at: Some("12:34:55".to_owned()),
-                    },
-                    ArchiveActivityView {
-                        job_id: "retry-job".to_owned(),
-                        name: "Waiting title".to_owned(),
-                        library: "local-main".to_owned(),
-                        phase: "planned".to_owned(),
-                        operation: "waiting_library".to_owned(),
-                        state: ActivityState::Waiting,
-                        progress: ProgressView::default(),
-                        current_file: None,
-                        detail: Some("library is offline".to_owned()),
-                        updated_at: Some("12:33:00".to_owned()),
-                    },
-                ],
-            },
-            libraries: vec![LibraryView {
-                id: "cloud-main".to_owned(),
-                name: "Cloud".to_owned(),
-                kind: "rclone_mount".to_owned(),
-                active: true,
-                enabled: true,
-                archive_enabled: true,
-                health: HealthState::Healthy,
-                health_detail: None,
-                index_state: "fresh".to_owned(),
-                entries: 1_234,
-                used_bytes: Some(70),
-                total_bytes: Some(100),
-                available_bytes: Some(30),
-                stale: false,
-            }],
-            issues: vec![IssueView {
-                source: "archive".to_owned(),
-                summary: "workspace capacity is low".to_owned(),
-                level: IssueLevel::Warning,
-                state: "retry_wait".to_owned(),
-                retry_at: Some("12:36".to_owned()),
-                occurred_at: Some("12:34".to_owned()),
-            }],
-            issue_total: 1,
-            telegram: TransportView {
-                mode: "webhook".to_owned(),
-                state: "healthy".to_owned(),
-                registration_state: "registered".to_owned(),
-                queued_updates: 3,
-                remote_pending: 2,
-                detail: Some("webhook verified".to_owned()),
-            },
-            database_ready: true,
-            quiescent: false,
-            stale: false,
-            stale_detail: None,
-        }
-    }
-
-    fn render_to_string(width: u16, height: u16, view: &StatusViewModel) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| render_status(frame, view))
-            .expect("render status");
-        let buffer = terminal.backend().buffer();
-        let mut rendered = String::new();
-        for y in 0..height {
-            for x in 0..width {
-                rendered.push_str(buffer[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
-        rendered
-    }
-
-    #[test]
-    fn wide_dashboard_contains_all_primary_panels() {
-        let rendered = render_to_string(120, 40, &fixture());
-        assert!(rendered.contains("ARCHIVE CONTROL"));
-        assert!(rendered.contains("ARCHIVE PIPELINE"));
-        assert!(rendered.contains("4 DONE / 24H"));
-        assert!(rendered.contains("3/2 queued"));
-        assert!(rendered.contains("webhook verified"));
-        assert!(rendered.contains("LIBRARIES"));
-        assert!(rendered.contains("ISSUES 1"));
-        assert!(rendered.contains("faststart remux"), "{rendered}");
-        assert!(rendered.contains("cloud-main"));
-    }
-
-    #[test]
-    fn narrow_dashboard_keeps_pipeline_and_controls() {
-        let rendered = render_to_string(52, 28, &fixture());
-        assert!(rendered.contains("ARCHIVE CONTROL"));
-        assert!(rendered.contains("ARCHIVE PIPELINE"));
-        assert!(rendered.contains("LIVE"));
-        assert!(rendered.contains("Ctrl+C"));
-        // TestBackend represents the continuation cell of each double-width
-        // glyph as a blank symbol, so inspect the meaningful glyphs directly.
-        assert!(
-            rendered.contains('电') && rendered.contains('例'),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn tiny_dashboard_remains_operable() {
-        let rendered = render_to_string(38, 14, &fixture());
-        assert!(rendered.contains("ARCHIVE CONTROL"));
-        assert!(rendered.contains("ARCHIVE PIPELINE"));
-        assert!(rendered.contains("Ctrl+C"));
-    }
-
-    #[test]
-    fn no_color_render_has_reset_cell_colors() {
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| render_status_with_color(frame, &fixture(), false))
-            .expect("render status");
-        assert!(terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset));
-    }
-
-    #[test]
-    fn keyboard_controls_accept_q_and_ctrl_c_only() {
-        let q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        let upper_q = Event::Key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
-        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        let c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert_eq!(
-            control_from_event(q),
-            Some(StatusControl::Quit(TuiExit::QuitKey))
-        );
-        assert_eq!(
-            control_from_event(upper_q),
-            Some(StatusControl::Quit(TuiExit::QuitKey))
-        );
-        assert_eq!(
-            control_from_event(ctrl_c),
-            Some(StatusControl::Quit(TuiExit::CtrlC))
-        );
-        assert_eq!(control_from_event(c), None);
-        assert_eq!(
-            control_from_event(Event::Resize(100, 40)),
-            Some(StatusControl::Redraw)
-        );
-    }
-
-    #[test]
-    fn progress_prefers_bytes_then_files() {
-        let bytes = ProgressView {
-            bytes_done: 512,
-            bytes_total: Some(1024),
-            files_done: 1,
-            files_total: Some(10),
-        };
-        assert_eq!(bytes.ratio(), Some(0.5));
-        assert!(bytes.label().starts_with(" 50%"));
-
-        let files = ProgressView {
-            files_done: 3,
-            files_total: Some(4),
-            ..ProgressView::default()
-        };
-        assert_eq!(files.ratio(), Some(0.75));
-        assert_eq!(files.label(), " 75% 3 / 4 files");
-    }
-
-    #[test]
-    fn failed_refresh_preserves_data_and_marks_snapshot_stale() {
-        let mut view = fixture();
-        view.record_refresh_error("qB timeout\nBearer should-not-be-passed-here");
-        assert_eq!(view.torrents.managed, 20);
-        assert!(view.stale);
-        assert_eq!(
-            view.stale_detail.as_deref(),
-            Some("qB timeout Bearer should-not-be-passed-here")
-        );
-    }
-}
+include!("status_tui_tests.rs");

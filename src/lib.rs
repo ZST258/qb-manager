@@ -27,6 +27,7 @@ pub mod state;
 pub mod status_tui;
 pub mod telegram_actions;
 pub mod telegram_management;
+pub mod telegram_ui;
 pub mod telegram_webhook;
 pub mod torrent_control;
 pub mod uninstall;

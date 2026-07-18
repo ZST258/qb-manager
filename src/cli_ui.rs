@@ -11,7 +11,7 @@ use std::io::{self, IsTerminal};
 use std::str::FromStr;
 
 use anstream::{AutoStream, ColorChoice};
-use anstyle::{AnsiColor, Style};
+use anstyle::{Ansi256Color, AnsiColor, Color, RgbColor, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// User-selected ANSI color policy.
@@ -60,6 +60,21 @@ pub enum OutputTarget {
     Stderr,
 }
 
+/// Color fidelity supported by the active terminal.
+///
+/// This is deliberately separate from [`ColorPolicy`]: the policy decides
+/// whether color is allowed, while this value selects escape sequences that
+/// the terminal can render faithfully. In particular, Xshell sessions often
+/// advertise plain `xterm` even when newer profiles support richer colors.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDepth {
+    #[default]
+    Monochrome,
+    Ansi16,
+    Ansi256,
+    TrueColor,
+}
+
 /// Semantic color roles shared by static CLI output and the status TUI.
 ///
 /// Color never carries meaning on its own: badges rendered by this module
@@ -90,7 +105,7 @@ pub enum Tone {
 /// A resolved style for one output stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalStyle {
-    color: bool,
+    depth: ColorDepth,
 }
 
 impl TerminalStyle {
@@ -102,7 +117,14 @@ impl TerminalStyle {
         };
         let no_color = env::var_os("NO_COLOR").is_some();
         let term = env::var("TERM").ok();
-        Self::resolve(policy, is_terminal, no_color, term.as_deref())
+        let color_term = env::var("COLORTERM").ok();
+        Self::resolve_with_capabilities(
+            policy,
+            is_terminal,
+            no_color,
+            term.as_deref(),
+            color_term.as_deref(),
+        )
     }
 
     /// Resolve a color policy from explicit capabilities.
@@ -115,31 +137,75 @@ impl TerminalStyle {
         no_color: bool,
         term: Option<&str>,
     ) -> Self {
+        Self::resolve_with_capabilities(policy, is_terminal, no_color, term, None)
+    }
+
+    /// Resolve color policy and terminal fidelity from explicit capabilities.
+    pub fn resolve_with_capabilities(
+        policy: ColorPolicy,
+        is_terminal: bool,
+        no_color: bool,
+        term: Option<&str>,
+        color_term: Option<&str>,
+    ) -> Self {
         let dumb = term.is_some_and(|value| value.eq_ignore_ascii_case("dumb"));
-        let color = match policy {
+        let enabled = match policy {
             ColorPolicy::Always => true,
             ColorPolicy::Never => false,
             ColorPolicy::Auto => is_terminal && !no_color && !dumb,
         };
-        Self { color }
+        if !enabled {
+            return Self {
+                depth: ColorDepth::Monochrome,
+            };
+        }
+
+        let color_term = color_term.unwrap_or_default().to_ascii_lowercase();
+        let term = term.unwrap_or_default().to_ascii_lowercase();
+        let depth = if matches!(color_term.as_str(), "truecolor" | "24bit") {
+            ColorDepth::TrueColor
+        } else if term.contains("256color") {
+            ColorDepth::Ansi256
+        } else {
+            // A conservative 16-color theme is intentional for Xshell and
+            // other SSH clients that advertise only `xterm`.
+            ColorDepth::Ansi16
+        };
+        Self { depth }
     }
 
     /// Build a style with color explicitly enabled or disabled.
     pub const fn new(color: bool) -> Self {
-        Self { color }
+        Self {
+            depth: if color {
+                ColorDepth::Ansi16
+            } else {
+                ColorDepth::Monochrome
+            },
+        }
+    }
+
+    /// Build a style at an explicit fidelity, primarily for deterministic
+    /// render tests and presentation layers sharing this detector.
+    pub const fn with_depth(depth: ColorDepth) -> Self {
+        Self { depth }
     }
 
     pub const fn color_enabled(self) -> bool {
-        self.color
+        !matches!(self.depth, ColorDepth::Monochrome)
+    }
+
+    pub const fn color_depth(self) -> ColorDepth {
+        self.depth
     }
 
     /// Apply one semantic style to text.
     pub fn paint(self, tone: Tone, value: impl fmt::Display) -> String {
         let value = value.to_string();
-        if !self.color || tone == Tone::Plain {
+        if !self.color_enabled() || tone == Tone::Plain {
             return value;
         }
-        let style = ansi_style(tone);
+        let style = ansi_style(tone, self.depth);
         format!("{style}{value}{}", style.render_reset())
     }
 
@@ -186,17 +252,53 @@ impl TerminalStyle {
     }
 }
 
-fn ansi_style(tone: Tone) -> Style {
+fn ansi_style(tone: Tone, depth: ColorDepth) -> Style {
+    let color = match depth {
+        ColorDepth::Monochrome => return Style::new(),
+        ColorDepth::Ansi16 => Color::Ansi(match tone {
+            Tone::Plain => return Style::new(),
+            Tone::Primary => AnsiColor::BrightWhite,
+            Tone::Transfer => AnsiColor::BrightCyan,
+            Tone::Queue => AnsiColor::BrightBlue,
+            Tone::Archive => AnsiColor::BrightMagenta,
+            Tone::Success => AnsiColor::BrightGreen,
+            Tone::Warning => AnsiColor::BrightYellow,
+            Tone::Error => AnsiColor::BrightRed,
+            Tone::Muted => AnsiColor::BrightBlack,
+        }),
+        ColorDepth::Ansi256 => Color::Ansi256(Ansi256Color(match tone {
+            Tone::Plain => return Style::new(),
+            Tone::Primary => 253,
+            Tone::Transfer => 80,
+            Tone::Queue => 111,
+            Tone::Archive => 141,
+            Tone::Success => 79,
+            Tone::Warning => 221,
+            Tone::Error => 210,
+            Tone::Muted => 245,
+        })),
+        ColorDepth::TrueColor => Color::Rgb(match tone {
+            Tone::Plain => return Style::new(),
+            Tone::Primary => RgbColor(216, 226, 236),
+            Tone::Transfer => RgbColor(68, 199, 232),
+            Tone::Queue => RgbColor(107, 148, 255),
+            Tone::Archive => RgbColor(139, 124, 246),
+            Tone::Success => RgbColor(82, 214, 160),
+            Tone::Warning => RgbColor(242, 198, 109),
+            Tone::Error => RgbColor(255, 107, 120),
+            Tone::Muted => RgbColor(113, 128, 150),
+        }),
+    };
+    let style = color.on_default();
     match tone {
-        Tone::Plain => Style::new(),
-        Tone::Primary => AnsiColor::BrightWhite.on_default().bold(),
-        Tone::Transfer => AnsiColor::BrightCyan.on_default().bold(),
-        Tone::Queue => AnsiColor::BrightBlue.on_default().bold(),
-        Tone::Archive => AnsiColor::BrightMagenta.on_default().bold(),
-        Tone::Success => AnsiColor::BrightGreen.on_default().bold(),
-        Tone::Warning => AnsiColor::BrightYellow.on_default().bold(),
-        Tone::Error => AnsiColor::BrightRed.on_default().bold(),
-        Tone::Muted => AnsiColor::BrightBlack.on_default(),
+        Tone::Primary
+        | Tone::Transfer
+        | Tone::Queue
+        | Tone::Archive
+        | Tone::Success
+        | Tone::Warning
+        | Tone::Error => style.bold(),
+        Tone::Plain | Tone::Muted => style,
     }
 }
 
@@ -456,6 +558,43 @@ mod tests {
         );
         assert!(
             !TerminalStyle::resolve(ColorPolicy::Never, true, false, Some("xterm")).color_enabled()
+        );
+    }
+
+    #[test]
+    fn color_depth_is_conservative_for_xshell_and_upgrades_when_advertised() {
+        assert_eq!(
+            TerminalStyle::resolve_with_capabilities(
+                ColorPolicy::Auto,
+                true,
+                false,
+                Some("xterm"),
+                None,
+            )
+            .color_depth(),
+            ColorDepth::Ansi16
+        );
+        assert_eq!(
+            TerminalStyle::resolve_with_capabilities(
+                ColorPolicy::Auto,
+                true,
+                false,
+                Some("xterm-256color"),
+                None,
+            )
+            .color_depth(),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(
+            TerminalStyle::resolve_with_capabilities(
+                ColorPolicy::Auto,
+                true,
+                false,
+                Some("xterm-256color"),
+                Some("truecolor"),
+            )
+            .color_depth(),
+            ColorDepth::TrueColor
         );
     }
 

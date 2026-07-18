@@ -59,6 +59,8 @@ def validate_markdown() -> None:
         (Path("docs/deployment.md"), Path("docs/deployment.zh-CN.md")),
         (Path("docs/recovery.md"), Path("docs/recovery.zh-CN.md")),
         (Path("docs/release-checklist.md"), Path("docs/release-checklist.zh-CN.md")),
+        (Path("docs/getting-started.md"), Path("docs/getting-started.zh-CN.md")),
+        (Path("docs/interface-guide.md"), Path("docs/interface-guide.zh-CN.md")),
     ]
     for english_rel, chinese_rel in bilingual:
         english = ROOT / english_rel

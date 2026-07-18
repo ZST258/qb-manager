@@ -1,6 +1,6 @@
 [package]
 name = "qb-manager"
-version = "2.0.0-rc.5"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Safety-first, durable qBittorrent archive manager for large and low-IO disks"
@@ -51,4 +51,8 @@ strip = "symbols"
 
 [[bench]]
 name = "index"
+harness = false
+
+[[bench]]
+name = "presentation"
 harness = false

@@ -5,6 +5,33 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-07-18
+
+### Added
+
+- Added a read-only, four-view status dashboard with Overview, Archive, Libraries, and Issues
+  pages, keyboard navigation, a compact archive rail, and centered ultra-wide layouts.
+- Added truecolor, 256-color, conservative 16-color, and monochrome terminal themes so Xshell and
+  other SSH clients retain readable hierarchy without requiring local profile changes.
+- Added bilingual first-run and interface guides for operators who are new to qBittorrent archive
+  workflows.
+
+### Changed
+
+- CLI help, status badges, tables, and Telegram operational cards now share one restrained
+  deep-archive visual language while preserving every command, option, JSON field, callback, and
+  exit code.
+- Split the largest production and test sources by responsibility using same-scope includes. This
+  is an organization-only change: archive visibility, dispatch, state transitions, and ordering
+  are unchanged.
+
+### Security
+
+- Terminal capability detection no longer sends RGB colors blindly to terminals that advertise
+  plain `xterm`; untrusted CLI text and Telegram HTML remain sanitized and bounded.
+- Re-audited bounded channels, worker/semaphore ownership, SQLite locks, hook permission events,
+  systemd writable paths, secret redaction, and shutdown lifetimes for the stable release.
+
 ## [2.0.0-rc.5] - 2026-07-18
 
 ### Changed

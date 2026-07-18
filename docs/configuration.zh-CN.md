@@ -584,7 +584,9 @@ skip_small_files:
 可用 `qb lib refresh [<id>]`、`qb find ... --source library` 和 `qb status [--json]` 检查；
 `qb lib check` 执行实时健康检查。
 
-交互终端中，`qb status` 是每秒刷新的自适应彩色仪表盘，直到按 `q`、`Q` 或 Ctrl+C。
+交互终端中，`qb status` 是每秒刷新的只读多视图仪表盘。使用 `Tab` 或 `1`–`4` 切换
+Overview、Archive、Libraries 与 Issues，按 `q`、`Q` 或 Ctrl+C 退出。颜色会按终端能力在
+truecolor、256 色、16 色与单色之间自动降级。
 可用 `--interval 1..60` 调整周期，或用 `--once` 只显示一次。JSON 和非 TTY 始终只执行一次；
 全局 `--color auto|always|never` 遵循 TTY、`NO_COLOR` 和 `TERM=dumb`。刷新失败时保留上一份
 快照并标记 stale。

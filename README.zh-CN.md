@@ -9,8 +9,11 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-当前源码版本为 `2.0.0-rc.5`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
+当前源码版本为 `2.0.0`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
 catalog v1 离线迁移到 v2，才能用此二进制启动服务。
+
+第一次使用？请从[新手入门](docs/getting-started.zh-CN.md)开始。它按“创建 observe 配置 →
+doctor → 严格 dry-run → 只读 TUI”的顺序说明每一步预期结果，不要求预先理解状态机。
 
 ## 系统总览
 
@@ -209,6 +212,8 @@ HTTPS 反向代理之后。没有公网 TLS 时应继续使用 polling。
 
 ## 文档
 
+- [新手入门](docs/getting-started.zh-CN.md)
+- [TUI、CLI 与 Telegram 界面指南](docs/interface-guide.zh-CN.md)
 - [配置参考](docs/configuration.zh-CN.md)
 - [媒体库 catalog 示例](libraries.example.yaml)
 - [systemd 与 Docker Compose 部署](docs/deployment.zh-CN.md)
