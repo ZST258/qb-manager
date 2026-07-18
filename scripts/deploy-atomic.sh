@@ -825,26 +825,12 @@ runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" jobs list -
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" doctor
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" lib check
 runuser -u "$SERVICE_USER" -- "$STAGE/qb-manager" --config "$CONFIG" run --once --dry-run
-# RC.3 status is daemon-backed. Before the candidate daemon starts, use the installed release for
-# the quiescence/gate read; candidate schema and qB access were already verified above.
-STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
-printf '%s\n' "$STATUS" | grep -Eq '"mode"[[:space:]]*:[[:space:]]*"observe"' ||
-  die "staged binary does not see observe mode"
-printf '%s\n' "$STATUS" | grep -Eq '"quiescent"[[:space:]]*:[[:space:]]*true' ||
-  die "deployment blocked: staged binary reports non-quiescent state"
 
 # From this point until the explicit commit boundary, the candidate daemon may perform read-only
 # liveness checks but must not consume or acknowledge hook/Telegram input or deliver notifications.
 # The marker lives in persistent root-owned /etc/qb-manager so the service cannot remove it and a
 # host reboot during the validation window remains fail-closed.
 install_deployment_gate
-STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
-printf '%s\n' "$STATUS" | grep -Eq '"deployment_ingress_gated"[[:space:]]*:[[:space:]]*true' ||
-  die "staged binary does not recognize the deployment ingress gate"
-printf '%s\n' "$STATUS" | grep -F '"release":' | grep -F "$VERSION" >/dev/null ||
-  die "staged binary reports the wrong deployment ingress gate release"
-printf '%s\n' "$STATUS" | grep -F '"commit":' | grep -F "$COMMIT" >/dev/null ||
-  die "staged binary reports the wrong deployment ingress gate commit"
 
 mv "$STAGE" "$FINAL"
 STAGE=$FINAL
@@ -893,6 +879,10 @@ runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" run --onc
 STATUS=$(runuser -u "$SERVICE_USER" -- "$CURRENT/qb-manager" --config "$CONFIG" status --json)
 printf '%s\n' "$STATUS" | grep -Eq '"deployment_ingress_gated"[[:space:]]*:[[:space:]]*true' ||
   die "candidate daemon does not report the deployment ingress gate"
+printf '%s\n' "$STATUS" | grep -F '"release":' | grep -F "$VERSION" >/dev/null ||
+  die "candidate daemon reports the wrong deployment ingress gate release"
+printf '%s\n' "$STATUS" | grep -F '"commit":' | grep -F "$COMMIT" >/dev/null ||
+  die "candidate daemon reports the wrong deployment ingress gate commit"
 
 cycle=0
 while [ "$cycle" -lt "$OBSERVE_CYCLES" ]; do

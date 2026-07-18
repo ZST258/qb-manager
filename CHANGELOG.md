@@ -14,6 +14,12 @@ All notable changes are documented here. The format follows
   closed when content verification is required; an offline, exact-hash `jobs rebuild-planned`
   command can replace cancelled, never-detached jobs with new sampled-baseline job identities.
 
+### Fixed
+
+- Atomic deployment no longer queries the daemon-only control socket while the service is
+  intentionally offline; candidate gate/release/commit validation now runs after the gated
+  candidate control socket is ready and before the rollback-safe commit boundary.
+
 ## [2.0.0-rc.3] - 2026-07-18
 
 ### Changed
