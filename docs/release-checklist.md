@@ -3,13 +3,13 @@
 [简体中文](release-checklist.zh-CN.md) · English
 
 This checklist is a hard gate. A failed security check, unresolved Critical/High finding, changed
-production dependency baseline, or missed soak target blocks promotion to stable 2.0.0.
+production dependency baseline, or missed soak target blocks promotion to stable 2.0.1.
 
 ## Repository and source gate
 
 - [ ] `Cargo.toml`, the qb-manager entry in `Cargo.lock`, the tag, CLI first version line, and the
       Changelog heading are identical. Run `scripts/check-release.sh v2.0.0-rc.2` for the soak
-      candidate and `scripts/check-release.sh v2.0.0` for stable promotion.
+      candidate and `scripts/check-release.sh v2.0.1` for stable promotion.
 - [ ] The tag points at the reviewed `main` commit and cannot be moved or deleted.
 - [ ] `cargo fmt --all --check`, Clippy with `-D warnings`, all target/doc/integration tests, MSRV
       1.88.0, stable forward-compatibility, and the benchmark job pass.
@@ -40,7 +40,7 @@ production dependency baseline, or missed soak target blocks promotion to stable
 - [ ] The workflow downloaded every uploaded asset again and verified checksums and SBOM bytes
       before publishing.
 - [ ] RC images have only the immutable RC tag. `2.0`, `2`, and `latest` move only after a stable
-      Release is published; production records the immutable `2.0.0@sha256:…` digest.
+      Release is published; production records the immutable `2.0.1@sha256:…` digest.
 
 ## Deployment and soak gate
 

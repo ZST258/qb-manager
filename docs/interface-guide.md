@@ -54,5 +54,5 @@ card. Ambiguous, expired, or interrupted outcomes require review and never repla
   plain `xterm` instead of sending RGB blindly.
 - CJK borders are misaligned: select a monospace Xshell font and avoid nonstandard CJK widths.
 - The TUI does not open: stdin and stdout must both be TTYs, and `TERM` cannot be `dumb`.
-- A pipeline contains color: use `--color never` and verify the 2.0.0 binary is running.
+- A pipeline contains color: use `--color never` and verify the 2.0.1 binary is running.
 - Telegram cards do not update: inspect TUI Issues, Telegram transport, and the durable update queue.

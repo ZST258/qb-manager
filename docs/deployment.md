@@ -338,7 +338,7 @@ The Compose file's RC tag is only a review default. For production, verify the r
 and set an immutable image reference in `deploy/.env`; do not deploy a floating tag:
 
 ```dotenv
-QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.1@sha256:VERIFIED_MANIFEST_DIGEST
 ```
 
 Inside the manager container, use paths matching its mounts:
