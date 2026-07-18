@@ -9,7 +9,7 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
-The current source is `2.0.0-rc.3`. Version 2 makes the archive workspace boundary explicit and
+The current source is `2.0.0-rc.4`. Version 2 makes the archive workspace boundary explicit and
 requires a catalog v1 to v2 migration before an existing installation is started with this binary.
 
 ## System overview

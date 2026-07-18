@@ -1468,7 +1468,8 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
         Some((0, manifest_files, "files")),
         Some(&payload),
     );
-    let removed = cleanup_workspace_manifest_files(cfg, &payload, &source, &manifest)?;
+    let removed =
+        cleanup_workspace_manifest_files(cfg, &payload, &source, &manifest, &copied_manifest)?;
     record_archive_event(
         state,
         job,
@@ -6061,7 +6062,7 @@ fn cleanup_manifest_files(
     source: &Path,
     manifest: &ArchiveManifest,
 ) -> Result<usize> {
-    cleanup_manifest_files_at(cfg, source, source, manifest)
+    cleanup_manifest_files_at(cfg, source, source, manifest, None)
 }
 
 fn cleanup_workspace_manifest_files(
@@ -6069,8 +6070,15 @@ fn cleanup_workspace_manifest_files(
     workspace_payload: &Path,
     logical_source: &Path,
     manifest: &ArchiveManifest,
+    frozen_workspace: &SourceCleanupManifest,
 ) -> Result<usize> {
-    cleanup_manifest_files_at(cfg, workspace_payload, logical_source, manifest)
+    cleanup_manifest_files_at(
+        cfg,
+        workspace_payload,
+        logical_source,
+        manifest,
+        Some(frozen_workspace),
+    )
 }
 
 fn cleanup_manifest_files_at(
@@ -6078,9 +6086,13 @@ fn cleanup_manifest_files_at(
     source: &Path,
     logical_source: &Path,
     manifest: &ArchiveManifest,
+    frozen_workspace: Option<&SourceCleanupManifest>,
 ) -> Result<usize> {
     validate_archive_tree_root(source, "local archive source")?;
     let _ = tree_layout(source)?;
+    if let Some(frozen) = frozen_workspace {
+        validate_source_cleanup_manifest(frozen)?;
+    }
     let minimum = cfg.min_file_size_bytes();
     let mut removed = 0usize;
     for file in &manifest.files {
@@ -6104,11 +6116,61 @@ fn cleanup_manifest_files_at(
                 path.display()
             );
         }
-        if metadata.len() != size {
+        let relative = if fs::symlink_metadata(source)?.is_file() {
+            PathBuf::from(
+                source
+                    .file_name()
+                    .context("manifest cleanup file has no name")?,
+            )
+        } else {
+            path.strip_prefix(source)
+                .context("manifest cleanup target escaped its workspace root")?
+                .to_path_buf()
+        };
+        let frozen_identity = frozen_workspace.map(|frozen| {
+            expected_path_identity(&frozen.file_identities, &relative).with_context(|| {
+                format!(
+                    "manifest cleanup target is absent from the frozen workspace identity: {}",
+                    path.display()
+                )
+            })
+        });
+        let frozen_identity = frozen_identity.transpose()?;
+        let expected_size = if let Some(frozen) = frozen_workspace {
+            let key = hex_encode(os_str_bytes(relative.as_os_str()).as_ref());
+            frozen
+                .layout
+                .files
+                .binary_search_by(|entry| entry.relative_path_hex.as_str().cmp(&key))
+                .ok()
+                .and_then(|index| frozen.layout.files.get(index))
+                .map(|entry| entry.size)
+                .with_context(|| {
+                    format!(
+                        "manifest cleanup target is absent from the frozen workspace layout: {}",
+                        path.display()
+                    )
+                })?
+        } else {
+            size
+        };
+        let frozen_identity_matches = match frozen_identity {
+            Some(expected) => file_matches_identity(&path, &metadata, expected)?,
+            None => true,
+        };
+        if frozen_workspace.is_none() && metadata.len() != expected_size {
             bail!(
                 "manifest cleanup target changed size after qBittorrent detach; refusing to delete {} (expected {}, found {})",
                 path.display(),
-                size,
+                expected_size,
+                metadata.len()
+            );
+        }
+        if metadata.len() != expected_size || !frozen_identity_matches {
+            bail!(
+                "manifest cleanup target changed after workspace verification; refusing to delete {} (expected size {}, found {})",
+                path.display(),
+                expected_size,
                 metadata.len()
             );
         }
@@ -6128,8 +6190,10 @@ fn cleanup_manifest_files_at(
         let rechecked = fs::symlink_metadata(&path)?;
         if rechecked.file_type().is_symlink()
             || !rechecked.is_file()
-            || rechecked.len() != size
+            || rechecked.len() != expected_size
             || metadata_device_inode(&rechecked) != initial_identity
+            || frozen_identity
+                .is_some_and(|expected| !metadata_matches_identity(&rechecked, expected))
         {
             bail!(
                 "manifest cleanup target changed during verification; refusing to delete {}",
@@ -7929,6 +7993,76 @@ mod tests {
 
         assert!(error.to_string().contains("changed size"));
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"replacement-is-larger");
+    }
+
+    #[test]
+    fn workspace_cleanup_accepts_partial_small_file_at_its_frozen_actual_size() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, _, logical_source, _, _) = local_test_job(&root, "detached");
+        let workspace = root.path().join("workspace-payload");
+        std::fs::create_dir(&workspace).unwrap();
+        let partial = workspace.join("partial.mp4");
+        std::fs::write(&partial, b"partial-download").unwrap();
+        let frozen_workspace = capture_source_cleanup_manifest(&workspace).unwrap();
+        let manifest = ArchiveManifest {
+            files: vec![TorrentFile {
+                index: Some(0),
+                name: "source/partial.mp4".to_string(),
+                size: 13_890_047,
+                priority: 0,
+                progress: 0.059,
+            }],
+            total_bytes: 13_890_047,
+        };
+
+        let removed = cleanup_workspace_manifest_files(
+            &config,
+            &workspace,
+            &logical_source,
+            &manifest,
+            &frozen_workspace,
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn workspace_cleanup_rejects_same_size_replacement_after_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, _, logical_source, _, _) = local_test_job(&root, "detached");
+        let workspace = root.path().join("workspace-payload");
+        std::fs::create_dir(&workspace).unwrap();
+        let sidecar = workspace.join("small.nfo");
+        std::fs::write(&sidecar, b"original").unwrap();
+        let frozen_workspace = capture_source_cleanup_manifest(&workspace).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::write(&sidecar, b"replaced").unwrap();
+        let manifest = ArchiveManifest {
+            files: vec![TorrentFile {
+                index: Some(0),
+                name: "source/small.nfo".to_string(),
+                size: 8,
+                priority: 0,
+                progress: 0.0,
+            }],
+            total_bytes: 8,
+        };
+
+        let error = cleanup_workspace_manifest_files(
+            &config,
+            &workspace,
+            &logical_source,
+            &manifest,
+            &frozen_workspace,
+        )
+        .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("changed after workspace verification"));
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"replaced");
     }
 
     #[test]

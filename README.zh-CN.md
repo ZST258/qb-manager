@@ -9,7 +9,7 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-当前源码版本为 `2.0.0-rc.3`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
+当前源码版本为 `2.0.0-rc.4`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
 catalog v1 离线迁移到 v2，才能用此二进制启动服务。
 
 ## 系统总览

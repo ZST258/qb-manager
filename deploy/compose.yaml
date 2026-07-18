@@ -7,7 +7,7 @@ x-qbittorrent-finished-hook: &qbittorrent-finished-hook
 
 services:
   qb-manager:
-    image: ${QB_MANAGER_IMAGE:-ghcr.io/zst258/qb-manager:2.0.0-rc.3}
+    image: ${QB_MANAGER_IMAGE:-ghcr.io/zst258/qb-manager:2.0.0-rc.4}
     # Or build the checked-out source:
     # build: ..
     restart: unless-stopped

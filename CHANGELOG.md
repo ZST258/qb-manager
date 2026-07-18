@@ -5,6 +5,8 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0-rc.4] - 2026-07-18
+
 ### Changed
 
 - New archives bind file content with `sampled_sha256_100x1m_v1`: files up to 100 MiB are read in
@@ -16,6 +18,9 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Workspace small-file cleanup now authorizes deletion against the verified filesystem snapshot
+  instead of qBittorrent's nominal torrent size, allowing safe cleanup of partially materialized
+  priority-zero files while still rejecting replacements and post-verification changes.
 - Atomic deployment no longer queries the daemon-only control socket while the service is
   intentionally offline; candidate gate/release/commit validation now runs after the gated
   candidate control socket is ready and before the rollback-safe commit boundary.
