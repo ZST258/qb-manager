@@ -603,9 +603,12 @@ fn rename_no_replace(source: &Path, destination: &Path) -> Result<()> {
     let destination = CString::new(destination.as_os_str().as_bytes())
         .context("local archive destination path contains a NUL byte")?;
     // SAFETY: both pointers come from live CStrings and remain valid for the duration of the
-    // syscall. AT_FDCWD makes both paths absolute/process-relative exactly as supplied.
+    // syscall. AT_FDCWD makes both paths absolute/process-relative exactly as supplied. Calling
+    // the kernel directly keeps release binaries compatible with glibc versions that predate the
+    // renameat2 wrapper while preserving the same RENAME_NOREPLACE semantics.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             source.as_ptr(),
             libc::AT_FDCWD,

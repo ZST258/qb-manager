@@ -94,8 +94,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           toolchain: 1.88.0
-      - run: cargo build --release --locked
-      - run: scripts/check-release.sh
+      - uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2
+        with:
+          tool: cross@0.2.5
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          key: release-x86_64-unknown-linux-gnu
+      - name: Build in the release glibc environment
+        run: cross build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Verify release metadata
+        run: |
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-gnu/release/qb-manager target/release/qb-manager
+          scripts/check-release.sh
 
   benchmark:
     name: benchmark-regression
