@@ -335,6 +335,18 @@ impl DashboardState {
         }
     }
 
+    fn rendered_item_count(self, view: &StatusViewModel) -> usize {
+        match self.tab {
+            DashboardTab::Overview => view
+                .archive
+                .items
+                .len()
+                .saturating_add(view.libraries.len())
+                .saturating_add(view.issues.len()),
+            _ => self.item_count(view),
+        }
+    }
+
     fn apply(&mut self, control: StatusControl, view: &StatusViewModel) {
         match control {
             StatusControl::NextTab => {
@@ -986,7 +998,7 @@ fn render_issues_view(
             let retry = issue
                 .retry_at
                 .as_deref()
-                .map(|at| format!(" · retry {at}"))
+                .map(|at| format!(" · retry {}", clean_single_line(at, 24)))
                 .unwrap_or_default();
             let line = format!(
                 "{} {:<18} {}{}",
@@ -1056,11 +1068,14 @@ fn render_header(
     palette: Palette,
     compact: bool,
 ) {
-    let mode = if view.mode.is_empty() {
-        "UNKNOWN"
-    } else {
-        view.mode.as_str()
-    };
+    let mode = clean_single_line(
+        if view.mode.is_empty() {
+            "UNKNOWN"
+        } else {
+            view.mode.as_str()
+        },
+        32,
+    );
     let mode_style = if mode.eq_ignore_ascii_case("active") {
         palette.success_style()
     } else {
@@ -1098,7 +1113,7 @@ fn render_header(
             if view.generated_at.is_empty() {
                 "waiting for first snapshot".to_owned()
             } else {
-                format!("updated {}", view.generated_at)
+                format!("updated {}", clean_single_line(&view.generated_at, 32))
             },
             palette.muted_style(),
         ),
@@ -1198,6 +1213,7 @@ fn metric_cards(view: &StatusViewModel, palette: Palette) -> [MetricCard<'static
         .map(|version| format!("qB {version}"))
         .or_else(|| view.qbittorrent.detail.clone())
         .unwrap_or_else(|| "version unavailable".to_owned());
+    let qb_detail = clean_single_line(&qb_detail, 48);
     let t = &view.torrents;
     let j = &view.jobs;
     let telegram_state = if view.telegram.mode.is_empty() {
@@ -1217,6 +1233,7 @@ fn metric_cards(view: &StatusViewModel, palette: Palette) -> [MetricCard<'static
             view.telegram.mode, view.telegram.state, registration
         )
     };
+    let telegram_state = clean_single_line(&telegram_state, 64);
     [
         MetricCard {
             title: "CONNECTION",
@@ -1395,28 +1412,31 @@ fn render_compact_summary(
                 },
             ),
             Span::styled(
-                format!(
-                    "  ·  TG {}/{} queued · {} {}{}{}",
-                    view.telegram.queued_updates,
-                    view.telegram.remote_pending,
-                    if view.telegram.mode.is_empty() {
-                        "disabled"
-                    } else {
-                        view.telegram.mode.as_str()
-                    },
-                    view.telegram.state,
-                    if view.telegram.registration_state.is_empty()
-                        || view.telegram.registration_state == "disabled"
-                    {
-                        String::new()
-                    } else {
-                        format!("/{}", view.telegram.registration_state)
-                    },
-                    view.telegram
-                        .detail
-                        .as_deref()
-                        .map(|detail| format!(" · {}", clean_single_line(detail, 40)))
-                        .unwrap_or_default(),
+                clean_single_line(
+                    &format!(
+                        "  ·  TG {}/{} queued · {} {}{}{}",
+                        view.telegram.queued_updates,
+                        view.telegram.remote_pending,
+                        if view.telegram.mode.is_empty() {
+                            "disabled"
+                        } else {
+                            view.telegram.mode.as_str()
+                        },
+                        view.telegram.state,
+                        if view.telegram.registration_state.is_empty()
+                            || view.telegram.registration_state == "disabled"
+                        {
+                            String::new()
+                        } else {
+                            format!("/{}", view.telegram.registration_state)
+                        },
+                        view.telegram
+                            .detail
+                            .as_deref()
+                            .map(|detail| format!(" · {}", clean_single_line(detail, 40)))
+                            .unwrap_or_default(),
+                    ),
+                    120,
                 ),
                 palette.muted_style(),
             ),
@@ -1593,7 +1613,7 @@ fn render_libraries(
 
     let available_rows = inner.height.saturating_sub(1) as usize;
     let rows = libraries.iter().take(available_rows).map(|library| {
-        let mut id = library.id.clone();
+        let mut id = clean_single_line(&library.id, 18);
         if library.active {
             id.push_str(" *");
         }
@@ -1615,7 +1635,7 @@ fn render_libraries(
             } else {
                 health_style(library.health, palette)
             }),
-            Cell::from(truncate_width(&library.index_state, 12)).style(palette.muted_style()),
+            Cell::from(clean_single_line(&library.index_state, 12)).style(palette.muted_style()),
             Cell::from(capacity).style(palette.transfer_style()),
         ])
     });
@@ -1682,10 +1702,13 @@ fn render_issues(
             let retry = issue
                 .retry_at
                 .as_deref()
-                .map(|time| format!(" · retry {time}"))
+                .map(|time| format!(" · retry {}", clean_single_line(time, 24)))
                 .unwrap_or_default();
             Line::from(vec![
-                Span::styled(format!("{symbol} {} ", issue.source), style),
+                Span::styled(
+                    format!("{symbol} {} ", clean_single_line(&issue.source, 18)),
+                    style,
+                ),
                 Span::styled(
                     clean_single_line(&format!("{}{}", issue.summary, retry), 120),
                     palette.muted_style(),
@@ -1796,7 +1819,7 @@ fn operation_label(operation: &str) -> String {
     if operation.is_empty() {
         return "waiting".to_owned();
     }
-    operation.replace('_', " ")
+    clean_single_line(&operation.replace('_', " "), 32)
 }
 
 fn activity_operation(activity: &ArchiveActivityView) -> String {
@@ -2042,11 +2065,46 @@ impl Palette {
 /// or unwind path.
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    render_boundary: RenderBoundaryTracker,
     active: bool,
     // Release builds use panic=abort, so Drop alone cannot restore the screen
     // on panic. This hook performs the same best-effort restoration before
     // the process aborts, then delegates to the previously installed hook.
     _panic_restore: PanicRestoreGuard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderBoundary {
+    tab: DashboardTab,
+    width: u16,
+    height: u16,
+    stale: bool,
+    rendered_items: usize,
+}
+
+#[derive(Debug, Default)]
+struct RenderBoundaryTracker {
+    previous: Option<RenderBoundary>,
+}
+
+impl RenderBoundaryTracker {
+    /// Record the next frame and report whether it crosses a layout boundary.
+    ///
+    /// Ratatui's normal double-buffer diff remains the fast path. A physical
+    /// clear is reserved for tab changes, terminal resizes, stale/healthy page
+    /// transitions, and disappearing rows because some terminal emulators
+    /// (notably Xshell) can otherwise retain wide glyphs from the prior layout.
+    fn should_clear(&mut self, next: RenderBoundary) -> bool {
+        let boundary_changed = self.previous.is_some_and(|previous| {
+            previous.tab != next.tab
+                || previous.width != next.width
+                || previous.height != next.height
+                || previous.stale != next.stale
+                || next.rendered_items < previous.rendered_items
+        });
+        self.previous = Some(next);
+        boundary_changed
+    }
 }
 
 impl TerminalSession {
@@ -2068,6 +2126,7 @@ impl TerminalSession {
                 }
                 Ok(Self {
                     terminal,
+                    render_boundary: RenderBoundaryTracker::default(),
                     active: true,
                     _panic_restore: panic_restore,
                 })
@@ -2087,6 +2146,23 @@ impl TerminalSession {
         dashboard: DashboardState,
         depth: ColorDepth,
     ) -> Result<()> {
+        let size = self.terminal.size().context("read status terminal size")?;
+        let boundary = RenderBoundary {
+            tab: dashboard.tab,
+            width: size.width,
+            height: size.height,
+            stale: view.stale,
+            rendered_items: dashboard.rendered_item_count(view),
+        };
+        if self.render_boundary.should_clear(boundary) {
+            // `Terminal::clear` performs a real Crossterm clear and resets
+            // Ratatui's previous buffer, so the following draw rebuilds the
+            // complete visible screen. Do this only at layout boundaries;
+            // normal refreshes continue to emit a minimal diff.
+            self.terminal
+                .clear()
+                .context("clear status terminal at render boundary")?;
+        }
         self.terminal
             .draw(|frame| render_status_with_depth(frame, view, dashboard, depth))
             .context("draw status dashboard")?;

@@ -233,6 +233,30 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_snapshot_text_cannot_emit_terminal_controls() {
+        let mut view = fixture();
+        view.mode = "active\u{1b}[2J".to_owned();
+        view.generated_at = "now\rforged".to_owned();
+        view.qbittorrent.version = Some("5.1\u{1b}[H".to_owned());
+        view.telegram.state = "healthy\nspoofed".to_owned();
+        view.libraries[0].id = "cloud\u{7}main".to_owned();
+        view.libraries[0].index_state = "fresh\u{1b}[3J".to_owned();
+        view.archive.items[0].operation = "copy\u{1b}[2J".to_owned();
+        view.issues[0].source = "archive\u{1b}[H".to_owned();
+        view.issues[0].retry_at = Some("12:36\rforged".to_owned());
+
+        for tab in DashboardTab::ALL {
+            let rendered = render_tab(120, 30, &view, tab);
+            assert!(
+                rendered
+                    .chars()
+                    .all(|character| character == '\n' || !character.is_control()),
+                "control character reached rendered {tab:?} frame"
+            );
+        }
+    }
+
+    #[test]
     fn read_only_tabs_render_from_one_snapshot() {
         let archive = render_tab(120, 30, &fixture(), DashboardTab::Archive);
         assert!(archive.contains("ARCHIVE RAIL"));
@@ -296,6 +320,94 @@ mod tests {
     }
 
     #[test]
+    fn archive_to_issues_and_shorter_content_match_fresh_frames() {
+        let mut changed = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        changed
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &fixture(),
+                    DashboardState {
+                        tab: DashboardTab::Archive,
+                        selected: 1,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+        changed
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &fixture(),
+                    DashboardState {
+                        tab: DashboardTab::Issues,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+
+        let mut short = fixture();
+        short.issues.clear();
+        short.issue_total = 0;
+        changed
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &short,
+                    DashboardState {
+                        tab: DashboardTab::Issues,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+
+        let mut fresh = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        fresh
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &short,
+                    DashboardState {
+                        tab: DashboardTab::Issues,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+
+        assert_eq!(changed.backend().buffer(), fresh.backend().buffer());
+    }
+
+    #[test]
+    fn wide_narrow_wide_resize_matches_a_fresh_frame() {
+        let mut resized = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        resized
+            .draw(|frame| render_status(frame, &fixture()))
+            .unwrap();
+        resized.backend_mut().resize(56, 22);
+        resized
+            .draw(|frame| render_status(frame, &fixture()))
+            .unwrap();
+        resized.backend_mut().resize(120, 30);
+        resized
+            .draw(|frame| render_status(frame, &fixture()))
+            .unwrap();
+
+        let mut fresh = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        fresh
+            .draw(|frame| render_status(frame, &fixture()))
+            .unwrap();
+
+        assert_eq!(resized.backend().buffer(), fresh.backend().buffer());
+    }
+
+    #[test]
     fn keyboard_controls_cover_quit_navigation_and_selection() {
         let q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         let upper_q = Event::Key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
@@ -333,6 +445,59 @@ mod tests {
             control_from_event(Event::Resize(100, 40)),
             Some(StatusControl::Redraw)
         );
+    }
+
+    #[test]
+    fn physical_clear_is_limited_to_render_boundaries() {
+        let overview = RenderBoundary {
+            tab: DashboardTab::Overview,
+            width: 120,
+            height: 30,
+            stale: false,
+            rendered_items: 3,
+        };
+        let mut tracker = RenderBoundaryTracker::default();
+
+        // Initial entry is already cleared by TerminalSession::enter.
+        assert!(!tracker.should_clear(overview));
+        // Ordinary data refreshes retain the same shape and stay on Ratatui's
+        // low-I/O differential rendering path.
+        assert!(!tracker.should_clear(overview));
+
+        let libraries = RenderBoundary {
+            tab: DashboardTab::Libraries,
+            ..overview
+        };
+        assert!(tracker.should_clear(libraries));
+        assert!(!tracker.should_clear(libraries));
+
+        let narrow = RenderBoundary {
+            width: 78,
+            ..libraries
+        };
+        assert!(tracker.should_clear(narrow));
+        // A duplicate Resize notification for the current size cannot cause
+        // a physical-clear storm.
+        assert!(!tracker.should_clear(narrow));
+        assert!(tracker.should_clear(libraries));
+
+        let stale = RenderBoundary {
+            stale: true,
+            ..libraries
+        };
+        assert!(tracker.should_clear(stale));
+        assert!(!tracker.should_clear(stale));
+
+        let added = RenderBoundary {
+            rendered_items: 4,
+            ..stale
+        };
+        assert!(!tracker.should_clear(added));
+        let shortened = RenderBoundary {
+            rendered_items: 2,
+            ..added
+        };
+        assert!(tracker.should_clear(shortened));
     }
 
     #[test]
