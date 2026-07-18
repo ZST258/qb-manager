@@ -1023,6 +1023,24 @@ async fn run() -> Result<()> {
             language,
         );
     }
+    if let Commands::Find {
+        query,
+        source,
+        quiet,
+    } = &command
+    {
+        // Find is a daemon-owned read operation. Avoid loading local configuration or credentials
+        // in every short-lived CLI process; the private control socket supplies the authoritative
+        // config, catalog, state index, and qB snapshot.
+        let code = run_grep(
+            query,
+            matches!(source, SearchSource::Library),
+            matches!(source, SearchSource::Qb),
+            *quiet,
+        )
+        .await?;
+        std::process::exit(code);
+    }
     let base_cfg = Config::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
     if let Commands::Set { args, json } = &command {
@@ -1063,21 +1081,7 @@ async fn run() -> Result<()> {
             once,
             interval,
         } => run_status(&cfg, json, once, interval, cli.color).await,
-        Commands::Find {
-            query,
-            source,
-            quiet,
-        } => {
-            let code = run_grep(
-                &cfg,
-                &query,
-                matches!(source, SearchSource::Library),
-                matches!(source, SearchSource::Qb),
-                quiet,
-            )
-            .await?;
-            std::process::exit(code);
-        }
+        Commands::Find { .. } => unreachable!("handled before config loading"),
         Commands::Check {
             target,
             only,
@@ -1111,7 +1115,7 @@ async fn run() -> Result<()> {
             } else {
                 print_cli_warning("`grep` is deprecated; use `find`");
             }
-            let code = run_grep(&cfg, &query, lib_only, qb_only, quiet).await?;
+            let code = run_grep(&query, lib_only, qb_only, quiet).await?;
             std::process::exit(code);
         }
         Commands::Dup {
@@ -5224,13 +5228,7 @@ fn cli_field(value: &str) -> String {
 }
 
 /// Exit: 0 = hits, 1 = no match, 2 = error (via Result)
-async fn run_grep(
-    _cfg: &Config,
-    query: &str,
-    lib_only: bool,
-    qb_only: bool,
-    quiet: bool,
-) -> Result<i32> {
+async fn run_grep(query: &str, lib_only: bool, qb_only: bool, quiet: bool) -> Result<i32> {
     if query.trim().is_empty() {
         bail!("empty query");
     }
