@@ -269,6 +269,18 @@ pub enum ArchiveJobReplanOutcome {
     DestinationReserved,
 }
 
+/// Offline, fail-closed replacement of a cancelled pre-detach archive job. The caller captures a
+/// fresh source baseline before this value reaches the state transaction.
+#[derive(Debug, Clone)]
+pub struct CancelledArchiveJobReplacement {
+    pub expected_job_id: String,
+    pub expected_target_snapshot_json: String,
+    pub replacement: ArchiveJobRecord,
+    pub reservation_key: String,
+    pub audit_event_id: String,
+    pub audit_message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchiveProgress {
     pub current: u64,
@@ -1486,6 +1498,160 @@ impl StateStore {
         }
         tx.commit()?;
         Ok(ArchiveJobReplanOutcome::Replanned)
+    }
+
+    /// Atomically replace an explicitly selected set of cancelled, never-detached jobs with new
+    /// planned job identities. This is intentionally batch-shaped so a multi-hash migration is
+    /// all-or-nothing after the caller finishes its qB/filesystem checks.
+    pub fn replace_cancelled_archive_jobs(
+        &self,
+        replacements: &[CancelledArchiveJobReplacement],
+    ) -> Result<()> {
+        if replacements.is_empty() {
+            bail!("cancelled archive rebuild requires at least one replacement");
+        }
+        let mut hashes = std::collections::HashSet::with_capacity(replacements.len());
+        let mut ids = std::collections::HashSet::with_capacity(replacements.len());
+        for item in replacements {
+            let job = &item.replacement;
+            crate::qb::validate_full_hash(&job.hash)?;
+            validate_library_id(&job.library_id)?;
+            if job.state != ArchiveJobState::Planned.as_str() || job.layout_version != 2 {
+                bail!("cancelled archive replacement must be a layout-v2 planned job");
+            }
+            if !hashes.insert(job.hash.clone()) || !ids.insert(job.id.clone()) {
+                bail!("cancelled archive replacements contain a duplicate hash or job id");
+            }
+            serde_json::from_str::<serde_json::Value>(&job.target_snapshot_json)
+                .context("replacement archive target snapshot must be valid JSON")?;
+            validate_archive_destination_reservation(&item.reservation_key, &job.destination)?;
+            if item.audit_event_id.is_empty() || item.audit_message.is_empty() {
+                bail!("cancelled archive replacement requires an audit event");
+            }
+        }
+
+        let now = now_unix();
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for item in replacements {
+            let job = &item.replacement;
+            let current = tx
+                .query_row(
+                    "SELECT id, state, target_snapshot_json FROM archive_jobs WHERE hash=?1",
+                    params![job.hash],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if current.as_ref()
+                != Some(&(
+                    item.expected_job_id.clone(),
+                    ArchiveJobState::Cancelled.as_str().to_string(),
+                    item.expected_target_snapshot_json.clone(),
+                ))
+            {
+                bail!(
+                    "archive job {} is no longer the expected cancelled pre-detach task",
+                    job.hash
+                );
+            }
+            let id_owner = tx
+                .query_row(
+                    "SELECT hash FROM archive_jobs WHERE id=?1 AND hash<>?2",
+                    params![job.id, job.hash],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if id_owner.is_some() {
+                bail!("replacement archive job id is already in use");
+            }
+            let reservation_owner = tx
+                .query_row(
+                    "SELECT hash FROM archive_destination_reservations WHERE reservation_key=?1",
+                    params![item.reservation_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if reservation_owner
+                .as_deref()
+                .is_some_and(|owner| owner != job.hash)
+            {
+                bail!(
+                    "archive destination is reserved by another job: {}",
+                    job.destination
+                );
+            }
+        }
+
+        for item in replacements {
+            let job = &item.replacement;
+            let catalog_revision = i64::try_from(job.catalog_revision)
+                .context("archive catalog revision exceeds SQLite range")?;
+            tx.execute(
+                "DELETE FROM archive_destination_reservations WHERE hash=?1",
+                params![job.hash],
+            )?;
+            tx.execute(
+                "INSERT INTO archive_destination_reservations
+                 (reservation_key, hash, job_id, destination, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![item.reservation_key, job.hash, job.id, job.destination, now],
+            )?;
+            let changed = tx.execute(
+                "UPDATE archive_jobs SET id=?2, state='planned', source=?3, destination=?4,
+                        staging=?5, manifest_json=?6, codec_ok=?7, last_error=NULL,
+                        library_id=?8, library_kind=?9, catalog_revision=?10,
+                        catalog_digest=?11, route_source=?12, target_snapshot_json=?13,
+                        attempts=0, next_attempt=0, layout_version=2, display_name=?14,
+                        created_at=?15, updated_at=?15
+                 WHERE hash=?1 AND id=?16 AND state='cancelled' AND target_snapshot_json=?17",
+                params![
+                    job.hash,
+                    job.id,
+                    job.source,
+                    job.destination,
+                    job.staging,
+                    job.manifest_json,
+                    i64::from(job.codec_ok),
+                    job.library_id,
+                    job.library_kind,
+                    catalog_revision,
+                    job.catalog_digest,
+                    job.route_source,
+                    job.target_snapshot_json,
+                    truncate(&job.display_name, 500),
+                    now,
+                    item.expected_job_id,
+                    item.expected_target_snapshot_json,
+                ],
+            )?;
+            if changed != 1 {
+                bail!("cancelled archive replacement lost its state/snapshot CAS");
+            }
+            tx.execute(
+                "DELETE FROM archive_activity WHERE hash=?1",
+                params![job.hash],
+            )?;
+            tx.execute(
+                "INSERT INTO archive_job_events
+                 (id, hash, job_id, phase, operation, level, message, created_at)
+                 VALUES (?1, ?2, ?3, 'planned', 'fingerprint_rebuild', 'warning', ?4, ?5)",
+                params![
+                    item.audit_event_id,
+                    job.hash,
+                    job.id,
+                    truncate(&item.audit_message, 2000),
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Repair or verify the reservation of an already-persisted unfinished job. This is used at
@@ -4395,6 +4561,66 @@ mod tests {
                 ArchiveJobState::Cleaning,
             )
             .unwrap());
+    }
+
+    #[test]
+    fn cancelled_archive_rebuild_is_atomic_and_assigns_a_new_job_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+        let first_hash = "a".repeat(40);
+        let second_hash = "b".repeat(40);
+        let first = archive_job(&first_hash, ArchiveJobState::Planned);
+        let second = archive_job(&second_hash, ArchiveJobState::Planned);
+        store.create_archive_job(&first).unwrap();
+        store.create_archive_job(&second).unwrap();
+        assert!(store.cancel_archive_job(&first_hash).unwrap());
+        assert!(store.cancel_archive_job(&second_hash).unwrap());
+
+        let mut first_replacement = first.clone();
+        first_replacement.id = "sampled-first".to_string();
+        first_replacement.state = ArchiveJobState::Planned.as_str().to_string();
+        let mut second_replacement = second.clone();
+        second_replacement.id = "sampled-second".to_string();
+        second_replacement.state = ArchiveJobState::Planned.as_str().to_string();
+        let replacements = vec![
+            CancelledArchiveJobReplacement {
+                expected_job_id: first.id.clone(),
+                expected_target_snapshot_json: first.target_snapshot_json.clone(),
+                replacement: first_replacement.clone(),
+                reservation_key: "local:sampled-first".to_string(),
+                audit_event_id: "rebuild-first".to_string(),
+                audit_message: "first sampled rebuild".to_string(),
+            },
+            CancelledArchiveJobReplacement {
+                expected_job_id: "wrong-old-id".to_string(),
+                expected_target_snapshot_json: second.target_snapshot_json.clone(),
+                replacement: second_replacement.clone(),
+                reservation_key: "local:sampled-second".to_string(),
+                audit_event_id: "rebuild-second".to_string(),
+                audit_message: "second sampled rebuild".to_string(),
+            },
+        ];
+        assert!(store.replace_cancelled_archive_jobs(&replacements).is_err());
+        assert_eq!(
+            store.archive_job(&first_hash).unwrap().unwrap().state,
+            ArchiveJobState::Cancelled.as_str()
+        );
+
+        let mut replacements = replacements;
+        replacements[1].expected_job_id = second.id.clone();
+        store.replace_cancelled_archive_jobs(&replacements).unwrap();
+        let rebuilt = store.archive_job(&first_hash).unwrap().unwrap();
+        assert_eq!(rebuilt.id, first_replacement.id);
+        assert_eq!(rebuilt.state, ArchiveJobState::Planned.as_str());
+        assert_eq!(
+            destination_reservation_key(&store, &first_hash).as_deref(),
+            Some("local:sampled-first")
+        );
+        assert!(store
+            .archive_events(Some(&first_hash), 10)
+            .unwrap()
+            .iter()
+            .any(|event| event.operation == "fingerprint_rebuild"));
     }
 
     #[test]

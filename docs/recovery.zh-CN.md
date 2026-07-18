@@ -149,6 +149,13 @@ layout-v2 本地 job 目录为 `<workspace_root>/<job-id>`，payload 是其 `pay
 绑定 device、inode、纳秒 mtime/ctime、mode、路径和长度；复制完成后会再次校验，发布的 mode 会清除
 特殊位。`cleaning` 只能删除全身份仍匹配的条目；被替换、新增或变更条目会停止恢复。
 
+新任务还会冻结 `sampled_sha256_100x1m_v1` 内容身份。文件不超过 100 MiB 时完整读取；更大的
+文件平均划分为 100 个区间，并在每个区间中心读取 1 MiB，因此每个文件在每个检查点最多读取
+100 MiB。只有创建任务、workspace 复制完成且优化开始前、删除源文件前会读取内容；其他状态边界
+只复核冻结的路径、布局、大小、device/inode、时间戳和 mode。摘要方案字段缺失的旧快照会被识别为
+已退役的 `full_sha256_v1` 身份，但不再执行完整文件哈希。非终态旧任务会安全失败，只有符合下述条件、
+在 detach 前取消的任务才能离线重建。
+
 对于新的 layout-v2 rclone 任务，SQLite 中的 `staging` 始终是外部**本地** workspace
 payload；`destination` 是 FUSE 挂载命名空间内的最终记账路径。目标快照会冻结
 `publish_protocol: incomplete_rename_v2` 与 `remote_root`。旧 catalog 或快照中可以继续保留
@@ -220,8 +227,17 @@ qb jobs cancel <完整任务哈希>
 其它终态或兼容状态也不能取消。命令会打印所有固定路径，不修改 qB，也不删除任何文件。
 取消 `detached` 或 `optimized` 后，任何已经部分清理/重封装的源、本地 workspace 和远端
 incomplete 路径都由运维人员接管，qb-manager 不再自动协调它们。`cancelled` 是终态，不是
-暂停：当前没有归档 job 的 resume/retry CLI，正常扫描也不会重启该归档记录，包括相同哈希
-被取消的 `planned` job。
+暂停，正常扫描不会重启该记录。唯一例外是显式离线迁移从未 detach 的旧完整哈希任务：
+
+```bash
+qb jobs rebuild-planned \
+  --hash <完整任务哈希> \
+  --fingerprint sampled_sha256_100x1m_v1 --yes
+```
+
+执行前必须停止 daemon，并设置 `archive.enabled=false`。命令要求精确 torrent 仍附着且符合归档
+资格，验证冻结元数据未变、workspace/claim/destination 均不存在，然后原子分配新 job ID 和 sampled
+基线。它不能恢复已取消的 `detached` 或 `optimized` 工作。
 
 ## 媒体库 catalog 故障
 

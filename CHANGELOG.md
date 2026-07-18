@@ -5,6 +5,15 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- New archives bind file content with `sampled_sha256_100x1m_v1`: files up to 100 MiB are read in
+  full, while larger files read 1 MiB from the center of each of 100 equal intervals. Intermediate
+  phase checks use frozen path/layout/device/inode/timestamp/mode metadata instead of rehashing.
+- Retired full-file SHA-256 execution. Legacy full-hash identities remain recognizable but fail
+  closed when content verification is required; an offline, exact-hash `jobs rebuild-planned`
+  command can replace cancelled, never-detached jobs with new sampled-baseline job identities.
+
 ## [2.0.0-rc.3] - 2026-07-18
 
 ### Changed

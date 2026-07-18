@@ -178,6 +178,15 @@ device, inode, nanosecond mtime/ctime, mode, path, and length. Copy completion r
 and published modes have special bits removed. During `cleaning`, only entries whose full identity
 still matches are eligible for deletion; a replaced, new, or changed entry stops recovery.
 
+New jobs also freeze `sampled_sha256_100x1m_v1` content identities. Files up to 100 MiB are read in
+full; larger files are divided into 100 equal intervals and 1 MiB is read at each interval center,
+for at most 100 MiB per file and checkpoint. Content is read only while creating the job, verifying
+the completed workspace copy before optimization, and immediately before source deletion. Other
+phase boundaries recheck the frozen path, layout, size, device/inode, timestamps, and mode. Older
+snapshots without a digest-scheme field are recognized as retired `full_sha256_v1` identities, but
+the full-file implementation is no longer executed. A nonterminal legacy task fails closed until
+it is reviewed or an eligible cancelled pre-detach task is rebuilt offline as described below.
+
 For a new layout-v2 rclone job, SQLite `staging` is always the external **local** workspace payload;
 `destination` is the final bookkeeping path in the FUSE mount namespace. The target snapshot
 freezes `publish_protocol: incomplete_rename_v2` and `remote_root`. The legacy
@@ -265,9 +274,20 @@ have crossed the destination commit boundary and must retain their verification/
 Other terminal or compatibility states are also not cancellable. The command prints every
 recorded path and changes no qB or filesystem data. After cancelling `detached` or `optimized`, the
 operator owns any partially cleaned/remuxed source, local workspace, and remote incomplete path;
-qb-manager will not reconcile them automatically. `cancelled` is a terminal state, not a pause:
-there is currently no archive-job resume/retry CLI, and normal scans do not restart that archive
-record, including a cancelled `planned` job for the same hash.
+qb-manager will not reconcile them automatically. `cancelled` is a terminal state, not a pause,
+and normal scans do not restart it. The sole exception is the explicit offline migration for a
+cancelled, never-detached full-hash task:
+
+```bash
+qb jobs rebuild-planned \
+  --hash <full-torrent-hash> \
+  --fingerprint sampled_sha256_100x1m_v1 --yes
+```
+
+Stop the daemon first and set `archive.enabled=false`. The command requires the exact torrent to
+remain attached and eligible, verifies unchanged frozen metadata and the absence of workspace,
+claim, and destination artifacts, then atomically assigns a new job ID and sampled baseline. It is
+not a recovery path for cancelled `detached` or `optimized` work.
 
 ## Library catalog failure
 

@@ -336,6 +336,18 @@ enum JobsCommand {
         /// Full torrent hash; no qBittorrent or filesystem data is changed.
         hash: String,
     },
+    /// Replace cancelled pre-detach full-hash jobs with new sampled-fingerprint job identities.
+    RebuildPlanned {
+        /// Exact full torrent hash; repeat --hash for an all-or-nothing batch.
+        #[arg(long = "hash", required = true, action = clap::ArgAction::Append)]
+        hashes: Vec<String>,
+        /// The only supported replacement fingerprint protocol.
+        #[arg(long, default_value = "sampled_sha256_100x1m_v1")]
+        fingerprint: String,
+        /// Confirm the offline durable-job replacement.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1095,7 +1107,7 @@ async fn run() -> Result<()> {
             std::process::exit(code);
         }
         Commands::Doctor { json } => run_doctor(&cfg, json).await,
-        Commands::Jobs { command } => run_jobs(&cfg, command),
+        Commands::Jobs { command } => run_jobs(&cfg, command).await,
         Commands::Lib { command } => run_lib(&cli.config, &cfg, command).await,
         Commands::Set { .. } => unreachable!("handled before effective config loading"),
         Commands::Torrent { command } => run_torrent_cli(&cfg, command).await,
@@ -3519,14 +3531,17 @@ fn secret_permissions(path: &Path) -> Result<bool> {
     Ok(std::fs::metadata(path)?.is_file())
 }
 
-fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
+async fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
     if !cfg.runtime.state_db.is_file() {
         bail!(
             "state database does not exist: {}",
             cfg.runtime.state_db.display()
         );
     }
-    if !matches!(&command, JobsCommand::List { .. }) {
+    if !matches!(
+        &command,
+        JobsCommand::List { .. } | JobsCommand::RebuildPlanned { .. }
+    ) {
         cfg.require_mutation("CLI durable job mutation")?;
     }
     let _instance_lock = qb_manager::state::InstanceLock::acquire(&cfg.runtime.state_db)?;
@@ -3641,6 +3656,50 @@ fn run_jobs(cfg: &Config, command: JobsCommand) -> Result<()> {
                 Tone::Success,
                 "safe",
                 "No qBittorrent or filesystem data was changed",
+            );
+        }
+        JobsCommand::RebuildPlanned {
+            hashes,
+            fingerprint,
+            yes,
+        } => {
+            if !yes {
+                bail!("planned fingerprint rebuild requires --yes");
+            }
+            if fingerprint != "sampled_sha256_100x1m_v1" {
+                bail!(
+                    "unsupported replacement fingerprint {fingerprint:?}; expected sampled_sha256_100x1m_v1"
+                );
+            }
+            if cfg.archive.enabled {
+                bail!("planned fingerprint rebuild requires archive.enabled=false");
+            }
+            let mut client = QbClient::new(cfg)?;
+            let rebuilt = qb_manager::archive::rebuild_cancelled_planned_fingerprints(
+                cfg,
+                &state,
+                &mut client,
+                &hashes,
+            )
+            .await?;
+            print_cli_heading("ARCHIVE FINGERPRINT JOBS REBUILT");
+            for item in rebuilt {
+                print_cli_result(
+                    Tone::Success,
+                    "rebuilt",
+                    format!(
+                        "{} · {} -> {} · {} bytes planned",
+                        qb_manager::qb::short_hash(&item.hash),
+                        item.old_job_id,
+                        item.new_job_id,
+                        item.planned_fingerprint_bytes
+                    ),
+                );
+            }
+            print_cli_result(
+                Tone::Warning,
+                "sealed",
+                "Keep archive.enabled=false until the rebuilt snapshots are audited",
             );
         }
     }
@@ -8378,6 +8437,27 @@ mod cli_tests {
             Some(Commands::Jobs {
                 command: JobsCommand::List { json: true }
             })
+        ));
+        let cli = Cli::try_parse_from([
+            "qb",
+            "jobs",
+            "rebuild-planned",
+            "--hash",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--hash",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Jobs {
+                command: JobsCommand::RebuildPlanned {
+                    hashes,
+                    yes: true,
+                    ..
+                }
+            }) if hashes.len() == 2
         ));
         let cli = Cli::try_parse_from(["qb", "lib", "use", "cloud-main", "--all"]).unwrap();
         assert!(matches!(

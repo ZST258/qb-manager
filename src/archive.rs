@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,8 @@ use crate::library::{require_rclone_config_writable, CatalogStore, Library, Libr
 use crate::qb::{is_eligible, QbClient, Torrent, TorrentFile};
 use crate::state::{
     ArchiveActivity, ArchiveEvent, ArchiveJobCreateOutcome, ArchiveJobRecord,
-    ArchiveJobReplanOutcome, ArchiveJobState, ArchiveProgress, StateStore,
+    ArchiveJobReplanOutcome, ArchiveJobState, ArchiveProgress, CancelledArchiveJobReplacement,
+    StateStore,
 };
 use crate::{
     archive_backend::{
@@ -34,6 +35,15 @@ use crate::{
 pub struct ArchiveManifest {
     pub files: Vec<TorrentFile>,
     pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArchiveFingerprintRebuildResult {
+    pub hash: String,
+    pub old_job_id: String,
+    pub new_job_id: String,
+    pub fingerprint_scheme: String,
+    pub planned_fingerprint_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +113,10 @@ struct SourcePathIdentity {
     /// This stays optional so cleanup manifests persisted by older releases remain readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content_sha256: Option<String>,
+    /// Missing on manifests written before digest schemes were introduced; those digests are
+    /// the historical full-file SHA-256 and must never be silently upgraded in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_digest_scheme: Option<ContentDigestScheme>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +132,23 @@ struct SourcePathIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unix_mode: Option<u32>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ContentDigestScheme {
+    #[serde(rename = "full_sha256_v1")]
+    /// Wire compatibility only. The full-file implementation is intentionally retired; a live
+    /// verification request for this scheme fails closed instead of reading the file.
+    FullSha256V1,
+    #[serde(rename = "sampled_sha256_100x1m_v1")]
+    SampledSha256100x1mV1,
+}
+
+const SAMPLED_SHA256_SEGMENTS: u64 = 100;
+const SAMPLED_SHA256_SEGMENT_BYTES: u64 = 1024 * 1024;
+const SAMPLED_SHA256_FULL_FILE_MAX_BYTES: u64 =
+    SAMPLED_SHA256_SEGMENTS * SAMPLED_SHA256_SEGMENT_BYTES;
+const SAMPLED_SHA256_PROTOCOL: &[u8] = b"sampled_sha256_100x1m_v1\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -431,6 +462,248 @@ pub async fn enqueue_archive_to_library(
     Ok(persisted)
 }
 
+/// Rebuild explicitly selected cancelled, never-detached jobs as new sampled-fingerprint jobs.
+/// The daemon must be offline (enforced by the CLI instance lock) and archive intake must remain
+/// disabled until every replacement is durably installed.
+pub async fn rebuild_cancelled_planned_fingerprints(
+    cfg: &Config,
+    state: &StateStore,
+    client: &mut QbClient,
+    hashes: &[String],
+) -> Result<Vec<ArchiveFingerprintRebuildResult>> {
+    if cfg.archive.enabled {
+        bail!("planned fingerprint rebuild requires archive.enabled=false");
+    }
+    if hashes.is_empty() {
+        bail!("planned fingerprint rebuild requires at least one exact torrent hash");
+    }
+    let mut unique = std::collections::HashSet::with_capacity(hashes.len());
+    let mut prepared = Vec::with_capacity(hashes.len());
+    let mut results = Vec::with_capacity(hashes.len());
+
+    for hash in hashes {
+        crate::qb::validate_full_hash(hash)?;
+        let normalized = hash.to_ascii_lowercase();
+        if !unique.insert(normalized) {
+            bail!("planned fingerprint rebuild contains a duplicate torrent hash");
+        }
+        let old = state
+            .archive_job(hash)?
+            .with_context(|| format!("cancelled archive job not found: {hash}"))?;
+        if ArchiveJobState::parse(&old.state)? != ArchiveJobState::Cancelled
+            || old.layout_version != 2
+        {
+            bail!(
+                "archive job {} must be a cancelled layout-v2 task before rebuilding",
+                old.hash
+            );
+        }
+        let old_snapshot_json = old.target_snapshot_json.clone();
+        let mut snapshot: ArchiveTargetSnapshot = serde_json::from_str(&old_snapshot_json)
+            .context("parse cancelled archive target snapshot for fingerprint rebuild")?;
+        let old_cleanup = snapshot
+            .source_cleanup_manifest
+            .as_ref()
+            .context("cancelled archive task has no source baseline")?;
+        validate_source_cleanup_manifest(old_cleanup)?;
+        ensure_cleanup_uses_retired_full_sha256(old_cleanup)?;
+        if old_cleanup.root_identity.canonical_path != Path::new(&old.source) {
+            bail!("cancelled archive source baseline belongs to a different path");
+        }
+
+        validate_cancelled_rebuild_paths(cfg, &old, &snapshot)?;
+        let live = client
+            .torrent_by_hash(&old.hash)
+            .await?
+            .with_context(|| format!("torrent {} is not attached in qBittorrent", old.hash))?;
+        validate_live_torrent_before_detach(cfg, &live, &old)?;
+        let current_metadata = capture_cleanup_metadata_for_job(&old, &snapshot)?;
+        if !source_cleanup_manifest_metadata_matches(&current_metadata, old_cleanup) {
+            bail!(
+                "cancelled archive source metadata changed since its original planned baseline: {}",
+                old.source
+            );
+        }
+
+        let files = client
+            .list_files(&old.hash)
+            .await
+            .context("recapture qBittorrent manifest for sampled fingerprint rebuild")?;
+        let total_bytes = files
+            .iter()
+            .filter_map(|file| u64::try_from(file.size).ok())
+            .sum();
+        let manifest = ArchiveManifest { files, total_bytes };
+        ensure_manifest_has_content(cfg, &manifest)?;
+
+        let source = PathBuf::from(&old.source);
+        let destination_root = snapshot.library.root().to_path_buf();
+        let cleanup =
+            capture_source_cleanup_for_target(&snapshot.library, &source, &destination_root)?;
+        if cleanup.layout != old_cleanup.layout {
+            bail!("cancelled archive source layout changed before sampled fingerprint rebuild");
+        }
+        let new_job_id = Uuid::new_v4().simple().to_string();
+        let staging = archive_workspace_payload(&snapshot.library, &new_job_id)?;
+        snapshot.rclone_manifest = None;
+        snapshot.source_cleanup_manifest = Some(cleanup.clone());
+        snapshot.local_root_identity =
+            local_root_identity_for_target(&snapshot.library, &destination_root)?;
+        snapshot.workspace_root_identity = Some(current_local_root_identity(
+            snapshot.library.workspace_root(),
+        )?);
+        let now = archive_now_unix();
+        let replacement = ArchiveJobRecord {
+            id: new_job_id.clone(),
+            hash: old.hash.clone(),
+            state: ArchiveJobState::Planned.as_str().to_string(),
+            source: old.source.clone(),
+            destination: old.destination.clone(),
+            staging: staging.to_string_lossy().into_owned(),
+            manifest_json: serde_json::to_string(&manifest)?,
+            codec_ok: old.codec_ok,
+            last_error: None,
+            library_id: old.library_id.clone(),
+            library_kind: old.library_kind.clone(),
+            catalog_revision: old.catalog_revision,
+            catalog_digest: old.catalog_digest.clone(),
+            route_source: old.route_source.clone(),
+            target_snapshot_json: encode_archive_target_snapshot(&snapshot)?,
+            attempts: 0,
+            next_attempt: 0,
+            layout_version: 2,
+            display_name: live.name.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        let reservation_key =
+            archive_destination_reservation_key(&snapshot.library, Path::new(&old.destination))?;
+        let planned_fingerprint_bytes = cleanup
+            .layout
+            .files
+            .iter()
+            .map(|entry| entry.size.min(SAMPLED_SHA256_FULL_FILE_MAX_BYTES))
+            .sum();
+        prepared.push(CancelledArchiveJobReplacement {
+            expected_job_id: old.id.clone(),
+            expected_target_snapshot_json: old_snapshot_json,
+            replacement,
+            reservation_key,
+            audit_event_id: Uuid::new_v4().simple().to_string(),
+            audit_message: format!(
+                "cancelled pre-detach job {} replaced by {} with sampled_sha256_100x1m_v1",
+                old.id, new_job_id
+            ),
+        });
+        results.push(ArchiveFingerprintRebuildResult {
+            hash: old.hash,
+            old_job_id: old.id,
+            new_job_id,
+            fingerprint_scheme: "sampled_sha256_100x1m_v1".to_string(),
+            planned_fingerprint_bytes,
+        });
+    }
+
+    // Close the capture-to-CAS window with another metadata/path/qB pass. The later detach gate
+    // repeats these checks again before any qBittorrent or filesystem mutation.
+    for item in &prepared {
+        let job = &item.replacement;
+        let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
+        validate_cancelled_rebuild_paths(cfg, job, &snapshot)?;
+        let expected = snapshot
+            .source_cleanup_manifest
+            .as_ref()
+            .context("replacement archive task lost its sampled source baseline")?;
+        let current = capture_cleanup_metadata_for_job(job, &snapshot)?;
+        if !source_cleanup_manifest_metadata_matches(&current, expected) {
+            bail!(
+                "archive source changed after sampled fingerprint capture: {}",
+                job.source
+            );
+        }
+        let live = client.torrent_by_hash(&job.hash).await?.with_context(|| {
+            format!("torrent {} disappeared after fingerprint capture", job.hash)
+        })?;
+        validate_live_torrent_before_detach(cfg, &live, job)?;
+    }
+    state.replace_cancelled_archive_jobs(&prepared)?;
+    Ok(results)
+}
+
+fn ensure_cleanup_uses_retired_full_sha256(cleanup: &SourceCleanupManifest) -> Result<()> {
+    let mut legacy_digests = 0usize;
+    for identity in &cleanup.file_identities {
+        if identity.content_sha256.is_none() {
+            bail!("cancelled archive source identity has no content digest");
+        }
+        match identity.content_digest_scheme {
+            None | Some(ContentDigestScheme::FullSha256V1) => legacy_digests += 1,
+            Some(ContentDigestScheme::SampledSha256100x1mV1) => {
+                bail!("cancelled archive job already uses sampled_sha256_100x1m_v1")
+            }
+        }
+    }
+    if legacy_digests == 0 {
+        bail!("cancelled archive job has no retired full_sha256_v1 identities");
+    }
+    Ok(())
+}
+
+fn capture_cleanup_metadata_for_job(
+    job: &ArchiveJobRecord,
+    snapshot: &ArchiveTargetSnapshot,
+) -> Result<SourceCleanupManifest> {
+    let source = Path::new(&job.source);
+    match job.library_kind.as_str() {
+        "local" => capture_local_cleanup_manifest_metadata(source, snapshot.library.root()),
+        "rclone_mount" => capture_source_cleanup_manifest_metadata(source),
+        other => bail!("unsupported archive library kind {other:?}"),
+    }
+}
+
+fn validate_cancelled_rebuild_paths(
+    cfg: &Config,
+    job: &ArchiveJobRecord,
+    snapshot: &ArchiveTargetSnapshot,
+) -> Result<()> {
+    if path_entry_exists(Path::new(&job.destination))? {
+        bail!(
+            "cancelled archive destination already exists: {}",
+            job.destination
+        );
+    }
+    match job.library_kind.as_str() {
+        "local" => {
+            validate_local_source(cfg, Path::new(&job.source))?;
+            let paths = validated_local_job_paths(cfg, job)?;
+            for (path, label) in [
+                (&paths.workspace_job, "workspace job"),
+                (&paths.staging, "workspace payload"),
+                (&paths.claim, "destination claim"),
+            ] {
+                if path_entry_exists(path)? {
+                    bail!(
+                        "cancelled archive {label} exists; task was not side-effect free: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        "rclone_mount" => {
+            validate_rclone_cleanup_source(cfg, Path::new(&job.source))?;
+            let (_, workspace_job, payload) = validated_workspace_job_paths(job, snapshot)?;
+            if path_entry_exists(&workspace_job)? || path_entry_exists(&payload)? {
+                bail!(
+                    "cancelled rclone archive workspace exists; task was not side-effect free: {}",
+                    workspace_job.display()
+                );
+            }
+        }
+        other => bail!("unsupported archive library kind {other:?}"),
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resume_archive_job(
     cfg: &Config,
@@ -705,15 +978,27 @@ fn replan_attached_job(
     let destination_root = prepare_destination_root(target, catalog_revision)?;
     let folder_name = destination_name(cfg, torrent, &source)?;
     let staging = archive_workspace_payload(target, &job.id)?;
+    let previous_snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
+        .context("parse attached archive snapshot before route replan")?;
+    let cleanup = previous_snapshot
+        .source_cleanup_manifest
+        .as_ref()
+        .context("attached archive job has no creation-time source identity")?;
+    validate_source_cleanup_manifest(cleanup)?;
+    let current = capture_cleanup_metadata_for_job(job, &previous_snapshot)?;
+    if !source_cleanup_manifest_metadata_matches(&current, cleanup) {
+        bail!("attached archive source changed before route replan");
+    }
+    let mut cleanup = cleanup.clone();
+    cleanup.local_same_filesystem = match target.kind() {
+        LibraryKind::Local => Some(same_filesystem(&source, &destination_root)?),
+        LibraryKind::RcloneMount => None,
+    };
     let target_snapshot = ArchiveTargetSnapshot {
         library: library_with_canonical_root(target, &destination_root),
         publish_protocol: ArchivePublishProtocol::IncompleteRenameV2,
         rclone_manifest: None,
-        source_cleanup_manifest: Some(capture_source_cleanup_for_target(
-            target,
-            &source,
-            &destination_root,
-        )?),
+        source_cleanup_manifest: Some(cleanup),
         local_root_identity: local_root_identity_for_target(target, &destination_root)?,
         workspace_root_identity: Some(current_local_root_identity(target.workspace_root())?),
     };
@@ -1084,15 +1369,18 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
     match job.library_kind.as_str() {
         "local" => {
             validate_local_source(cfg, &source)?;
-            let current = capture_local_cleanup_manifest(&source, snapshot.library.root())?;
-            if !source_cleanup_manifest_matches(&current, cleanup) {
+            let current =
+                capture_local_cleanup_manifest_metadata(&source, snapshot.library.root())?;
+            if !source_cleanup_manifest_metadata_matches(&current, cleanup) {
                 bail!("local archive source changed before workspace transfer");
             }
         }
         "rclone_mount" => {
             validate_rclone_cleanup_source(cfg, &source)?;
-            if !source_cleanup_manifest_matches(&capture_source_cleanup_manifest(&source)?, cleanup)
-            {
+            if !source_cleanup_manifest_metadata_matches(
+                &capture_source_cleanup_manifest_metadata(&source)?,
+                cleanup,
+            ) {
                 bail!("rclone archive source changed before workspace transfer");
             }
         }
@@ -1151,7 +1439,7 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
         )),
         Some(&payload),
     );
-    let copied_manifest = capture_source_cleanup_manifest(&payload)?;
+    let copied_manifest = capture_source_cleanup_manifest_like(&payload, false, cleanup)?;
     let copied = copied_manifest.layout.clone();
     if copied != cleanup.layout || !source_manifest_content_matches(&copied_manifest, cleanup) {
         bail!("workspace transfer verification does not match the frozen source layout/content");
@@ -1274,11 +1562,11 @@ fn verify_frozen_source_after_workspace_copy(
     expected: &SourceCleanupManifest,
 ) -> Result<()> {
     let current = match job.library_kind.as_str() {
-        "local" => capture_local_cleanup_manifest(source, snapshot.library.root())?,
-        "rclone_mount" => capture_source_cleanup_manifest(source)?,
+        "local" => capture_local_cleanup_manifest_metadata(source, snapshot.library.root())?,
+        "rclone_mount" => capture_source_cleanup_manifest_metadata(source)?,
         other => bail!("unsupported archive library kind {other:?}"),
     };
-    if !source_cleanup_manifest_matches(&current, expected) {
+    if !source_cleanup_manifest_metadata_matches(&current, expected) {
         bail!(
             "archive source changed during workspace transfer; copied payload will not be published"
         );
@@ -1926,37 +2214,20 @@ fn encode_archive_target_snapshot(snapshot: &ArchiveTargetSnapshot) -> Result<St
 }
 
 fn persist_local_cleanup_manifest(
-    cfg: &Config,
-    state: &StateStore,
+    _cfg: &Config,
+    _state: &StateStore,
     job: &ArchiveJobRecord,
 ) -> Result<ArchiveJobRecord> {
-    let mut persisted = job.clone();
-    let mut snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
+    let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
         .context("parse immutable local archive target snapshot")?;
     if let Some(cleanup) = &snapshot.source_cleanup_manifest {
         validate_source_cleanup_manifest(cleanup)?;
-        return Ok(persisted);
+        return Ok(job.clone());
     }
-    let source = PathBuf::from(&job.source);
-    validate_local_source(cfg, &source)?;
-    let LibraryBackend::Local { root, .. } = &snapshot.library.backend else {
-        bail!("local archive job contains a non-local target snapshot");
-    };
-    let cleanup = capture_local_cleanup_manifest(&source, root)?;
-    if cleanup.root_identity.canonical_path != source {
-        bail!("local cleanup manifest source path does not match its archive job");
+    if job.layout_version >= 2 {
+        bail!("layout-v2 local archive job has no creation-time source identity; refusing to regenerate its baseline");
     }
-    snapshot.source_cleanup_manifest = Some(cleanup);
-    let encoded = encode_archive_target_snapshot(&snapshot)?;
-    if !state.update_archive_target_snapshot_if_state(
-        &job.hash,
-        ArchiveJobState::Optimized,
-        &encoded,
-    )? {
-        bail!("local cleanup manifest persistence lost its optimized state CAS; source preserved");
-    }
-    persisted.target_snapshot_json = encoded;
-    Ok(persisted)
+    bail!("legacy local archive job has no creation-time source identity; full-file baseline regeneration is retired")
 }
 
 fn source_cleanup_manifest_from_job(job: &ArchiveJobRecord) -> Result<SourceCleanupManifest> {
@@ -2102,8 +2373,9 @@ fn reconcile_local_job(
             if !path_entry_exists(&paths.source)? {
                 bail!("layout-v2 archive source disappeared before publish");
             }
-            let current_cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
-            if !source_cleanup_manifest_matches(&current_cleanup, &cleanup) {
+            let current_cleanup =
+                capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
+            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup) {
                 bail!(
                     "layout-v2 archive source identity or content changed before publish; source preserved"
                 );
@@ -2191,8 +2463,9 @@ fn reconcile_local_job(
         remove_matching_claim(&job, &paths, &marker)?;
         if path_entry_exists(&paths.source)? {
             validate_local_source(cfg, &paths.source)?;
-            let current_cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
-            if !source_cleanup_manifest_matches(&current_cleanup, &cleanup)
+            let current_cleanup =
+                capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
+            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup)
                 || (job.layout_version < 2 && current_cleanup.layout != marker.payload)
             {
                 bail!(
@@ -2338,8 +2611,8 @@ fn transfer_local(job: &ArchiveJobRecord, paths: &LocalJobPaths) -> Result<Local
     validate_archive_tree_root(&paths.source, "local archive source")?;
     ensure_source_marker_name_is_free(&paths.source)?;
     let expected_cleanup = source_cleanup_manifest_from_job(job)?;
-    let current_cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
-    if !source_cleanup_manifest_matches(&current_cleanup, &expected_cleanup) {
+    let current_cleanup = capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
+    if !source_cleanup_manifest_metadata_matches(&current_cleanup, &expected_cleanup) {
         bail!("local archive source identity changed after optimization; refusing transfer");
     }
     let payload = current_cleanup.layout.clone();
@@ -2530,8 +2803,8 @@ fn commit_local_staging(
         if !path_entry_exists(&paths.source)? {
             bail!("layout-v2 archive source disappeared at the publish boundary");
         }
-        let current_cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
-        if !source_cleanup_manifest_matches(&current_cleanup, &cleanup) {
+        let current_cleanup = capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
+        if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup) {
             bail!(
                 "layout-v2 archive source identity or content changed at the publish boundary; source preserved"
             );
@@ -2751,7 +3024,23 @@ fn reconcile_rclone_job(
         && (snapshot.rclone_manifest.is_none() || snapshot.source_cleanup_manifest.is_none())
     {
         validate_rclone_cleanup_source(cfg, &source)?;
-        let cleanup = capture_source_cleanup_manifest(&source)?;
+        let cleanup = match snapshot.source_cleanup_manifest.as_ref() {
+            Some(expected) => {
+                let current = capture_source_cleanup_manifest_metadata(&source)?;
+                if !source_cleanup_manifest_metadata_matches(&current, expected) {
+                    bail!(
+                        "persisted rclone cleanup identity no longer matches the optimized source"
+                    );
+                }
+                expected.clone()
+            }
+            None if job.layout_version >= 2 => {
+                bail!("layout-v2 rclone archive job has no creation-time source identity; refusing to regenerate its baseline")
+            }
+            None => {
+                bail!("legacy rclone archive job has no creation-time source identity; full-file baseline regeneration is retired")
+            }
+        };
         if cleanup.layout.file_count == 0 {
             bail!("optimized archive source is empty");
         }
@@ -2767,13 +3056,6 @@ fn reconcile_rclone_job(
             .is_some_and(|existing| existing != &manifest)
         {
             bail!("persisted rclone manifest no longer matches the optimized source");
-        }
-        if snapshot
-            .source_cleanup_manifest
-            .as_ref()
-            .is_some_and(|existing| !source_cleanup_manifest_matches(&cleanup, existing))
-        {
-            bail!("persisted rclone cleanup identity no longer matches the optimized source");
         }
         snapshot.rclone_manifest = Some(manifest);
         snapshot.source_cleanup_manifest = Some(cleanup);
@@ -3088,7 +3370,10 @@ fn verify_complete_rclone_cleanup_source(
 ) -> Result<()> {
     validate_rclone_cleanup_source(cfg, source)?;
     validate_source_cleanup_manifest(expected)?;
-    if !source_cleanup_manifest_matches(&capture_source_cleanup_manifest(source)?, expected) {
+    if !source_cleanup_manifest_metadata_matches(
+        &capture_source_cleanup_manifest_metadata(source)?,
+        expected,
+    ) {
         bail!("committed rclone source identity/layout changed; cleanup not authorized");
     }
     Ok(())
@@ -3136,7 +3421,7 @@ fn remove_authorized_rclone_source(
             .context("rclone cleanup file identity is missing")?;
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
-            || !file_matches_identity(&path, &metadata, identity)?
+            || !metadata_matches_identity(&metadata, identity)
         {
             bail!(
                 "rclone cleaning source file identity changed {}; refusing deletion",
@@ -3190,7 +3475,7 @@ fn remove_authorized_rclone_source(
             || !file_matches_identity(&path, &metadata, identity)?
         {
             bail!(
-                "rclone cleanup file changed after verification; refusing to remove {}",
+                "rclone cleanup file identity changed after content verification; refusing to remove {}",
                 path.display()
             );
         }
@@ -3527,6 +3812,7 @@ fn source_path_identity(relative: &Path, metadata: &fs::Metadata) -> SourcePathI
     SourcePathIdentity {
         relative_path_hex: hex_encode(os_str_bytes(relative.as_os_str()).as_ref()),
         content_sha256: None,
+        content_digest_scheme: None,
         device,
         inode,
         mtime_sec,
@@ -3565,7 +3851,32 @@ fn metadata_unix_identity(_metadata: &fs::Metadata) -> UnixMetadataIdentity {
     (None, None, None, None, None)
 }
 
-fn stable_file_content_sha256(path: &Path, expected_metadata: &fs::Metadata) -> Result<String> {
+fn sampled_sha256_ranges(file_size: u64) -> Vec<(u64, u64)> {
+    if file_size <= SAMPLED_SHA256_FULL_FILE_MAX_BYTES {
+        return vec![(0, file_size)];
+    }
+    (0..SAMPLED_SHA256_SEGMENTS)
+        .map(|index| {
+            let boundary = |part: u64| {
+                u64::try_from(
+                    u128::from(file_size) * u128::from(part) / u128::from(SAMPLED_SHA256_SEGMENTS),
+                )
+                .unwrap_or(file_size)
+            };
+            let interval_start = boundary(index);
+            let interval_end = boundary(index + 1);
+            let offset =
+                interval_start + (interval_end - interval_start - SAMPLED_SHA256_SEGMENT_BYTES) / 2;
+            (offset, SAMPLED_SHA256_SEGMENT_BYTES)
+        })
+        .collect()
+}
+
+fn stable_file_content_digest(
+    path: &Path,
+    expected_metadata: &fs::Metadata,
+    scheme: ContentDigestScheme,
+) -> Result<String> {
     if expected_metadata.file_type().is_symlink() || !expected_metadata.is_file() {
         bail!(
             "content identity target is not a regular file: {}",
@@ -3593,16 +3904,49 @@ fn stable_file_content_sha256(path: &Path, expected_metadata: &fs::Metadata) -> 
     }
 
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("hash content identity target {}", path.display()))?;
-        if read == 0 {
-            break;
+    // One MiB keeps each sampled range to a single read on the common path while retaining one
+    // allocation and one open file descriptor for the complete fingerprint task.
+    let mut buffer =
+        vec![0_u8; usize::try_from(SAMPLED_SHA256_SEGMENT_BYTES).unwrap_or(1024 * 1024)];
+    let sampled_bytes = match scheme {
+        ContentDigestScheme::FullSha256V1 => {
+            bail!(
+                "full_sha256_v1 content verification is retired; legacy task requires offline review: {}",
+                path.display()
+            )
         }
-        digest.update(&buffer[..read]);
-    }
+        ContentDigestScheme::SampledSha256100x1mV1 => {
+            digest.update(SAMPLED_SHA256_PROTOCOL);
+            digest.update(opened_before.len().to_be_bytes());
+            let ranges = sampled_sha256_ranges(opened_before.len());
+            let sampled_bytes = ranges.iter().map(|(_, length)| length).sum::<u64>();
+            for (index, (offset, length)) in ranges.into_iter().enumerate() {
+                file.seek(SeekFrom::Start(offset)).with_context(|| {
+                    format!("seek sampled content identity target {}", path.display())
+                })?;
+                digest.update(u64::try_from(index).unwrap_or(u64::MAX).to_be_bytes());
+                digest.update(offset.to_be_bytes());
+                digest.update(length.to_be_bytes());
+                let mut remaining = length;
+                while remaining > 0 {
+                    let wanted =
+                        usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+                    let read = file.read(&mut buffer[..wanted]).with_context(|| {
+                        format!("hash sampled content identity target {}", path.display())
+                    })?;
+                    if read == 0 {
+                        bail!(
+                            "content identity target was truncated while hashing: {}",
+                            path.display()
+                        );
+                    }
+                    digest.update(&buffer[..read]);
+                    remaining -= u64::try_from(read).unwrap_or(remaining);
+                }
+            }
+            sampled_bytes
+        }
+    };
 
     let opened_after = file.metadata().with_context(|| {
         format!(
@@ -3620,6 +3964,13 @@ fn stable_file_content_sha256(path: &Path, expected_metadata: &fs::Metadata) -> 
             path.display()
         );
     }
+    info!(
+        scheme = "sampled_sha256_100x1m_v1",
+        file_size = opened_before.len(),
+        sampled_bytes,
+        path = %path.display(),
+        "archive content fingerprint captured"
+    );
     Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -3641,16 +3992,49 @@ fn file_content_matches_identity(
         // timestamp/inode semantics. New manifests always take the stronger branch below.
         return Ok(true);
     };
-    Ok(stable_file_content_sha256(path, metadata)? == expected_sha256)
+    let scheme = expected
+        .content_digest_scheme
+        .unwrap_or(ContentDigestScheme::FullSha256V1);
+    if scheme == ContentDigestScheme::FullSha256V1 {
+        bail!(
+            "full_sha256_v1 content verification is retired; legacy task requires offline review: {}",
+            path.display()
+        );
+    }
+    Ok(stable_file_content_digest(path, metadata, scheme)? == expected_sha256)
 }
 
 fn capture_source_cleanup_manifest(source: &Path) -> Result<SourceCleanupManifest> {
-    capture_source_cleanup_manifest_filtered(source, false)
+    capture_source_cleanup_manifest_filtered_with_content(source, false, ContentCapture::New)
 }
 
-fn capture_source_cleanup_manifest_filtered(
+fn capture_source_cleanup_manifest_metadata(source: &Path) -> Result<SourceCleanupManifest> {
+    capture_source_cleanup_manifest_filtered_with_content(source, false, ContentCapture::None)
+}
+
+fn capture_source_cleanup_manifest_like(
     source: &Path,
     ignore_root_marker: bool,
+    expected: &SourceCleanupManifest,
+) -> Result<SourceCleanupManifest> {
+    capture_source_cleanup_manifest_filtered_with_content(
+        source,
+        ignore_root_marker,
+        ContentCapture::Expected(expected),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ContentCapture<'a> {
+    New,
+    Expected(&'a SourceCleanupManifest),
+    None,
+}
+
+fn capture_source_cleanup_manifest_filtered_with_content(
+    source: &Path,
+    ignore_root_marker: bool,
+    content_capture: ContentCapture<'_>,
 ) -> Result<SourceCleanupManifest> {
     let root_identity = current_source_root_identity(source)?;
     let (layout, directories) = tree_layout_and_directories_filtered(source, ignore_root_marker)?;
@@ -3673,10 +4057,31 @@ fn capture_source_cleanup_manifest_filtered(
                 path.display()
             );
         }
-        let content_sha256 = stable_file_content_sha256(&path, &metadata)
-            .with_context(|| format!("capture cleanup content identity for {}", path.display()))?;
         let mut identity = source_path_identity(relative, &metadata);
-        identity.content_sha256 = Some(content_sha256);
+        let scheme = match content_capture {
+            ContentCapture::New => Some(ContentDigestScheme::SampledSha256100x1mV1),
+            ContentCapture::Expected(expected) => {
+                let frozen = expected_path_identity(&expected.file_identities, relative)
+                    .context("expected cleanup content identity is missing")?;
+                identity.content_digest_scheme = frozen.content_digest_scheme;
+                frozen.content_sha256.as_ref().map(|_| {
+                    frozen
+                        .content_digest_scheme
+                        .unwrap_or(ContentDigestScheme::FullSha256V1)
+                })
+            }
+            ContentCapture::None => None,
+        };
+        if let Some(scheme) = scheme {
+            identity.content_sha256 = Some(
+                stable_file_content_digest(&path, &metadata, scheme).with_context(|| {
+                    format!("capture cleanup content identity for {}", path.display())
+                })?,
+            );
+            if matches!(content_capture, ContentCapture::New) {
+                identity.content_digest_scheme = Some(scheme);
+            }
+        }
         file_identities.push(identity);
     }
     let mut directory_identities = Vec::with_capacity(directories.len());
@@ -3708,6 +4113,15 @@ fn capture_local_cleanup_manifest(
     target_root: &Path,
 ) -> Result<SourceCleanupManifest> {
     let mut manifest = capture_source_cleanup_manifest(source)?;
+    manifest.local_same_filesystem = Some(same_filesystem(source, target_root)?);
+    Ok(manifest)
+}
+
+fn capture_local_cleanup_manifest_metadata(
+    source: &Path,
+    target_root: &Path,
+) -> Result<SourceCleanupManifest> {
+    let mut manifest = capture_source_cleanup_manifest_metadata(source)?;
     manifest.local_same_filesystem = Some(same_filesystem(source, target_root)?);
     Ok(manifest)
 }
@@ -3751,6 +4165,9 @@ fn validate_source_cleanup_manifest(manifest: &SourceCleanupManifest) -> Result<
             "source file",
         )?;
         validate_optional_content_sha256(identity.content_sha256.as_deref(), "source file")?;
+        if identity.content_sha256.is_none() && identity.content_digest_scheme.is_some() {
+            bail!("source file cleanup identity has a digest scheme without a digest");
+        }
     }
     for (identity, relative_path_hex) in manifest
         .directory_identities
@@ -3769,7 +4186,7 @@ fn validate_source_cleanup_manifest(manifest: &SourceCleanupManifest) -> Result<
             identity.unix_mode,
             "source directory",
         )?;
-        if identity.content_sha256.is_some() {
+        if identity.content_sha256.is_some() || identity.content_digest_scheme.is_some() {
             bail!("source directory cleanup identity cannot contain a content digest");
         }
     }
@@ -4030,6 +4447,7 @@ fn source_path_identity_matches(
 ) -> bool {
     current.relative_path_hex == expected.relative_path_hex
         && optional_content_identity_matches(&current.content_sha256, &expected.content_sha256)
+        && current.content_digest_scheme == expected.content_digest_scheme
         && current.device == expected.device
         && current.inode == expected.inode
         && optional_unix_identity_matches(
@@ -4047,7 +4465,7 @@ fn source_path_identity_matches(
         )
 }
 
-fn source_cleanup_manifest_matches(
+fn source_cleanup_manifest_metadata_matches(
     current: &SourceCleanupManifest,
     expected: &SourceCleanupManifest,
 ) -> bool {
@@ -4059,7 +4477,24 @@ fn source_cleanup_manifest_matches(
             .file_identities
             .iter()
             .zip(&expected.file_identities)
-            .all(|(current, expected)| source_path_identity_matches(current, expected))
+            .all(|(current, expected)| {
+                current.relative_path_hex == expected.relative_path_hex
+                    && current.device == expected.device
+                    && current.inode == expected.inode
+                    && optional_unix_identity_matches(
+                        current.mtime_sec,
+                        current.mtime_nsec,
+                        current.ctime_sec,
+                        current.ctime_nsec,
+                        current.unix_mode,
+                        expected.mtime_sec,
+                        expected.mtime_nsec,
+                        expected.ctime_sec,
+                        expected.ctime_nsec,
+                        expected.unix_mode,
+                        true,
+                    )
+            })
         && current.directory_identities.len() == expected.directory_identities.len()
         && current
             .directory_identities
@@ -4080,6 +4515,7 @@ fn source_manifest_content_matches(
             .zip(&expected.file_identities)
             .all(|(current, expected)| {
                 current.relative_path_hex == expected.relative_path_hex
+                    && current.content_digest_scheme == expected.content_digest_scheme
                     && optional_content_identity_matches(
                         &current.content_sha256,
                         &expected.content_sha256,
@@ -4100,9 +4536,9 @@ fn verify_renamed_local_payload_identity(
             .source
             .file_name()
             .context("single-file archive source has no filename")?;
-        capture_source_cleanup_manifest(&container.join(file_name))?
+        capture_source_cleanup_manifest_like(&container.join(file_name), false, expected)?
     } else {
-        capture_source_cleanup_manifest_filtered(container, true)?
+        capture_source_cleanup_manifest_like(container, true, expected)?
     };
     // A same-filesystem rename preserves device/inode identities but intentionally changes the
     // canonical path and may update ctime on the renamed root. Compare against the logical source
@@ -4157,6 +4593,7 @@ fn renamed_path_identity_matches(
 ) -> bool {
     current.relative_path_hex == expected.relative_path_hex
         && optional_content_identity_matches(&current.content_sha256, &expected.content_sha256)
+        && current.content_digest_scheme == expected.content_digest_scheme
         && current.device == expected.device
         && current.inode == expected.inode
         && sanitized_mode_matches(current.unix_mode, expected.unix_mode, directory)
@@ -4392,7 +4829,7 @@ fn remove_authorized_local_source(
             .context("local cleanup file identity is missing")?;
         if metadata.file_type().is_symlink()
             || !metadata.is_file()
-            || !file_matches_identity(&path, &metadata, identity)?
+            || !metadata_matches_identity(&metadata, identity)
         {
             bail!(
                 "cleaning source file identity changed {}; refusing deletion",
@@ -4453,7 +4890,7 @@ fn remove_authorized_local_source(
             || !file_matches_identity(&path, &metadata, identity)?
         {
             bail!(
-                "cleanup file changed after verification; refusing to remove {}",
+                "cleanup file identity changed after content verification; refusing to remove {}",
                 path.display()
             );
         }
@@ -5149,8 +5586,8 @@ fn preflight_local_archive(cfg: &Config, job: &ArchiveJobRecord) -> Result<()> {
         .source_cleanup_manifest
         .as_ref()
         .context("layout-v2 local archive has no frozen source identity")?;
-    let cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
-    if !source_cleanup_manifest_matches(&cleanup, frozen_cleanup) {
+    let cleanup = capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
+    if !source_cleanup_manifest_metadata_matches(&cleanup, frozen_cleanup) {
         bail!("local archive source changed during preflight");
     }
     let pre_optimization_layout = cleanup.layout.clone();
@@ -5217,7 +5654,7 @@ fn preflight_legacy_local_archive(cfg: &Config, job: &ArchiveJobRecord) -> Resul
         }
     }
     validate_local_source(cfg, &paths.source)?;
-    let cleanup = capture_local_cleanup_manifest(&paths.source, &paths.root)?;
+    let cleanup = capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
     if cleanup.layout.file_count == 0 {
         bail!("local archive source is empty during preflight");
     }
@@ -5271,7 +5708,7 @@ fn same_filesystem_marker_reserve(marker_bytes: u64) -> u64 {
 fn preflight_rclone_cleanup_manifest(cfg: &Config, job: &ArchiveJobRecord) -> Result<()> {
     let source = PathBuf::from(&job.source);
     validate_rclone_cleanup_source(cfg, &source)?;
-    let cleanup = capture_source_cleanup_manifest(&source)?;
+    let cleanup = capture_source_cleanup_manifest_metadata(&source)?;
     if cleanup.layout.file_count == 0 {
         bail!("rclone archive source is empty during cleanup-manifest preflight");
     }
@@ -5287,7 +5724,7 @@ fn preflight_rclone_cleanup_manifest(cfg: &Config, job: &ArchiveJobRecord) -> Re
         && snapshot
             .source_cleanup_manifest
             .as_ref()
-            .is_some_and(|frozen| !source_cleanup_manifest_matches(&cleanup, frozen))
+            .is_some_and(|frozen| !source_cleanup_manifest_metadata_matches(&cleanup, frozen))
     {
         bail!("rclone archive source changed during preflight");
     }
@@ -6179,6 +6616,277 @@ mod tests {
 
     type MockRequestCount = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
+    #[test]
+    fn sampled_sha256_ranges_are_stable_disjoint_and_span_the_file() {
+        let size = 6 * 1024 * 1024 * 1024_u64;
+        let ranges = sampled_sha256_ranges(size);
+        assert_eq!(ranges.len(), 100);
+        assert_eq!(ranges, sampled_sha256_ranges(size));
+        for (index, &(offset, length)) in ranges.iter().enumerate() {
+            let index = u64::try_from(index).unwrap();
+            let interval_start = size * index / SAMPLED_SHA256_SEGMENTS;
+            let interval_end = size * (index + 1) / SAMPLED_SHA256_SEGMENTS;
+            assert_eq!(length, SAMPLED_SHA256_SEGMENT_BYTES);
+            assert!(offset >= interval_start);
+            assert!(offset + length <= interval_end);
+        }
+        assert!(ranges
+            .windows(2)
+            .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0));
+        assert!(ranges[0].0 < size / 100);
+        assert!(ranges[99].0 + ranges[99].1 > size * 99 / 100);
+        assert_eq!(
+            ranges.iter().map(|(_, length)| length).sum::<u64>(),
+            100 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn sampled_sha256_small_files_read_the_complete_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("small.mkv");
+        std::fs::write(&path, b"complete small payload").unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(sampled_sha256_ranges(before.len()), vec![(0, before.len())]);
+        let original =
+            stable_file_content_digest(&path, &before, ContentDigestScheme::SampledSha256100x1mV1)
+                .unwrap();
+        std::fs::write(&path, b"Complete small payload").unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        let changed =
+            stable_file_content_digest(&path, &after, ContentDigestScheme::SampledSha256100x1mV1)
+                .unwrap();
+        assert_ne!(original, changed);
+    }
+
+    #[test]
+    fn sampled_sha256_detects_changes_at_the_first_middle_and_last_sample() {
+        use std::io::{Seek as _, Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.mkv");
+        let size = SAMPLED_SHA256_FULL_FILE_MAX_BYTES + SAMPLED_SHA256_SEGMENTS;
+        let mut file = File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let baseline = stable_file_content_digest(
+            &path,
+            &metadata,
+            ContentDigestScheme::SampledSha256100x1mV1,
+        )
+        .unwrap();
+        let ranges = sampled_sha256_ranges(size);
+        for index in [0_usize, 49, 99] {
+            let offset = ranges[index].0 + ranges[index].1 / 2;
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[u8::try_from(index + 1).unwrap()]).unwrap();
+            file.sync_all().unwrap();
+            let changed_metadata = std::fs::metadata(&path).unwrap();
+            let changed = stable_file_content_digest(
+                &path,
+                &changed_metadata,
+                ContentDigestScheme::SampledSha256100x1mV1,
+            )
+            .unwrap();
+            assert_ne!(
+                baseline, changed,
+                "sample {index} did not affect the digest"
+            );
+        }
+    }
+
+    #[test]
+    fn unsampled_change_is_rejected_by_frozen_metadata() {
+        use std::io::{Seek as _, Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let path = source.join("large.mkv");
+        let size = 200 * 1024 * 1024_u64;
+        let file = File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        let frozen = capture_source_cleanup_manifest_metadata(&source).unwrap();
+        let ranges = sampled_sha256_ranges(size);
+        let gap = ranges[0].0 + ranges[0].1;
+        assert!(gap < ranges[1].0);
+        let replacement = source.join("replacement.tmp");
+        let mut replacement_file = File::create(&replacement).unwrap();
+        replacement_file.set_len(size).unwrap();
+        replacement_file.seek(SeekFrom::Start(gap)).unwrap();
+        replacement_file
+            .write_all(b"changed outside every sample")
+            .unwrap();
+        replacement_file.sync_all().unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let current = capture_source_cleanup_manifest_metadata(&source).unwrap();
+        assert!(!source_cleanup_manifest_metadata_matches(&current, &frozen));
+    }
+
+    #[test]
+    fn missing_digest_scheme_is_recognized_but_full_verification_is_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("legacy.mkv");
+        std::fs::write(&path, b"legacy full hash").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let mut identity = source_path_identity(Path::new("legacy.mkv"), &metadata);
+        identity.content_sha256 = Some(format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(&path).unwrap())
+        ));
+        let mut encoded = serde_json::to_value(&identity).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("content_digest_scheme");
+        let decoded: SourcePathIdentity = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.content_digest_scheme, None);
+        let error = file_content_matches_identity(&path, &metadata, &decoded).unwrap_err();
+        assert!(error.to_string().contains("full_sha256_v1"));
+        assert!(error.to_string().contains("retired"));
+    }
+
+    #[test]
+    fn new_cleanup_identity_persists_the_sampled_scheme() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("video.mkv"), b"payload").unwrap();
+
+        let cleanup = capture_source_cleanup_manifest(&source).unwrap();
+
+        assert_eq!(
+            cleanup.file_identities[0].content_digest_scheme,
+            Some(ContentDigestScheme::SampledSha256100x1mV1)
+        );
+        assert!(serde_json::to_string(&cleanup)
+            .unwrap()
+            .contains("sampled_sha256_100x1m_v1"));
+        assert!(ensure_cleanup_uses_retired_full_sha256(&cleanup).is_err());
+
+        let mut legacy = cleanup.clone();
+        for identity in &mut legacy.file_identities {
+            identity.content_digest_scheme = None;
+        }
+        ensure_cleanup_uses_retired_full_sha256(&legacy).unwrap();
+    }
+
+    #[test]
+    fn layout_v2_never_regenerates_a_missing_source_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, state, mut job, _, _, _) = local_test_job(&root, "optimized");
+        job.layout_version = 2;
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        snapshot.source_cleanup_manifest = None;
+        job.target_snapshot_json = serde_json::to_string(&snapshot).unwrap();
+
+        let error = persist_local_cleanup_manifest(&config, &state, &job).unwrap_err();
+
+        assert!(error.to_string().contains("refusing to regenerate"));
+    }
+
+    #[tokio::test]
+    async fn offline_rebuild_replaces_cancelled_full_job_with_sampled_new_identity() {
+        use std::io::{Read as _, Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut config, state, mut job, source, _, _) = local_test_job(&root, "planned");
+        let video = source.join("video.mkv");
+        std::fs::write(&video, b"payload").unwrap();
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        snapshot.publish_protocol = ArchivePublishProtocol::IncompleteRenameV2;
+        snapshot.workspace_root_identity =
+            Some(current_local_root_identity(snapshot.library.workspace_root()).unwrap());
+        let LibraryBackend::Local { root, .. } = &snapshot.library.backend else {
+            panic!("expected local library")
+        };
+        let mut legacy = capture_local_cleanup_manifest(&source, root).unwrap();
+        for identity in &mut legacy.file_identities {
+            identity.content_digest_scheme = None;
+        }
+        snapshot.source_cleanup_manifest = Some(legacy);
+        job.layout_version = 2;
+        job.staging = snapshot
+            .library
+            .workspace_root()
+            .join(&job.id)
+            .join("payload")
+            .display()
+            .to_string();
+        job.target_snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        state.create_archive_job(&job).unwrap();
+        assert!(state.cancel_archive_job(&job.hash).unwrap());
+        config.archive.enabled = false;
+        config.rules.min_file_size_mb = 0;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let hash = job.hash.clone();
+        let source_text = source.display().to_string();
+        let server = std::thread::spawn(move || {
+            for request_index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 4096];
+                let read = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..read]);
+                let body = if request.contains("/api/v2/torrents/files") {
+                    "[{\"index\":0,\"name\":\"source/video.mkv\",\"size\":7,\"priority\":1,\"progress\":1.0}]".to_string()
+                } else {
+                    assert!(request.contains("/api/v2/torrents/info"), "{request}");
+                    serde_json::json!([{
+                        "hash": hash,
+                        "name": "sampled rebuild",
+                        "progress": 1.0,
+                        "amount_left": 0,
+                        "ratio": 1.0,
+                        "state": "stoppedUP",
+                        "content_path": source_text,
+                        "tags": "qb-manager"
+                    }])
+                    .to_string()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+                assert!(request_index < 3);
+            }
+        });
+        config.qbittorrent.endpoint = endpoint;
+        let mut client = QbClient::new(&config).unwrap();
+
+        let rebuilt = rebuild_cancelled_planned_fingerprints(
+            &config,
+            &state,
+            &mut client,
+            &[job.hash.clone()],
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(rebuilt.len(), 1);
+        assert_ne!(rebuilt[0].new_job_id, job.id);
+        let current = state.archive_job(&job.hash).unwrap().unwrap();
+        assert_eq!(current.state, ArchiveJobState::Planned.as_str());
+        assert_eq!(current.id, rebuilt[0].new_job_id);
+        let snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&current.target_snapshot_json).unwrap();
+        assert!(snapshot
+            .source_cleanup_manifest
+            .unwrap()
+            .file_identities
+            .iter()
+            .all(|identity| {
+                identity.content_digest_scheme == Some(ContentDigestScheme::SampledSha256100x1mV1)
+            }));
+    }
+
     fn spawn_qb_presence_sequence(
         hash: String,
         content_path: String,
@@ -6564,8 +7272,10 @@ mod tests {
     #[test]
     fn same_filesystem_transfer_commits_atomically() {
         let root = tempfile::tempdir().unwrap();
-        let (config, state, job, source, destination, staging) = local_test_job(&root, "optimized");
+        let (config, state, mut job, source, destination, staging) =
+            local_test_job(&root, "optimized");
         std::fs::write(source.join("video.mkv"), b"payload").unwrap();
+        attach_cleanup_manifest(&mut job, &source);
 
         state.create_archive_job(&job).unwrap();
         reconcile_job(&config, &state, &job).unwrap();
@@ -6611,9 +7321,10 @@ mod tests {
     #[test]
     fn transfer_refuses_existing_destination() {
         let root = tempfile::tempdir().unwrap();
-        let (config, state, job, source, destination, _) = local_test_job(&root, "optimized");
-        std::fs::create_dir(&destination).unwrap();
+        let (config, state, mut job, source, destination, _) = local_test_job(&root, "optimized");
         std::fs::write(source.join("video.mkv"), b"payload").unwrap();
+        attach_cleanup_manifest(&mut job, &source);
+        std::fs::create_dir(&destination).unwrap();
         state.create_archive_job(&job).unwrap();
 
         let error = reconcile_job(&config, &state, &job).unwrap_err();
