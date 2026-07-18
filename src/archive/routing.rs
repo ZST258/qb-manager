@@ -304,9 +304,18 @@ fn claim_detach_if_route_current(
     expected_library: &Library,
     expected_digest: &str,
     expected_source: &str,
+    live_tags: &str,
 ) -> Result<bool> {
     if !cfg.uses_library_catalog() {
-        if expected_source != "legacy" || expected_library.id != "legacy-local" {
+        let tag_selected = expected_source == "tag"
+            && expected_library.id == "legacy-local"
+            && live_tags
+                .split(',')
+                .map(str::trim)
+                .any(|tag| tag == "qbm-legacy-local");
+        if !(tag_selected
+            || (expected_source == "legacy" && expected_library.id == "legacy-local"))
+        {
             return Ok(false);
         }
         return state.claim_archive_detach(
@@ -325,7 +334,18 @@ fn claim_detach_if_route_current(
             let digest = format!("{:x}", Sha256::digest(encoded.as_bytes()));
             let assignment =
                 state.torrent_library_assignment_at_epoch(hash, catalog.assignment_epoch)?;
-            let (library, source) = if let Some(assignment) = assignment {
+            let tag_route = crate::library::library_tag_route(live_tags, catalog);
+            if tag_route.is_conflict() {
+                return Ok(false);
+            }
+            let (library, source) = if let Some(library_id) = tag_route.selected_library_id() {
+                (
+                    catalog
+                        .find(library_id)
+                        .expect("tag resolver returned an unknown catalog library"),
+                    "tag",
+                )
+            } else if let Some(assignment) = assignment {
                 (
                     catalog.find(&assignment.library_id).with_context(|| {
                         format!(

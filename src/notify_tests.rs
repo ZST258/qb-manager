@@ -108,6 +108,61 @@ mod tests {
         assert!(!html.contains("Cloud <Main>"));
     }
 
+    #[tokio::test]
+    async fn archive_route_warnings_are_durable_deduplicated_and_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateStore::open(&dir.path().join("state.db")).unwrap());
+        let mut notifier = notifier("zh-cn");
+        notifier.state = Some(Arc::clone(&state));
+        let hash = "a".repeat(40);
+
+        for _ in 0..2 {
+            assert!(
+                notifier
+                    .notify_archive_route_anomaly(
+                        &hash,
+                        "movie <unsafe>",
+                        "Ignored qbm tag",
+                        "qbm 标签无效",
+                        "qbm-<unsafe>",
+                        "Invalid route tag.",
+                        "标签未匹配媒体库。",
+                        false,
+                    )
+                    .await
+            );
+        }
+        notifier
+            .notify_archive_route_anomaly(
+                &hash,
+                "movie",
+                "Conflicting qbm tags",
+                "多个 qbm 标签冲突",
+                "qbm-a, qbm-b",
+                "Two destinations were selected.",
+                "标签选择了两个归档目标。",
+                true,
+            )
+            .await;
+
+        let pending = state.pending_notifications(10).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending
+            .iter()
+            .all(|item| item.kind == "archive_route_warning"));
+        let html = pending
+            .iter()
+            .find_map(|item| {
+                item.payload["html"]
+                    .as_str()
+                    .filter(|html| html.contains("qbm-&lt;unsafe&gt;"))
+            })
+            .unwrap();
+        assert!(html.contains("movie &lt;unsafe&gt;"));
+        assert!(html.contains("qbm-&lt;unsafe&gt;"));
+        assert!(!html.contains("movie <unsafe>"));
+    }
+
     #[test]
     fn parses_two_step_callback_actions() {
         assert!(matches!(

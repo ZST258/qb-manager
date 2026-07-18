@@ -33,6 +33,39 @@ mod cli_tests {
         assert_eq!(tone_for_state("completed"), Tone::Success);
     }
 
+    #[test]
+    fn route_alert_tracker_suppresses_active_poll_repeats_and_rearms_after_resolution() {
+        let mut tracker = RouteAlertTracker::default();
+        let tags = vec!["qbm-missing".to_string()];
+        let mut first = tracker.begin_poll();
+        assert!(tracker.should_notify(&mut first, &"a".repeat(40), "ignored", &tags));
+        assert!(!tracker.should_notify(&mut first, &"a".repeat(40), "ignored", &tags));
+        tracker.finish_poll(first);
+
+        let mut repeated = tracker.begin_poll();
+        assert!(!tracker.should_notify(
+            &mut repeated,
+            &"a".repeat(40),
+            "ignored",
+            &tags
+        ));
+        tracker.finish_poll(repeated);
+        let resolved = tracker.begin_poll();
+        tracker.finish_poll(resolved);
+
+        let mut recurred = tracker.begin_poll();
+        assert!(tracker.should_notify(
+            &mut recurred,
+            &"a".repeat(40),
+            "ignored",
+            &tags
+        ));
+        tracker.retry_after_failure(&mut recurred, &"a".repeat(40), "ignored", &tags);
+        tracker.finish_poll(recurred);
+        let mut retry = tracker.begin_poll();
+        assert!(tracker.should_notify(&mut retry, &"a".repeat(40), "ignored", &tags));
+    }
+
     #[tokio::test]
     async fn interactive_status_fails_fast_when_daemon_control_socket_is_offline() {
         let root = tempfile::tempdir().unwrap();
@@ -643,6 +676,7 @@ mod cli_tests {
         let automation_path = root.path().join("automation.json");
         let disk_io = Arc::new(tokio::sync::Semaphore::new(1));
         let mut library_cache = LibraryIndexCache::default();
+        let mut route_alerts = RouteAlertTracker::default();
 
         poll_once(
             &cfg,
@@ -661,6 +695,7 @@ mod cli_tests {
             None,
             &mut library_cache,
             None,
+            &mut route_alerts,
             false,
             true,
         )
@@ -810,9 +845,9 @@ mod cli_tests {
             .set_torrent_library_assignment(&hash, "local-b", 0, Some("example"))
             .unwrap();
 
-        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
-        assert_eq!(target.id, "local-b");
-        assert_eq!(source, "assignment");
+        let route = resolve_archive_route(&cfg, &state, &hash, "managed").unwrap();
+        assert_eq!(route.library.id, "local-b");
+        assert_eq!(route.source, "assignment");
 
         store
             .update(&downloads, |catalog| {
@@ -820,9 +855,46 @@ mod cli_tests {
                 Ok(())
             })
             .unwrap();
-        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
-        assert_eq!(target.id, "local-b");
-        assert_eq!(source, "assignment");
+        let route = resolve_archive_route(&cfg, &state, &hash, "qbm-local-a").unwrap();
+        assert_eq!(route.library.id, "local-a");
+        assert_eq!(route.source, "tag");
+
+        let route = resolve_archive_route(&cfg, &state, &hash, "qbm-missing, managed").unwrap();
+        assert_eq!(route.library.id, "local-b");
+        assert_eq!(route.source, "assignment");
+        assert_eq!(route.ignored_tags, vec!["qbm-missing"]);
+
+        let conflict = resolve_archive_route(
+            &cfg,
+            &state,
+            &hash,
+            "qbm-local-b, qbm-local-a, qbm-local-b",
+        )
+        .unwrap_err();
+        let conflict = conflict.downcast_ref::<ArchiveTagRouteError>().unwrap();
+        assert_eq!(conflict.kind, "conflicting qbm tags");
+        assert_eq!(conflict.tags, vec!["qbm-local-a", "qbm-local-b"]);
+
+        store
+            .update(&downloads, |catalog| {
+                catalog
+                    .libraries
+                    .iter_mut()
+                    .find(|library| library.id == "local-a")
+                    .unwrap()
+                    .archive_enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let unavailable =
+            resolve_archive_route(&cfg, &state, &hash, "qbm-local-a").unwrap_err();
+        assert_eq!(
+            unavailable
+                .downcast_ref::<ArchiveTagRouteError>()
+                .unwrap()
+                .kind,
+            "unavailable qbm library"
+        );
 
         store
             .update(&downloads, |catalog| {
@@ -830,9 +902,9 @@ mod cli_tests {
                 Ok(())
             })
             .unwrap();
-        let (_, target, source, _) = resolve_archive_route(&cfg, &state, &hash).unwrap();
-        assert_eq!(target.id, "local-c");
-        assert_eq!(source, "global");
+        let route = resolve_archive_route(&cfg, &state, &hash, "managed").unwrap();
+        assert_eq!(route.library.id, "local-c");
+        assert_eq!(route.source, "global");
     }
 
     #[test]
@@ -1168,7 +1240,10 @@ libraries:
         )
         .unwrap_err()
         .to_string();
-        assert!(active_error.contains("active library"), "{active_error}");
+        assert!(
+            active_error.contains("default archive library"),
+            "{active_error}"
+        );
 
         let state = qb_manager::state::StateStore::open(&config.runtime.state_db).unwrap();
         state

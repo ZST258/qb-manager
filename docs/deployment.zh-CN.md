@@ -105,7 +105,7 @@ libraries:
 ```
 
 编辑安装器创建、归服务用户所有的 `/var/lib/qb-manager/libraries.yaml`。本地库是初始
-全局目标；云挂载由宿主机维护，写入使用 rclone CLI 凭据：
+默认归档库；云挂载由宿主机维护，写入使用 rclone CLI 凭据：
 
 ```yaml
 catalog_version: 2
@@ -162,7 +162,7 @@ sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-mai
 `lib check <id>` 可以检查指定的禁用条目。只有 `archive_enabled` 为 true 时，
 `--write-test` 才会在 `remote_root` 下创建并立即删除隐藏探针；本地处理探针使用
 `workspace_root`。两项探针成功前保持 `enabled: false`，可防止守护进程选中该媒体库。
-启用媒体库不会自动把它设成全局目标。在考虑 `qb lib use cloud-main` 或
+启用媒体库不会自动把它设成默认归档库。在考虑 `qb lib use cloud-main` 或
 `qb lib use cloud-main --all` 前，先用一个小任务做单独 canary 归档。
 
 Telegram 默认使用 polling，不需入站 listener。主机没有公网 HTTPS 域名和证书时应保持
@@ -419,7 +419,7 @@ sudo journalctl -u qb-manager -f
 ```
 
 只有明确需要远端写入/删除探测时，才运行 `qb lib check cloud-main --write-test`。第一次
-云归档建议先单独指定一个小任务作为 canary，不要直接切换全局目标：
+云归档建议先单独指定一个小任务作为 canary，不要直接切换默认归档库：
 
 ```bash
 qb lib assign cloud-main <完整哈希或唯一前缀>

@@ -149,7 +149,7 @@ qb lib add rclone cloud-backup --mount /srv/rclone/backup \
   --rclone-config /etc/qb-manager/rclone/rclone.conf --name "云端备用库"
 qb lib list
 
-# 切换全局目标；保留已有的单任务指定。
+# 切换默认归档库；保留已有的单任务指定。
 qb lib use cloud-backup
 
 # 为一个或多个实时任务设置独立目标。
@@ -157,13 +157,19 @@ qb lib assign local-main <full-hash-or-unique-prefix> [<another-torrent>...]
 qb lib assignments
 qb lib unassign <full-hash-or-unique-prefix> [<another-torrent>...]
 
-# 切换全局目标，并原子地让所有已有单任务指定失效。
+# 切换默认归档库，并原子地让所有已有单任务指定失效。
 qb lib use local-main --all
 ```
 
 `use`、`use --all` 和 `assign` 只改变最终归档路由，绝不会移动任务当前的下载或做种数据。
 原子的 `planned -> detaching` 认领一旦成功，任务目标就会冻结以供恢复使用。该目标不可用
 时，job 会保留当前仍属于它的载荷与证据并重试，不会自动回退。
+
+detach 前，qBittorrent 中大小写敏感且精确匹配的 `qbm-<媒体库ID>` 标签会覆盖单任务指定和
+默认归档库。例如 `qbm-local-main` 只选择 ID 为 `local-main` 的 catalog 条目。未知标签会被
+忽略并发送去重 Telegram 告警；多个标签命中不同媒体库时会阻止归档；标签命中停用或禁止
+归档的媒体库时，任务会保持 attached，绝不回退。移除标签后会恢复原 SQLite 指定或默认路由；
+进入 detaching 及之后阶段的任务继续使用已冻结目标。
 
 完整的 `qb lib` 接口和 rclone 完整性边界见[配置参考](docs/configuration.zh-CN.md#媒体库-catalog-与路由)。
 

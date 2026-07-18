@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::codec::short_hash;
@@ -751,6 +752,60 @@ impl Notifier {
             )),
         );
         self.send_rendered(&html, None).await;
+    }
+
+    /// Send one durable, de-duplicated warning for a qB tag routing anomaly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn notify_archive_route_anomaly(
+        &self,
+        hash: &str,
+        name: &str,
+        kind_en: &str,
+        kind_zh: &str,
+        tags: &str,
+        detail_en: &str,
+        detail_zh: &str,
+        blocking: bool,
+    ) -> bool {
+        if !self.enabled || !self.events_archive_error {
+            return false;
+        }
+        let signature = format!("{kind_en}\0{tags}\0{detail_en}\0{blocking}");
+        let event_key = format!(
+            "archive_route:{}:{:x}",
+            hash.to_ascii_lowercase(),
+            Sha256::digest(signature.as_bytes())
+        );
+        let short = short_hash(hash);
+        let bounded_tags = truncate_tg(tags, 500);
+        let kind = self.label(kind_en, kind_zh);
+        let bounded_detail = truncate_tg(self.label(detail_en, detail_zh), 900);
+        let action = if blocking {
+            self.label(
+                "The torrent remains attached. Review its tags and media-library settings.",
+                "任务会保持连接。请检查标签和媒体库设置。",
+            )
+        } else {
+            self.label(
+                "The invalid tag was ignored; normal assignment/default routing continues.",
+                "无效标签已忽略；任务会继续使用单任务指定或默认归档库。",
+            )
+        };
+        let html = self.render_card(
+            "⚠️",
+            "Archive route warning",
+            "归档路由异常",
+            Some(name),
+            &[
+                (self.label("Hash", "哈希"), short.as_str()),
+                (self.label("Issue", "异常"), kind),
+                (self.label("Tag", "标签"), bounded_tags.as_str()),
+            ],
+            Some(&bounded_detail),
+            Some(action),
+        );
+        self.queue_or_send(&event_key, "archive_route_warning", &html, None)
+            .await
     }
 
     pub async fn notify_archive_success(&self, hash: &str, name: &str, dest: &str) {

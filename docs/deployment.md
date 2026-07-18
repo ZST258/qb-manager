@@ -113,7 +113,7 @@ libraries:
 ```
 
 Edit the installer-created `/var/lib/qb-manager/libraries.yaml`, which is owned by the service user.
-The local library is the initial global target; the cloud mount is host-managed and uses rclone CLI
+The local library is the initial default archive library; the cloud mount is host-managed and uses rclone CLI
 credentials for writes:
 
 ```yaml
@@ -173,7 +173,7 @@ sudo -u qb-manager qb --config /etc/qb-manager/config.yaml lib refresh cloud-mai
 `lib check <id>` checks a selected disabled entry. `--write-test` creates and immediately removes a
 hidden probe below `remote_root` only when `archive_enabled` is true; the local processing probe
 uses `workspace_root`. Keeping `enabled` false until both probes succeed prevents the daemon from
-selecting the library. Enabling it does not make it the global target. Use one small canary
+selecting the library. Enabling it does not make it the default archive library. Use one small canary
 assignment before considering `qb lib use cloud-main` or `qb lib use cloud-main --all`.
 
 Telegram defaults to polling and needs no inbound listener. Keep polling when the host has no
@@ -451,7 +451,7 @@ sudo journalctl -u qb-manager -f
 
 Use `qb lib check cloud-main --write-test` only when you intentionally want a remote write/delete
 probe. For the first cloud archive, assign one small torrent as a canary instead of switching the
-global target:
+default archive library:
 
 ```bash
 qb lib assign cloud-main <full-hash-or-unique-prefix>

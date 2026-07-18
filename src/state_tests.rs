@@ -364,6 +364,24 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("state detaching"));
         assert!(error.to_string().contains("target is immutable"));
+
+        let tagged_hash = "b".repeat(40);
+        let mut tagged_job = archive_job(&tagged_hash, ArchiveJobState::Planned);
+        tagged_job.route_source = "tag".to_string();
+        store
+            .create_archive_job(&tagged_job)
+            .unwrap();
+        store
+            .set_torrent_library_assignment(
+                &tagged_hash,
+                "local-other",
+                0,
+                Some("tag override"),
+            )
+            .unwrap();
+        assert!(store
+            .claim_archive_detach(&tagged_hash, "local-main", "digest", "tag", 0)
+            .unwrap());
     }
 
     #[test]

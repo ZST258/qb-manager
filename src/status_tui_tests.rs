@@ -171,7 +171,8 @@ mod tests {
         assert!(rendered.contains("ARCHIVE CONTROL"));
         assert!(rendered.contains("ARCHIVE PIPELINE"));
         assert!(rendered.contains("LIVE"));
-        assert!(rendered.contains("Ctrl+C"));
+        assert!(rendered.contains("Tab"));
+        assert!(!rendered.contains("Ctrl+C"));
         // TestBackend represents the continuation cell of each double-width
         // glyph as a blank symbol, so inspect the meaningful glyphs directly.
         assert!(
@@ -185,7 +186,35 @@ mod tests {
         let rendered = render_to_string(38, 14, &fixture());
         assert!(rendered.contains("ARCHIVE CONTROL"));
         assert!(rendered.contains("ARCHIVE PIPELINE"));
-        assert!(rendered.contains("Ctrl+C"));
+        assert!(rendered.contains("LIVE"));
+        assert!(rendered.contains('q'));
+        assert!(!rendered.contains("Ctrl+C"));
+    }
+
+    #[test]
+    fn footer_progressively_compacts_without_overlapping_controls() {
+        let wide = render_tab(120, 30, &fixture(), DashboardTab::Overview);
+        let wide_footer = wide.lines().last().unwrap();
+        assert!(wide_footer.contains("● LIVE · OVERVIEW"), "{wide_footer}");
+        assert!(wide_footer.contains("Tab switch"), "{wide_footer}");
+        assert!(wide_footer.contains("↑↓ select"), "{wide_footer}");
+        assert!(wide_footer.contains("q quit"), "{wide_footer}");
+        assert!(!wide_footer.contains("Ctrl+C"));
+
+        let medium = render_tab(70, 24, &fixture(), DashboardTab::Archive);
+        let medium_footer = medium.lines().last().unwrap();
+        assert!(medium_footer.contains("● LIVE · ARCHIVE"), "{medium_footer}");
+        assert!(medium_footer.contains("Tab · ↑↓ · q"), "{medium_footer}");
+        assert!(!medium_footer.contains("switch"));
+
+        let narrow = render_tab(38, 18, &fixture(), DashboardTab::Issues);
+        let narrow_footer = narrow.lines().last().unwrap();
+        assert!(narrow_footer.contains("● LIVE"), "{narrow_footer}");
+        assert!(narrow_footer.contains("Tab · ↑↓ · q"), "{narrow_footer}");
+
+        let tiny = render_tab(28, 14, &fixture(), DashboardTab::Overview);
+        let tiny_footer = tiny.lines().last().unwrap();
+        assert_eq!(tiny_footer.trim(), "q quit");
     }
 
     #[test]

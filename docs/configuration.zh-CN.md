@@ -7,7 +7,7 @@ qb-manager v2 有意把管理员配置、可变媒体库路由和运行状态分
 | 来源 | 用途 | 常规写入者 |
 |---|---|---|
 | `config.yaml` | qB 连接、安全门、功能策略和运行限制 | 管理员 |
-| `libraries.yaml` | 本地/rclone 媒体库和全局路由 | `qb lib ...` |
+| `libraries.yaml` | 本地/rclone 媒体库和默认归档库 | `qb lib ...` |
 | `state.db` | 单任务指定、归档阶段、索引、钩子和通知 outbox | qb-manager |
 
 生成的当前结构使用 `config_version: 2`。主配置和媒体库 catalog 中的未知字段都会被拒绝，
@@ -195,7 +195,7 @@ libraries:
 `remote_workspace_root` 字段可作为 catalog/快照兼容元数据保留，但新事务不会读取或写入该
 远端路径。
 `enabled` 允许参与索引和路由，`archive_enabled` 允许接收新归档。只用于浏览/索引的
-条目可以设为 `archive_enabled: false` 并省略 `workspace_root`。活动库必须同时启用两项。
+条目可以设为 `archive_enabled: false` 并省略 `workspace_root`。默认归档库必须同时启用两项。
 每次 CLI 修改都会递增 `revision`；`use --all` 还会递增 `assignment_epoch`。
 
 示例云库默认禁用。先让挂载和凭据可用，再明确启用两种角色：
@@ -249,7 +249,7 @@ qb lib migrate-catalog [--dry-run] --workspace <id=/绝对路径>... \
 没有待复核旧 journal，真实写入时 daemon 必须停止。`--dry-run` 会输出完整 catalog v2
 且无副作用；真实迁移会创建 `libraries.yaml.v1.bak` 并原子替换 catalog。
 
-`disable` 和 `delete` 会拒绝活动库、有生效单任务指定的库，以及有未结束归档 job 的库。
+`disable` 和 `delete` 会拒绝默认归档库、有生效单任务指定的库，以及有未结束归档 job 的库。
 未结束 job 指向某个库时，也不能修改本地根或 rclone `mount_path`（`--path`）、
 `remote_root`（`--remote`）和 `rclone_config`。CLI 仍允许修改 rclone binary/并发值和
 `archive_enabled`，但已经进入 `detaching` 或之后阶段的 job 会继续使用冻结快照，不采用
@@ -261,14 +261,20 @@ qb lib migrate-catalog [--dry-run] --workspace <id=/绝对路径>... \
 
 可编辑源文件：[library-routing.drawio](diagrams/library-routing.drawio)
 
-路由优先级为“生效的单任务指定” -> `active_library`：
+路由优先级为“精确的 `qbm-<媒体库ID>` 标签” -> “生效的单任务指定” ->
+`active_library`（持久化的默认归档库）：
 
 | 命令 | 影响的任务 | 已有单任务指定 | 现有数据 |
 |---|---|---|---|
 | `qb lib use <id>` | 当前及未来没有单独指定的任务 | 保留 | 不移动 |
 | `qb lib use <id> --all` | 当前及未来所有仍可重新路由的任务 | 通过新 epoch 原子失效 | 不移动 |
 | `qb lib assign <id> <hash...>` | 只影响选中的实时任务 | 在当前 epoch 创建/替换 | 不移动 |
-| `qb lib unassign <hash...>` | 选中的实时或持久化指定 | 删除，改用全局路由 | 不移动 |
+| `qb lib unassign <hash...>` | 选中的实时或持久化指定 | 删除，改用默认归档库 | 不移动 |
+
+qBittorrent 使用逗号分隔标签；`qbm-*` 后缀会大小写敏感地精确匹配媒体库 ID。未知、空后缀或
+大小写错误的标签会被忽略，并通过 Telegram 去重告警。重复指向同一媒体库没有影响；指向不同
+媒体库的多个有效标签会产生冲突。标签命中停用或禁止归档的媒体库时会选定该库但阻止 detach，
+不会回退。标签不会删除 SQLite 单任务指定，移除标签后会恢复单任务指定或默认归档库。
 
 切换路由绝不会迁移当前下载/做种文件，也不会搬迁已经完成的归档。`planned` job 仍附着在
 qB 上；路由变化时，只会重新规划其媒体库、路由/catalog 字段、后端快照、暂存和目标。job
@@ -302,7 +308,7 @@ qb-manager 不负责挂载或卸载 FUSE。请使用 systemd、Docker 或其它�
 按以下顺序启用：
 
 1. 保持 `safety.mode: observe`，并关闭破坏性功能的 `enabled`。
-2. 配置凭据、路径、一个健康的活动库和 Docker 完成钩子。
+2. 配置凭据、路径、一个健康的默认归档库和 Docker 完成钩子。
 3. 运行 `qb doctor`，再运行 `qb run --once --dry-run`。
 4. 只给应由 qb-manager 管理的任务添加全部 `required_tags`。
 5. 每次只开启一项功能，再审查一次 dry-run，最后切换到 `active`。

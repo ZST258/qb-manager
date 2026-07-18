@@ -9,6 +9,9 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Added exact, case-sensitive `qbm-<library-id>` routing for attached torrents, ahead of persisted
+  per-torrent assignments and the default archive library, with fail-closed conflict/disabled
+  handling and durable de-duplicated Telegram warnings.
 - Added a read-only, four-view status dashboard with Overview, Archive, Libraries, and Issues
   pages, keyboard navigation, a compact archive rail, and centered ultra-wide layouts.
 - Added truecolor, 256-color, conservative 16-color, and monochrome terminal themes so Xshell and
@@ -18,6 +21,10 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Renamed the operator-facing global/active archive destination to “default archive library” while
+  preserving `qb lib use`, `active_library`, JSON, SQLite, and recovery compatibility.
+- Split the dashboard footer into a live/view anchor and width-aware controls; Ctrl+C remains
+  functional without duplicating the visible `q quit` action.
 - CLI help, status badges, tables, and Telegram operational cards now share one restrained
   deep-archive visual language while preserving every command, option, JSON field, callback, and
   exit code.

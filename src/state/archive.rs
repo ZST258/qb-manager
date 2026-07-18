@@ -184,7 +184,10 @@ impl StateStore {
         let hash = normalize_full_torrent_hash(hash)?;
         let current_assignment_epoch = i64::try_from(current_assignment_epoch)
             .context("assignment epoch exceeds SQLite range")?;
-        if !matches!(expected_route_source, "assignment" | "global" | "legacy") {
+        if !matches!(
+            expected_route_source,
+            "tag" | "assignment" | "global" | "legacy"
+        ) {
             bail!("unsupported archive route source {expected_route_source:?}");
         }
 
@@ -210,7 +213,9 @@ impl StateStore {
                 )
                 .optional()?
                 .is_none(),
-            "legacy" => true,
+            // The live qB tag is checked while the catalog lock is held immediately before this
+            // transaction. A tag route intentionally overrides any persisted assignment.
+            "tag" | "legacy" => true,
             _ => unreachable!(),
         };
         let reservation_matches = tx

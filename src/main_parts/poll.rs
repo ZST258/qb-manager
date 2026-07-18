@@ -16,6 +16,7 @@ async fn poll_once(
     mut codec_probes: Option<&mut CodecProbeCoordinator>,
     library_cache: &mut LibraryIndexCache,
     archive_wake: Option<&tokio::sync::mpsc::Sender<()>>,
+    route_alerts: &mut RouteAlertTracker,
     stateful_maintenance_allowed: bool,
     maintenance: bool,
 ) -> Result<()> {
@@ -255,6 +256,7 @@ async fn poll_once(
         return Ok(());
     }
     let mut archive_candidates = Vec::new();
+    let mut current_route_alerts = route_alerts.begin_poll();
 
     // Import deprecated single-file queues during the v0.1 compatibility window.
     codec_alerted += drain_codec_queue(cfg, client, notifier, codec_state).await;
@@ -390,8 +392,9 @@ async fn poll_once(
                 }
             }
             t.content_path = host_path.to_string_lossy().into_owned();
-            let (catalog, target_library, route_source, route_digest) =
-                match resolve_archive_route(cfg, state, &t.hash) {
+            // `t.tags` comes from the daemon-owned immutable snapshot; route resolution performs
+            // no qB request or worker-side tag discovery.
+            let route = match resolve_archive_route(cfg, state, &t.hash, &t.tags) {
                     Ok(route) => route,
                     Err(error) => {
                         let message = format!("{error:#}");
@@ -405,12 +408,114 @@ async fn poll_once(
                             updated_at: now,
                         });
                         error!(hash = %t.hash, error = %message, "archive route is unavailable");
-                        notifier
-                            .notify_archive_error(&t.hash, &t.name, &message)
-                            .await;
+                        if let Some(tag_error) = error.downcast_ref::<ArchiveTagRouteError>() {
+                            if !tag_error.ignored_tags.is_empty()
+                                && route_alerts.should_notify(
+                                    &mut current_route_alerts,
+                                    &t.hash,
+                                    "ignored qbm tags",
+                                    &tag_error.ignored_tags,
+                                )
+                            {
+                                let queued = notifier
+                                    .notify_archive_route_anomaly(
+                                        &t.hash,
+                                        &t.name,
+                                        "Ignored qbm tag",
+                                        "qbm 标签无效",
+                                        &tag_error.ignored_tags.join(", "),
+                                        "One or more qbm-* tags did not exactly match a media-library ID.",
+                                        "一个或多个 qbm-* 标签未精确匹配媒体库 ID。",
+                                        false,
+                                    )
+                                    .await;
+                                if !queued {
+                                    route_alerts.retry_after_failure(
+                                        &mut current_route_alerts,
+                                        &t.hash,
+                                        "ignored qbm tags",
+                                        &tag_error.ignored_tags,
+                                    );
+                                }
+                            }
+                            if route_alerts.should_notify(
+                                &mut current_route_alerts,
+                                &t.hash,
+                                tag_error.kind,
+                                &tag_error.tags,
+                            ) {
+                                let queued = notifier
+                                    .notify_archive_route_anomaly(
+                                        &t.hash,
+                                        &t.name,
+                                        tag_error.kind,
+                                        match tag_error.kind {
+                                            "conflicting qbm tags" => "多个 qbm 标签冲突",
+                                            _ => "qbm 标签指向不可用媒体库",
+                                        },
+                                        &tag_error.tags.join(", "),
+                                        &tag_error.message,
+                                        if tag_error.kind == "conflicting qbm tags" {
+                                            "多个有效 qbm 标签指向不同媒体库，无法安全选择归档目标。"
+                                        } else {
+                                            "qbm 标签指向已停用或禁止归档的媒体库。"
+                                        },
+                                        true,
+                                    )
+                                    .await;
+                                if !queued {
+                                    route_alerts.retry_after_failure(
+                                        &mut current_route_alerts,
+                                        &t.hash,
+                                        tag_error.kind,
+                                        &tag_error.tags,
+                                    );
+                                }
+                            }
+                        } else {
+                            notifier
+                                .notify_archive_error(&t.hash, &t.name, &message)
+                                .await;
+                        }
                         continue;
                     }
                 };
+            if !route.ignored_tags.is_empty()
+                && route_alerts.should_notify(
+                    &mut current_route_alerts,
+                    &t.hash,
+                    "ignored qbm tags",
+                    &route.ignored_tags,
+                )
+            {
+                let queued = notifier
+                    .notify_archive_route_anomaly(
+                        &t.hash,
+                        &t.name,
+                        "Ignored qbm tag",
+                        "qbm 标签无效",
+                        &route.ignored_tags.join(", "),
+                        "One or more qbm-* tags did not exactly match a media-library ID.",
+                        "一个或多个 qbm-* 标签未精确匹配媒体库 ID。",
+                        false,
+                    )
+                    .await;
+                if !queued {
+                    route_alerts.retry_after_failure(
+                        &mut current_route_alerts,
+                        &t.hash,
+                        "ignored qbm tags",
+                        &route.ignored_tags,
+                    );
+                }
+            }
+            let ResolvedArchiveRoute {
+                catalog,
+                library: target_library,
+                source: route_source,
+                digest: route_digest,
+                ignored_tags: _,
+            } = route;
             let previous_health = state.library_snapshot_status(&target_library.id)?;
             match check_one_library(&target_library, false) {
                 Ok(detail) => {
@@ -972,6 +1077,7 @@ async fn poll_once(
     // Candidates describe only the current maintenance snapshot. Replacing with an empty set is
     // intentional so resolved waits disappear from `qb status` on the next successful cycle.
     state.replace_archive_candidates(&archive_candidates)?;
+    route_alerts.finish_poll(current_route_alerts);
 
     if !dead_lines.is_empty() {
         notifier.notify_dead_batch(&dead_lines).await;

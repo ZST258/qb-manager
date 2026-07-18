@@ -32,8 +32,8 @@ use qb_manager::dup::{
 };
 use qb_manager::faststart::{faststart_tree, FaststartAction};
 use qb_manager::library::{
-    is_incomplete_archive_name, require_rclone_config_writable, CatalogStore, Library,
-    LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
+    is_incomplete_archive_name, library_tag_route, require_rclone_config_writable, CatalogStore,
+    Library, LibraryBackend, LibraryCatalog, LibraryKind, CATALOG_VERSION,
     DEFAULT_LOCAL_INDEX_INTERVAL_SECS, DEFAULT_RCLONE_CHECKERS, DEFAULT_RCLONE_INDEX_INTERVAL_SECS,
     DEFAULT_RCLONE_MULTI_THREAD_STREAMS, DEFAULT_RCLONE_TRANSFERS,
 };
@@ -478,7 +478,7 @@ enum LibCommand {
         #[arg(required = true, num_args = 1..)]
         torrents: Vec<String>,
     },
-    /// Remove per-torrent assignments so the global destination applies.
+    /// Remove per-torrent assignments so the default archive library applies.
     Unassign {
         /// Full torrent hashes or unique hash prefixes.
         #[arg(required = true, num_args = 1..)]

@@ -46,6 +46,26 @@ pub struct ArchiveFingerprintRebuildResult {
     pub planned_fingerprint_bytes: u64,
 }
 
+/// A final live qB tag/catalog check no longer matches the attached planned route.
+/// This error is intentionally typed so the daemon can emit one de-duplicated Telegram warning.
+#[derive(Debug)]
+pub struct ArchiveRouteChanged {
+    pub hash: String,
+    pub tags: String,
+}
+
+impl std::fmt::Display for ArchiveRouteChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "archive route or qB tags changed before detach for {}; torrent remains attached",
+            self.hash
+        )
+    }
+}
+
+impl std::error::Error for ArchiveRouteChanged {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArchiveTargetSnapshot {

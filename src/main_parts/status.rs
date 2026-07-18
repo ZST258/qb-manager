@@ -57,6 +57,7 @@ async fn run_once(cfg: &Config) -> Result<()> {
         info!("automatic tagging startup baseline created");
     }
 
+    let mut route_alerts = RouteAlertTracker::default();
     poll_once(
         cfg,
         &mut client,
@@ -74,6 +75,7 @@ async fn run_once(cfg: &Config) -> Result<()> {
         None,
         &mut library_cache,
         None,
+        &mut route_alerts,
         ingress_policy.stateful_maintenance,
         true,
     )
@@ -708,12 +710,12 @@ async fn run_status_once(cfg: &Config, json: bool, color: ColorPolicy) -> Result
         println!();
         status_heading("LIBRARIES", terminal_style);
         println!(
-            "  Route          {}  ·  revision {}  ·  {} assignment(s)",
+            "  Default archive library  {}  ·  revision {}  ·  {} assignment(s)",
             catalog.active_library, catalog.revision, assignment_count
         );
         for library in &library_rows {
             let active = if library["active"].as_bool() == Some(true) {
-                " · ACTIVE"
+                " · DEFAULT"
             } else {
                 ""
             };

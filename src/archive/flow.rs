@@ -606,10 +606,24 @@ async fn detach_planned_job(
         preflight_rclone_cleanup_manifest(cfg, &job)
             .context("rclone cleanup-manifest preflight failed; torrent remains attached")?;
     }
-    revalidate_live_torrent_before_detach(cfg, client, &job).await?;
-    if !claim_detach_if_route_current(cfg, state, &job.hash, target, catalog_digest, route_source)?
+    // In daemon mode this reads the daemon-published qB model through `control`; it does not open
+    // a worker-owned qB read stream. The offline client is retained for run-once recovery/tests.
+    let final_live = revalidate_live_torrent_before_detach(cfg, client, &job).await?;
+    if !claim_detach_if_route_current(
+        cfg,
+        state,
+        &job.hash,
+        target,
+        catalog_digest,
+        route_source,
+        &final_live.tags,
+    )?
     {
-        bail!("archive route or state changed before detach; torrent remains attached");
+        return Err(ArchiveRouteChanged {
+            hash: job.hash.clone(),
+            tags: final_live.tags,
+        }
+        .into());
     }
 
     job.state = ArchiveJobState::Detaching.as_str().to_string();
@@ -689,7 +703,7 @@ async fn revalidate_live_torrent_before_detach(
     cfg: &Config,
     client: &mut QbClient,
     job: &ArchiveJobRecord,
-) -> Result<()> {
+) -> Result<Torrent> {
     let live = crate::control::submodule_torrent(client, &job.hash)
         .await?
         .with_context(|| {
@@ -698,7 +712,8 @@ async fn revalidate_live_torrent_before_detach(
                 job.hash
             )
         })?;
-    validate_live_torrent_before_detach(cfg, &live, job)
+    validate_live_torrent_before_detach(cfg, &live, job)?;
+    Ok(live)
 }
 
 fn validate_live_torrent_before_detach(

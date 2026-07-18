@@ -69,6 +69,53 @@ pub enum LibraryKind {
     RcloneMount,
 }
 
+/// Pure, read-only interpretation of qBittorrent's comma-separated media-library tags.
+/// Unknown `qbm-*` values are reported but never become paths or backend arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryTagRoute {
+    /// Distinct catalog library IDs matched by exact, case-sensitive `qbm-<id>` tags.
+    pub matched_library_ids: Vec<String>,
+    /// `qbm-*`-looking tags that did not exactly match a catalog library ID.
+    pub ignored_tags: Vec<String>,
+}
+
+impl LibraryTagRoute {
+    pub fn selected_library_id(&self) -> Option<&str> {
+        (self.matched_library_ids.len() == 1).then(|| self.matched_library_ids[0].as_str())
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        self.matched_library_ids.len() > 1
+    }
+}
+
+/// Resolve only the optional tag override. Assignment/default routing remains the caller's job.
+/// The output is sorted and de-duplicated so routing and notification signatures are stable even
+/// when qBittorrent changes tag order.
+pub fn library_tag_route(tags: &str, catalog: &LibraryCatalog) -> LibraryTagRoute {
+    let mut route = LibraryTagRoute::default();
+    for raw in tags.split(',') {
+        let tag = raw.trim();
+        if let Some(id) = tag.strip_prefix("qbm-") {
+            if !id.is_empty() && catalog.find(id).is_some() {
+                route.matched_library_ids.push(id.to_string());
+            } else {
+                route.ignored_tags.push(tag.to_string());
+            }
+        } else if tag
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qbm-"))
+        {
+            route.ignored_tags.push(tag.to_string());
+        }
+    }
+    route.matched_library_ids.sort();
+    route.matched_library_ids.dedup();
+    route.ignored_tags.sort();
+    route.ignored_tags.dedup();
+    route
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawLibrary {
@@ -1055,6 +1102,37 @@ libraries:
         assert!(catalog
             .validate(Path::new("/media/local/incoming"))
             .is_err());
+    }
+
+    #[test]
+    fn qbm_tag_route_is_exact_stable_and_reports_invalid_values() {
+        let catalog = valid_catalog();
+        let route = library_tag_route(
+            "managed, qbm-local-main, qbm-local-main, qbm-, qbm-missing, QBM-local-main",
+            &catalog,
+        );
+        assert_eq!(route.selected_library_id(), Some("local-main"));
+        assert_eq!(
+            route.ignored_tags,
+            vec!["QBM-local-main", "qbm-", "qbm-missing"]
+        );
+
+        let reversed =
+            library_tag_route("qbm-cloud-backup,qbm-local-main,qbm-cloud-backup", &catalog);
+        assert!(reversed.is_conflict());
+        assert_eq!(
+            reversed.matched_library_ids,
+            vec!["cloud-backup", "local-main"]
+        );
+    }
+
+    #[test]
+    fn qbm_tag_route_ignores_unrelated_tags_and_matches_disabled_catalog_entries() {
+        let mut catalog = valid_catalog();
+        catalog.libraries[1].enabled = false;
+        let route = library_tag_route("qbm-cloud-backup, qbmish, other", &catalog);
+        assert_eq!(route.selected_library_id(), Some("cloud-backup"));
+        assert!(route.ignored_tags.is_empty());
     }
 
     #[test]

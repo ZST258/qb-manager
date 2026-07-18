@@ -384,45 +384,183 @@ fn library_health_notification(previous: Option<&str>, current: &str) -> Library
     }
 }
 
-fn resolve_archive_route(
-    cfg: &Config,
-    state: &qb_manager::state::StateStore,
-    torrent_hash: &str,
-) -> Result<(LibraryCatalog, Library, String, String)> {
-    let catalog = load_runtime_library_catalog(cfg)?;
-    let digest = catalog_digest(&catalog)?;
-    if let Some(assignment) =
-        state.torrent_library_assignment_at_epoch(torrent_hash, catalog.assignment_epoch)?
-    {
-        let library = catalog.find(&assignment.library_id).with_context(|| {
-            format!(
-                "torrent is assigned to missing library {}",
-                assignment.library_id
-            )
-        })?;
+#[derive(Debug, Clone)]
+struct ResolvedArchiveRoute {
+    catalog: LibraryCatalog,
+    library: Library,
+    source: String,
+    digest: String,
+    ignored_tags: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ArchiveTagRouteError {
+    kind: &'static str,
+    tags: Vec<String>,
+    ignored_tags: Vec<String>,
+    message: String,
+}
+
+impl std::fmt::Display for ArchiveTagRouteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ArchiveTagRouteError {}
+
+#[derive(Debug, Default)]
+struct RouteAlertTracker {
+    active: std::collections::HashSet<String>,
+}
+
+impl RouteAlertTracker {
+    fn begin_poll(&mut self) -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
+    }
+
+    fn should_notify(
+        &self,
+        current: &mut std::collections::HashSet<String>,
+        hash: &str,
+        kind: &str,
+        tags: &[String],
+    ) -> bool {
+        let key = Self::key(hash, kind, tags);
+        current.insert(key.clone()) && !self.active.contains(&key)
+    }
+
+    fn retry_after_failure(
+        &self,
+        current: &mut std::collections::HashSet<String>,
+        hash: &str,
+        kind: &str,
+        tags: &[String],
+    ) {
+        current.remove(&Self::key(hash, kind, tags));
+    }
+
+    fn key(hash: &str, kind: &str, tags: &[String]) -> String {
+        format!("{}\0{}\0{}", hash.to_ascii_lowercase(), kind, tags.join("\0"))
+    }
+
+    fn finish_poll(&mut self, current: std::collections::HashSet<String>) {
+        self.active = current;
+    }
+}
+
+fn qbm_tags_for_notice(tags: &str) -> Vec<String> {
+    let mut values = tags
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| {
+            tag.get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qbm-"))
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn select_archive_route(
+    catalog: &LibraryCatalog,
+    assignment: Option<&str>,
+    tags: &str,
+    default_source: &str,
+) -> Result<(Library, String, Vec<String>)> {
+    let tag_route = library_tag_route(tags, catalog);
+    if tag_route.is_conflict() {
+        let tagged = tag_route
+            .matched_library_ids
+            .iter()
+            .map(|id| format!("qbm-{id}"))
+            .collect::<Vec<_>>();
+        let message = format!(
+            "qB tags select multiple archive libraries ({}); torrent remains attached",
+            tag_route.matched_library_ids.join(", ")
+        );
+        return Err(ArchiveTagRouteError {
+            kind: "conflicting qbm tags",
+            tags: tagged,
+            ignored_tags: tag_route.ignored_tags,
+            message,
+        }
+        .into());
+    }
+    if let Some(library_id) = tag_route.selected_library_id() {
+        let library = catalog
+            .find(library_id)
+            .expect("library tag resolver returned an unknown catalog id");
         if !library.enabled || !library.archive_enabled {
-            bail!(
-                "torrent is assigned to library {} which is not enabled for archives",
+            let message = format!(
+                "qB tag selects library {} which is not enabled for archives; torrent remains attached",
                 library.id
             );
+            return Err(ArchiveTagRouteError {
+                kind: "unavailable qbm library",
+                tags: vec![format!("qbm-{}", library.id)],
+                ignored_tags: tag_route.ignored_tags,
+                message,
+            }
+            .into());
         }
         return Ok((
-            catalog.clone(),
+            library.clone(),
+            "tag".to_string(),
+            tag_route.ignored_tags,
+        ));
+    }
+    if let Some(library_id) = assignment {
+        let library = catalog.find(library_id).with_context(|| {
+            format!("torrent is assigned to missing library {library_id}")
+        })?;
+        if !library.enabled || !library.archive_enabled {
+            bail!("torrent is assigned to library {library_id} which is not enabled for archives");
+        }
+        return Ok((
             library.clone(),
             "assignment".to_string(),
-            digest,
+            tag_route.ignored_tags,
         ));
     }
     let library = catalog
         .active()
-        .context("library catalog has no active archive library")?
+        .context("library catalog has no default archive library")?
         .clone();
-    let route_source = if cfg.uses_library_catalog() {
+    Ok((
+        library,
+        default_source.to_string(),
+        tag_route.ignored_tags,
+    ))
+}
+
+fn resolve_archive_route(
+    cfg: &Config,
+    state: &qb_manager::state::StateStore,
+    torrent_hash: &str,
+    tags: &str,
+) -> Result<ResolvedArchiveRoute> {
+    let catalog = load_runtime_library_catalog(cfg)?;
+    let digest = catalog_digest(&catalog)?;
+    let assignment =
+        state.torrent_library_assignment_at_epoch(torrent_hash, catalog.assignment_epoch)?
+        .map(|assignment| assignment.library_id);
+    let default_source = if cfg.uses_library_catalog() {
         "global"
     } else {
         "legacy"
     };
-    Ok((catalog, library, route_source.to_string(), digest))
+    let (library, source, ignored_tags) =
+        select_archive_route(&catalog, assignment.as_deref(), tags, default_source)?;
+    Ok(ResolvedArchiveRoute {
+        catalog,
+        library,
+        source,
+        digest,
+        ignored_tags,
+    })
 }
 
 #[tokio::main]
@@ -1139,7 +1277,7 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
         let host = cfg.map_to_host(Path::new(&torrent.content_path));
         if cfg.archive.enabled && is_eligible(torrent, &cfg.paths.download_dir, &host) {
             archive += 1;
-            let (library_id, route) = if let Some(assignment) = read_only_state
+            let assignment = read_only_state
                 .as_ref()
                 .map(|state| {
                     state.torrent_library_assignment_at_epoch(
@@ -1149,15 +1287,31 @@ async fn run_once_dry(cfg: &Config) -> Result<()> {
                 })
                 .transpose()?
                 .flatten()
-            {
-                (assignment.library_id, "assignment")
+                .map(|assignment| assignment.library_id);
+            let (library, route, ignored_tags) = select_archive_route(
+                &catalog,
+                assignment.as_deref(),
+                &torrent.tags,
+                if cfg.uses_library_catalog() {
+                    "global"
+                } else {
+                    "legacy"
+                },
+            )?;
+            let route_label = if route == "global" { "default" } else { &route };
+            let warning = if ignored_tags.is_empty() {
+                String::new()
             } else {
-                (catalog.active_library.clone(), "global")
+                format!(" · ignored {}", ignored_tags.join(","))
             };
             plan.push_row([
                 TableCell::new("ARCHIVE").tone(Tone::Archive),
                 TableCell::new(short_hash).tone(Tone::Muted),
-                TableCell::new(format!("{} · {route}", cli_field(&library_id))).tone(Tone::Queue),
+                TableCell::new(format!(
+                    "{} · {route_label}{warning}",
+                    cli_field(&library.id)
+                ))
+                .tone(Tone::Queue),
                 TableCell::new(name),
             ]);
             continue;

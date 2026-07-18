@@ -445,7 +445,7 @@ async fn send_libraries(
         let health = status.map_or("unknown", |status| status.health_state.as_str());
         let entries = status.map_or(0, |status| status.entry_count);
         let flags = [
-            (catalog.active_library == library.id).then_some(l(zh, "ACTIVE", "当前")),
+            (catalog.active_library == library.id).then_some(l(zh, "DEFAULT", "默认")),
             library.enabled.then_some(l(zh, "ENABLED", "启用")),
             library.archive_enabled.then_some(l(zh, "ARCHIVE", "归档")),
         ]
@@ -568,7 +568,7 @@ async fn send_library_detail(
         escape_bounded(&library.id, 70),
         library_kind_label(library.kind()),
         escape_bounded(&library.name, 120),
-        l(zh, "Active", "当前库"),
+        l(zh, "Default archive library", "默认归档库"),
         yes_no(catalog.active_library == library.id, zh),
         l(zh, "Enabled", "已启用"),
         yes_no(library.enabled, zh),

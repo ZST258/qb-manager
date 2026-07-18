@@ -1691,36 +1691,46 @@ fn render_issues(
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, dashboard: DashboardState, palette: Palette) {
-    let mut spans = vec![Span::styled(
-        format!(" {} ", dashboard.tab.label()),
-        palette.archive_style(),
-    )];
-    if area.width >= 70 {
-        spans.extend([
-            Span::styled("  Tab ", palette.footer_key_style()),
-            Span::styled("view", palette.muted_style()),
-            Span::styled("  ↑↓ ", palette.footer_key_style()),
-            Span::styled("select", palette.muted_style()),
-        ]);
-    } else if area.width >= 44 {
-        spans.extend([
-            Span::styled(" Tab ", palette.footer_key_style()),
-            Span::styled("view", palette.muted_style()),
-        ]);
+    let left = if area.width >= 52 {
+        Line::from(vec![
+            Span::styled(" ● LIVE ", palette.success_style()),
+            Span::styled("·", palette.muted_style()),
+            Span::styled(
+                format!(" {} ", dashboard.tab.label()),
+                palette.archive_style(),
+            ),
+        ])
+    } else if area.width >= 32 {
+        Line::from(Span::styled(" ● LIVE", palette.success_style()))
     } else {
-        spans.clear();
-    }
-    spans.extend([
-        Span::styled(" q ", palette.footer_key_style()),
-        Span::styled("quit", palette.muted_style()),
-        Span::styled(" Ctrl+C ", palette.footer_key_style()),
-        Span::styled("quit", palette.muted_style()),
-    ]);
-    if area.width >= 70 {
-        spans.push(Span::styled("  ·  live", palette.success_style()));
-    }
-    let help = Line::from(spans);
-    frame.render_widget(Paragraph::new(help).alignment(Alignment::Right), area);
+        Line::default()
+    };
+    let right = if area.width >= 72 {
+        Line::from(vec![
+            Span::styled("Tab ", palette.footer_key_style()),
+            Span::styled("switch", palette.muted_style()),
+            Span::styled(" · ↑↓ ", palette.footer_key_style()),
+            Span::styled("select", palette.muted_style()),
+            Span::styled(" · q ", palette.footer_key_style()),
+            Span::styled("quit ", palette.muted_style()),
+        ])
+    } else if area.width >= 32 {
+        Line::from(vec![
+            Span::styled("Tab", palette.footer_key_style()),
+            Span::styled(" · ", palette.muted_style()),
+            Span::styled("↑↓", palette.footer_key_style()),
+            Span::styled(" · ", palette.muted_style()),
+            Span::styled("q", palette.footer_key_style()),
+            Span::raw(" "),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("q ", palette.footer_key_style()),
+            Span::styled("quit ", palette.muted_style()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(left).alignment(Alignment::Left), area);
+    frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
 }
 
 fn panel<'a>(title: &'a str, palette: Palette) -> Block<'a> {

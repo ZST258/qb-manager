@@ -2236,6 +2236,120 @@ mod tests {
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
     }
 
+    #[test]
+    fn final_catalog_claim_rejects_changed_qbm_route_and_accepts_exact_override() {
+        let root = tempfile::tempdir().unwrap();
+        let downloads = root.path().join("downloads");
+        let catalog_path = root.path().join("libraries.yaml");
+        let state_path = root.path().join("state.db");
+        std::fs::create_dir(&downloads).unwrap();
+        let libraries = ["local-a", "local-b"]
+            .into_iter()
+            .map(|id| {
+                let media = root.path().join("media").join(id);
+                let workspace = root.path().join("workspace").join(id);
+                std::fs::create_dir_all(&media).unwrap();
+                std::fs::create_dir_all(&workspace).unwrap();
+                Library {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    enabled: true,
+                    archive_enabled: true,
+                    index_interval_secs: 1800,
+                    backend: LibraryBackend::Local {
+                        root: media,
+                        workspace_root: workspace,
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        let catalog = crate::library::LibraryCatalog {
+            catalog_version: crate::library::CATALOG_VERSION,
+            revision: 1,
+            assignment_epoch: 0,
+            active_library: "local-b".to_string(),
+            libraries,
+        };
+        CatalogStore::new(&catalog_path)
+            .create(&catalog, &downloads)
+            .unwrap();
+        let config_path = root.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "config_version: 2\nqbittorrent:\n  endpoint: http://127.0.0.1:8080\n  auth:\n    allow_unauthenticated_localhost: true\npaths:\n  download_dir: {}\nlibraries:\n  catalog_file: {}\nrules: {{}}\nruntime:\n  state_db: {}\n  job_dir: {}\n",
+                downloads.display(),
+                catalog_path.display(),
+                state_path.display(),
+                root.path().join("jobs").display(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let state = StateStore::open(&state_path).unwrap();
+        let hash = "c".repeat(40);
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_yaml::to_string(&catalog).unwrap().as_bytes())
+        );
+        let mut job = ArchiveJobRecord {
+            id: "tag-claim".to_string(),
+            hash: hash.clone(),
+            state: ArchiveJobState::Planned.as_str().to_string(),
+            source: downloads.join("source").display().to_string(),
+            destination: root.path().join("media/local-a/title").display().to_string(),
+            staging: root.path().join("workspace/local-a/tag-claim/payload").display().to_string(),
+            manifest_json: "{}".to_string(),
+            codec_ok: false,
+            last_error: None,
+            library_id: "local-a".to_string(),
+            library_kind: "local".to_string(),
+            catalog_revision: 1,
+            catalog_digest: digest.clone(),
+            route_source: "tag".to_string(),
+            target_snapshot_json: "{}".to_string(),
+            attempts: 0,
+            next_attempt: 0,
+            layout_version: 2,
+            display_name: "tag claim".to_string(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        state.create_archive_job(&job).unwrap();
+        state
+            .set_torrent_library_assignment(&hash, "local-b", 0, Some("tag claim"))
+            .unwrap();
+        let local_a = catalog.find("local-a").unwrap();
+
+        assert!(!claim_detach_if_route_current(
+            &config,
+            &state,
+            &hash,
+            local_a,
+            &digest,
+            "tag",
+            "managed,qbm-local-b",
+        )
+        .unwrap());
+        assert_eq!(
+            state.archive_job(&hash).unwrap().unwrap().state,
+            ArchiveJobState::Planned.as_str()
+        );
+
+        assert!(claim_detach_if_route_current(
+            &config,
+            &state,
+            &hash,
+            local_a,
+            &digest,
+            "tag",
+            "qbm-local-a,managed",
+        )
+        .unwrap());
+        job.state = ArchiveJobState::Detaching.as_str().to_string();
+        assert_eq!(state.archive_job(&hash).unwrap().unwrap().state, job.state);
+    }
+
     #[tokio::test]
     async fn delete_accepted_but_hash_still_present_keeps_detaching_and_preserves_source() {
         use std::io::{Read as _, Write as _};

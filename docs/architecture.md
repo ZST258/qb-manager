@@ -35,6 +35,12 @@ worker owns detach through cleanup under the shared disk permit. Telegram pollin
 webhook receiver only normalizes and durably inserts updates; one executor consumes that queue,
 while outbox delivery is a separate task. Archive I/O therefore does not block update reception.
 
+Media-library tag routing follows the same ownership rule: the maintenance decision reads `tags`
+from the daemon snapshot, and the pre-detach safety check reads the current/next daemon-published
+snapshot through `control`. The archive and library modules only interpret those supplied values;
+they never start another qB list stream. The direct-client fallback exists only for the explicitly
+single-process `run --once` recovery path and isolated tests where the daemon model is absent.
+
 ## Module boundaries
 
 | Module | Responsibility |
@@ -69,15 +75,16 @@ an exclusive catalog lock, validate the complete replacement, and publish it wit
 `write + fsync + rename`; runtime reload retains the last valid snapshot after an invalid manual
 replacement. Each entry has a stable ID and either a `local` or `rclone_mount` backend.
 
-Routing uses a current-epoch per-torrent assignment first, otherwise `active_library`:
+Before detach, routing uses an exact `qbm-<library-id>` tag first, then a current-epoch
+per-torrent assignment, and otherwise `active_library` (the default archive library):
 
-- `qb lib use <id>` changes the global default and preserves current per-torrent assignments.
+- `qb lib use <id>` changes the default archive library and preserves current per-torrent assignments.
 - `qb lib use <id> --all` changes the default, advances `assignment_epoch`, and invalidates older
   assignments.
 - `qb lib assign <id> <torrent...>` writes an override in the current epoch.
 
 These commands do not move live qB data or already archived media. A persisted `planned` job remains
-route-routable, but is not rebuilt wholesale: a changed assignment, active library, route source, or
+route-routable, but is not rebuilt wholesale: a changed tag override, assignment, default library, route source, or
 catalog digest updates only its library, route/catalog fields, backend snapshot, staging, and
 destination. Its job ID, source, original qB file manifest, and captured `codec_ok` never refresh; a
 changed live content path blocks detach. The atomic `planned → detaching` claim is therefore the

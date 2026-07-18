@@ -162,7 +162,7 @@ qb lib add rclone cloud-backup --mount /srv/rclone/backup \
   --rclone-config /etc/qb-manager/rclone/rclone.conf --name "Cloud backup"
 qb lib list
 
-# Change the global destination; existing per-torrent assignments survive.
+# Change the default archive library; existing per-torrent assignments survive.
 qb lib use cloud-backup
 
 # Give one or more live torrents their own destination.
@@ -170,7 +170,7 @@ qb lib assign local-main <full-hash-or-unique-prefix> [<another-torrent>...]
 qb lib assignments
 qb lib unassign <full-hash-or-unique-prefix> [<another-torrent>...]
 
-# Change the global destination and atomically invalidate all existing assignments.
+# Change the default archive library and atomically invalidate all existing assignments.
 qb lib use local-main --all
 ```
 
@@ -178,6 +178,13 @@ qb lib use local-main --all
 torrent's current download or seeding data. Once the atomic `planned -> detaching` claim succeeds,
 the job's target is frozen for recovery. If that target becomes unavailable, the job preserves its
 current job-owned payload and evidence while retrying; there is no automatic fallback.
+
+Before detach, an exact, case-sensitive qBittorrent tag `qbm-<library-id>` overrides both the
+per-torrent assignment and the default archive library. For example, `qbm-local-main` selects the
+catalog entry whose ID is `local-main`. Unknown tags are ignored with a de-duplicated Telegram
+warning. Tags selecting different libraries conflict, and tags selecting a disabled/non-archiving
+library keep the torrent attached until corrected. Removing the tag restores the persisted
+assignment or default route; detaching and later phases keep their already-frozen target.
 
 See [Configuration](docs/configuration.md#media-library-catalog-and-routing) for the complete
 `qb lib` interface and rclone integrity boundary.

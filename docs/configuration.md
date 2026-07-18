@@ -8,7 +8,7 @@ state:
 | Source | Purpose | Normal writer |
 |---|---|---|
 | `config.yaml` | qB connection, safety gates, feature policy, and runtime limits | administrator |
-| `libraries.yaml` | local/rclone libraries and the global route | `qb lib ...` |
+| `libraries.yaml` | local/rclone libraries and the default archive library | `qb lib ...` |
 | `state.db` | per-torrent assignments, archive phases, indexes, hooks, and notification outbox | qb-manager |
 
 The generated schema uses `config_version: 2`. Unknown fields in the main configuration and the
@@ -209,7 +209,7 @@ complete, using a sibling `<media-code>.incomplete` directory below `remote_root
 never read from or write to that remote path.
 `enabled` permits indexing and routing participation, while `archive_enabled` permits new archive
 jobs. A browse/index-only entry may set `archive_enabled: false` and omit `workspace_root`.
-The active library must have both flags enabled. Each CLI mutation increments `revision`; `use
+The default archive library must have both flags enabled. Each CLI mutation increments `revision`; `use
 --all` also increments `assignment_epoch`.
 
 The sample cloud library starts disabled. Bring its mount and credentials online, then enable both
@@ -266,7 +266,7 @@ legacy journal needing review, and the daemon stopped for the real write. `--dry
 complete catalog v2 and has no side effects; the real migration creates `libraries.yaml.v1.bak`
 and atomically replaces the catalog.
 
-`disable` and `delete` reject the active library, active per-torrent assignments, and unfinished
+`disable` and `delete` reject the default archive library, active per-torrent assignments, and unfinished
 archive jobs. While an unfinished job points to a library, edits to a local root or rclone
 `mount_path` (`--path`), `remote_root` (`--remote`), or `rclone_config` are also rejected. The CLI
 does allow changes to the rclone binary/concurrency values and `archive_enabled`, but a job already
@@ -279,14 +279,21 @@ catalog and cached state; it never deletes media.
 
 Editable source: [library-routing.drawio](diagrams/library-routing.drawio)
 
-Routing precedence is `active per-torrent assignment` -> `active_library`:
+Routing precedence is `exact qbm-<library-id> tag` -> `active per-torrent assignment` ->
+`active_library` (the persisted default archive library):
 
 | Command | Torrents affected | Existing assignments | Existing data |
 |---|---|---|---|
 | `qb lib use <id>` | Current and future torrents without an override | Preserved | Not moved |
 | `qb lib use <id> --all` | All current and future, still-routable torrents | Atomically invalidated by a new epoch | Not moved |
 | `qb lib assign <id> <hash...>` | The selected live torrents only | Created/replaced at the current epoch | Not moved |
-| `qb lib unassign <hash...>` | Selected live or persisted assignments | Removed; global route applies | Not moved |
+| `qb lib unassign <hash...>` | Selected live or persisted assignments | Removed; default library applies | Not moved |
+
+Tags are comma-separated by qBittorrent and matched case-sensitively against catalog IDs. Unknown,
+empty, or incorrectly cased `qbm-*` tags are ignored and reported once through Telegram. Repeated
+tags for one library are harmless. Tags matching different libraries conflict; a tag matching a
+disabled or non-archiving library selects that library but blocks detach instead of falling back.
+The tag does not delete the SQLite assignment, so removing it restores assignment/default routing.
 
 Switching a route never migrates current download/seeding files and never relocates an already
 completed archive. A `planned` job remains attached to qB, and a route change replans only its
@@ -326,7 +333,7 @@ visible through `mount_path` until the separately managed mount cache refreshes.
 Use this activation sequence:
 
 1. Keep `safety.mode: observe` and destructive feature `enabled` flags false.
-2. Configure credentials, paths, one healthy active library, and the Docker completion hook.
+2. Configure credentials, paths, one healthy default archive library, and the Docker completion hook.
 3. Run `qb doctor`, then `qb run --once --dry-run`.
 4. Add every `required_tags` value only to torrents qb-manager should manage.
 5. Enable one feature at a time, review another dry-run, then select `active`.

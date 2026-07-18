@@ -209,11 +209,15 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
             } else {
                 print_cli_heading("MEDIA LIBRARIES");
-                print_cli_key_value("Active route", &catalog.active_library, Tone::Success);
+                print_cli_key_value(
+                    "Default archive library",
+                    &catalog.active_library,
+                    Tone::Success,
+                );
                 print_cli_key_value("Catalog revision", catalog.revision, Tone::Muted);
                 print_cli_key_value("Assignment epoch", catalog.assignment_epoch, Tone::Muted);
                 println!();
-                let mut table = Table::new(["ROUTE", "ID", "KIND", "NAME", "FLAGS", "PATH"]);
+                let mut table = Table::new(["DEFAULT", "ID", "KIND", "NAME", "FLAGS", "PATH"]);
                 for library in &catalog.libraries {
                     let active = library.id == catalog.active_library;
                     let flags = match (library.enabled, library.archive_enabled) {
@@ -222,7 +226,7 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                         (false, _) => "disabled",
                     };
                     table.push_row([
-                        TableCell::new(if active { "ACTIVE" } else { "—" }).tone(if active {
+                        TableCell::new(if active { "DEFAULT" } else { "—" }).tone(if active {
                             Tone::Success
                         } else {
                             Tone::Muted
@@ -284,7 +288,7 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     },
                 );
                 print_cli_key_value(
-                    "Active route",
+                    "Default archive library",
                     library.id == catalog.active_library,
                     if library.id == catalog.active_library {
                         Tone::Success
@@ -402,7 +406,11 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 store.create(&catalog, &cfg.paths.download_dir)?
             };
             print_cli_result(Tone::Success, "added", format!("Media library {id}"));
-            print_cli_key_value("Active route", catalog.active_library, Tone::Success);
+            print_cli_key_value(
+                "Default archive library",
+                catalog.active_library,
+                Tone::Success,
+            );
             print_cli_key_value("Revision", catalog.revision, Tone::Muted);
         }
         LibCommand::Edit {
@@ -539,7 +547,9 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 LibraryMutationGuard::Unreferenced,
                 |catalog| {
                     if catalog.active_library == id {
-                        bail!("active library cannot be disabled; use another library first");
+                        bail!(
+                            "default archive library cannot be disabled; select another default first"
+                        );
                     }
                     let library = catalog
                         .libraries
@@ -564,7 +574,9 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                 LibraryMutationGuard::Unreferenced,
                 |catalog| {
                     if catalog.active_library == id {
-                        bail!("active library cannot be deleted; use another library first");
+                        bail!(
+                            "default archive library cannot be deleted; select another default first"
+                        );
                     }
                     let old_len = catalog.libraries.len();
                     catalog.libraries.retain(|library| library.id != id);
@@ -606,8 +618,8 @@ async fn run_lib(config_path: &Path, cfg: &Config, command: LibCommand) -> Resul
                     state.prune_torrent_library_assignments_before(catalog.assignment_epoch)?;
                 }
             }
-            print_cli_heading("ARCHIVE ROUTE UPDATED");
-            print_cli_key_value("Active library", &id, Tone::Success);
+            print_cli_heading("DEFAULT ARCHIVE LIBRARY UPDATED");
+            print_cli_key_value("Default archive library", &id, Tone::Success);
             print_cli_key_value("Revision", catalog.revision, Tone::Muted);
             print_cli_key_value("Assignment epoch", catalog.assignment_epoch, Tone::Muted);
             if all {
@@ -736,7 +748,7 @@ fn migrate_library_config(config_path: &Path, cfg: &Config, dry_run: bool) -> Re
     println!("created catalog\t{}", catalog_path.display());
     println!("backed up v1 config\t{}", backup.display());
     println!("migrated config\t{}", config_path.display());
-    println!("active library\tlocal-main");
+    println!("default archive library\tlocal-main");
     Ok(())
 }
 
@@ -840,7 +852,7 @@ fn build_migrated_catalog_v2(
             .find(|library| &library.id == id)
             .with_context(|| format!("--disable-archive references unknown library {id}"))?;
         if catalog.active_library == *id {
-            bail!("active library {id} cannot be archive-disabled during migration");
+            bail!("default archive library {id} cannot be archive-disabled during migration");
         }
         library.archive_enabled = false;
     }
@@ -1178,14 +1190,14 @@ async fn unassign_torrents(cfg: &Config, selectors: &[String]) -> Result<()> {
         table.push_row([
             TableCell::new("UNASSIGNED").tone(Tone::Warning),
             TableCell::new(hash).tone(Tone::Muted),
-            TableCell::new("global default").tone(Tone::Success),
+            TableCell::new("default library").tone(Tone::Success),
         ]);
     }
     print_cli_table(&table);
     print_cli_result(
         Tone::Success,
         "updated",
-        "The current global library now applies",
+        "The current default archive library now applies",
     );
     Ok(())
 }

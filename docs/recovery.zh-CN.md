@@ -69,7 +69,7 @@ planned -> detaching -> detached -> optimized -> committed -> cleaning -> comple
 ```
 
 - `planned`：qB 仍拥有任务。job ID、源、最初 qB 文件清单和已捕获的 `codec_ok` 已固定；
-  全局路由或单任务指定变化时，只能重新规划媒体库、路由/catalog 字段、后端快照、暂存和
+  tag 覆盖、默认归档库或单任务指定变化时，只能重新规划媒体库、路由/catalog 字段、后端快照、暂存和
   目标。
 - `detaching`：这些目标路由字段已被原子认领并冻结；随后才请求 qB 使用
   `deleteFiles=false` 移除任务。

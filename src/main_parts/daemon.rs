@@ -433,8 +433,25 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                                 worker_ms = started.elapsed().as_millis() as u64,
                                 "single archive worker stopped at a durable phase boundary"
                             );
-                            match latest_archive_failure_notification(&worker_state) {
-                                Ok(Some(context)) if !context.library_id.is_empty() => {
+                            let route_changed = error
+                                .downcast_ref::<qb_manager::archive::ArchiveRouteChanged>();
+                            match (route_changed, latest_archive_failure_notification(&worker_state)) {
+                                (Some(changed), Ok(Some(context))) => {
+                                    let tags = qbm_tags_for_notice(&changed.tags).join(", ");
+                                    worker_notifier
+                                        .notify_archive_route_anomaly(
+                                            &context.hash,
+                                            &context.name,
+                                            "Route changed before detach",
+                                            "detach 前路由发生变化",
+                                            if tags.is_empty() { "(removed)" } else { &tags },
+                                            "The final live route inputs or catalog no longer match the planned media library.",
+                                            "最终实时路由输入或媒体库目录已与计划中的目标不一致。",
+                                            true,
+                                        )
+                                        .await;
+                                }
+                                (None, Ok(Some(context))) if !context.library_id.is_empty() => {
                                     worker_notifier
                                         .notify_archive_error_in_library(
                                             &context.hash,
@@ -445,7 +462,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                                         )
                                         .await;
                                 }
-                                Ok(Some(context)) => {
+                                (None, Ok(Some(context))) => {
                                     worker_notifier
                                         .notify_archive_error(
                                             &context.hash,
@@ -454,10 +471,10 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
                                         )
                                         .await;
                                 }
-                                Ok(None) => warn!(
+                                (_, Ok(None)) => warn!(
                                     "archive failure notification omitted because no durable job context was available"
                                 ),
-                                Err(context_error) => warn!(
+                                (_, Err(context_error)) => warn!(
                                     error = %format!("{context_error:#}"),
                                     "archive failure notification context could not be loaded"
                                 ),
@@ -845,6 +862,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
     let settings_path = qb_manager::runtime_settings::path_for(&base_cfg);
     let mut settings_fingerprint = qb_manager::runtime_settings::fingerprint(&settings_path)?;
     let mut last_history_prune = tokio::time::Instant::now();
+    let mut route_alerts = RouteAlertTracker::default();
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -949,6 +967,7 @@ async fn run_daemon(base_cfg: Config) -> Result<()> {
             Some(&mut codec_probes),
             &mut library_cache,
             Some(&archive_wake_tx),
+            &mut route_alerts,
             ingress_policy.stateful_maintenance,
             maintenance,
         )

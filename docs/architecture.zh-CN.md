@@ -30,6 +30,10 @@ diff 并发布不可变共享快照。CLI、Telegram、归档和自动化读取�
 permit 下负责 detach 到 cleanup。Telegram polling 或私有 webhook receiver 只负责规范化并持久化
 update，单 executor 消费该队列，outbox 另为独立任务；归档 IO 不会阻塞 update 接收。
 
+媒体库 tag 路由也遵守相同所有权：维护阶段从 daemon 快照读取 `tags`，detach 前安全复核通过
+`control` 读取 daemon 当前/下一代已发布快照。`archive` 与 `library` 模块只解释传入值，绝不另开
+qB 列表读取流。直接 client 回退仅用于没有 daemon 模型的单进程 `run --once` 恢复路径和隔离测试。
+
 ## 模块边界
 
 | 模块 | 职责 |
@@ -63,14 +67,15 @@ v2 主配置指向独立维护的 catalog-v2 `libraries.yaml`。CLI 写入方获
 再以 `write + fsync + rename` 发布；手工替换无效时，运行时重载会继续使用上次有效快照。
 每个条目有稳定 ID，以及 `local` 或 `rclone_mount` 后端。
 
-路由首先使用当前 epoch 的单任务指定，否则使用 `active_library`：
+detach 前，路由首先使用精确的 `qbm-<媒体库ID>` 标签，其次使用当前 epoch 的单任务指定，
+否则使用 `active_library`（默认归档库）：
 
-- `qb lib use <id>` 修改全局默认，并保留当前单任务指定。
+- `qb lib use <id>` 修改默认归档库，并保留当前单任务指定。
 - `qb lib use <id> --all` 修改默认、递增 `assignment_epoch`，使旧指定失效。
 - `qb lib assign <id> <torrent...>` 在当前 epoch 写入单任务覆盖。
 
 这些命令不会移动 qB 实时数据，也不会迁移已经归档的媒体。已持久化的 `planned` job 仍可
-重新选择路由，但不会整体重建：单任务指定、活动媒体库、路由来源或 catalog digest 变化时，
+重新选择路由，但不会整体重建：tag 覆盖、单任务指定、默认归档库、路由来源或 catalog digest 变化时，
 只更新媒体库、路由/catalog 字段、后端快照、暂存和目标。job ID、源、最初 qB 文件清单和已
 捕获的 `codec_ok` 不会刷新；实时 content path 变化会阻止 detach。因此原子的
 `planned → detaching` 认领是**目标路由**冻结点。在 catalog 锁内，SQLite immediate 事务会

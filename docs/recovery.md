@@ -74,7 +74,7 @@ planned -> detaching -> detached -> optimized -> committed -> cleaning -> comple
 ```
 
 - `planned`: qB still owns the torrent. Its job ID, source, original qB file manifest, and captured
-  `codec_ok` are fixed; a changed global route or per-torrent assignment can replan only the
+  `codec_ok` are fixed; a changed tag override, default library, or per-torrent assignment can replan only the
   library, route/catalog fields, backend snapshot, staging, and destination.
 - `detaching`: those target-route fields have been atomically claimed and frozen before qB is asked
   to remove the torrent with `deleteFiles=false`.
