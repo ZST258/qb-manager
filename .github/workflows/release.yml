@@ -223,10 +223,10 @@ jobs:
           major=${version%%.*}
           remainder=${version#*.}
           minor=${remainder%%.*}
-          [ -n "$major" ] && [ -n "$minor" ] && [ "$remainder" != "$version" ] || {
+          if [ -z "$major" ] || [ -z "$minor" ] || [ "$remainder" = "$version" ]; then
             echo "stable tag has no major/minor components: $version" >&2
             exit 1
-          }
+          fi
           docker buildx imagetools create \
             --tag "$image:$major.$minor" \
             --tag "$image:$major" \
