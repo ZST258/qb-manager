@@ -9,7 +9,7 @@
 新安装默认仅观察。任何修改都要求 `safety.mode: active`，并且任务具备
 `safety.required_tags` 中的全部标签（默认为 `qb-manager`）。
 
-当前源码版本为 `2.0.0-rc.4`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
+当前源码版本为 `2.0.0-rc.5`。2.0 明确了归档 workspace 的安全边界；旧安装必须先把
 catalog v1 离线迁移到 v2，才能用此二进制启动服务。
 
 ## 系统总览
@@ -42,12 +42,12 @@ catalog v1 离线迁移到 v2，才能用此二进制启动服务。
 `uploading`、`stalledUP`、`forcedUP`、`queuedUP` 和 `checkingUP` 都是做种状态，不是归档
 完成状态。Docker 下载完成钩子不会改变这条规则。
 
-detach 前，qb-manager 会冻结源身份并校验选定的外部 workspace。detach 后，复制、
+detach 前，qb-manager 会冻结源身份并校验选定的外部 workspace。detach 后，workspace 物化、
 小文件清理、探测与 Faststart 都只在 `<workspace_root>/<job-id>/payload` 下执行；
 直到最终发布前，媒体库不会被写入：
 
 ```text
-校验/冻结源 → 从 qB 脱离（deleteFiles=false）→ 复制到外部 workspace
+校验/冻结源 → 从 qB 脱离（deleteFiles=false）→ hardlink/复制到外部 workspace
   → 验证 → 按清单清理小文件 → 条件式 Faststart → 验证
   → 发布到媒体库 → 验证 → 按身份清理原源/workspace
 ```

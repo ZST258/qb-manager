@@ -111,7 +111,8 @@ planned → detaching → detached → optimized → committed → cleaning → 
    源路径。预检可创建并移除精确 workspace probe，但不创建 job payload，也不探测媒体库根。再在最后安全点
    复核当前新鲜 broker 快照。原子认领 `planned → detaching`，以 `deleteFiles=false` 调用 qB；
    只有下一次自然增量 generation 证明哈希消失后才记录 `detached`。
-3. 把未变更的冻结源复制到 `<workspace_root>/<job-id>/payload`，验证完整布局。只从该副本
+3. 按任务持久化的 `hardlink_cow_v1` 或 `copy_v1` 协议把未变更的冻结源物化到
+   `<workspace_root>/<job-id>/payload`，验证完整布局。只从该 workspace
    删除清单中低于 `rules.min_file_size_mb` 的文件，移除空目录，再只在其中执行条件式
    Faststart，验证并记录 `optimized`。
 4. 持久化优化后布局，发布前要求 qB 中不存在准确哈希，再执行固定的本地或 rclone
@@ -156,7 +157,9 @@ planned → detaching → detached → optimized → committed → cleaning → 
 Unix 上的源/根身份包含 device、inode、纳秒 mtime/ctime、mode、路径和长度。workspace 必须位于所有下载/媒体库根之外，并与选定
 本地媒体库在同一文件系统。
 
-变换前总是先把原源复制到 job 专属 workspace。复制、清理、Faststart 和验证完成后，Linux
+变换前总是先把原源物化到 job 专属 workspace。同设备新任务使用 hardlink；需要 remux 时，
+Faststart 通过临时文件和原子替换只让 workspace 文件变成独立 inode。物化、清理、Faststart
+和验证完成后，Linux
 `renameat2(RENAME_NOREPLACE)` 把 workspace payload 直接移到最终目标。这是唯一一次媒体库根写入；
 已有目标绝不覆盖或合并。只有通过 committed/实时 qB 门禁后，才按身份删除仍存在的原源
 并清理空 workspace job 目录。

@@ -9,7 +9,7 @@ and rclone-backed media libraries without interrupting active seeding.
 New installations are observe-only. Mutations require `safety.mode: active` and every tag in
 `safety.required_tags` (default: `qb-manager`).
 
-The current source is `2.0.0-rc.4`. Version 2 makes the archive workspace boundary explicit and
+The current source is `2.0.0-rc.5`. Version 2 makes the archive workspace boundary explicit and
 requires a catalog v1 to v2 migration before an existing installation is started with this binary.
 
 ## System overview
@@ -47,11 +47,11 @@ A torrent is eligible for archive only when all of these conditions hold:
 completion. A Docker download-complete hook does not change that rule.
 
 Before detach, qb-manager freezes the source identity and verifies the selected external workspace.
-After detach, all copying, small-file cleanup, probing, and Faststart work happens below
+After detach, all workspace materialization, small-file cleanup, probing, and Faststart work happens below
 `<workspace_root>/<job-id>/payload`; the media library is untouched until final publish:
 
 ```text
-validate/freeze source → detach from qB (deleteFiles=false) → copy to external workspace
+validate/freeze source → detach from qB (deleteFiles=false) → hardlink/copy to external workspace
   → verify → manifest small-file cleanup → conditional Faststart → verify
   → publish to media library → verify → identity-bound source/workspace cleanup
 ```

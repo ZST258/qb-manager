@@ -124,7 +124,8 @@ The transaction executes as follows:
    Recheck the current fresh broker snapshot at the last safe point. Atomically
    claim `planned → detaching`, call qB with `deleteFiles=false`, and record `detached` only after
    the next natural incremental generation proves the hash absent.
-3. Copy the unchanged frozen source into `<workspace_root>/<job-id>/payload` and verify its complete
+3. Materialize the unchanged frozen source in `<workspace_root>/<job-id>/payload` with the job's
+   persisted `hardlink_cow_v1` or `copy_v1` protocol and verify its complete
    layout. Delete manifest files below `rules.min_file_size_mb` from that copy only; remove empty
    directories; then run conditional Faststart there, verify it, and record `optimized`.
 4. Persist the optimized layout, require the exact hash to be absent from qB before publish, and
@@ -179,8 +180,10 @@ and optimized path/length layout. On Unix, source/root identity includes device,
 nanosecond mtime/ctime, mode, path, and length. The workspace must
 be outside every download/media root and on the same filesystem as the selected local library.
 
-The original source is always copied into a job-owned workspace before transformation. After the
-copy, cleanup, Faststart, and verification finish, Linux `renameat2(RENAME_NOREPLACE)` moves the
+The original source is materialized in a job-owned workspace before transformation. Same-device
+new jobs use hardlinks; Faststart writes a temporary file and atomically replaces only the workspace
+link when remux is required. After materialization, cleanup, Faststart, and verification finish,
+Linux `renameat2(RENAME_NOREPLACE)` moves the
 workspace payload directly to the final destination. This is the first and only media-root write;
 an existing destination is never overwritten or merged. Only after the committed/live-qB gates does
 identity-bound cleanup remove the still-present original source and empty workspace job directory.

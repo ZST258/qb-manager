@@ -54,6 +54,7 @@ for helper_name in \
   verify_start_inhibited \
   prepare_rclone_config_directory \
   remove_created_rclone_config_directory \
+  restore_original_safety_mode \
   install_candidate_unit \
   restore_file_from_backup \
   restore_previous_unit; do
@@ -122,6 +123,13 @@ case "$systemctl_command" in
 esac
 EOF
 chmod 0755 "$MOCK_BIN/systemctl"
+cat >"$MOCK_BIN/runuser" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >>"$MOCK_RUNUSER_LOG"
+exit "${MOCK_RUNUSER_RC:-0}"
+EOF
+chmod 0755 "$MOCK_BIN/runuser"
 PATH=$MOCK_BIN:$PATH
 export PATH
 [ "$(command -v systemctl)" = "$MOCK_BIN/systemctl" ] || fail "mock systemctl is not first in PATH"
@@ -150,12 +158,14 @@ reset_case() {
   STAGE=$CASE_ROOT/stage
   BACKUP=$CASE_ROOT/backup
   MOCK_SYSTEMCTL_LOG=$CASE_ROOT/systemctl.log
+  MOCK_RUNUSER_LOG=$CASE_ROOT/runuser.log
   MOCK_SYSTEM_UNIT=$SYSTEM_UNIT
   OLD_UNIT_FRAGMENT=$SYSTEM_UNIT
   MOCK_OLD_UNIT_FRAGMENT=$OLD_UNIT_FRAGMENT
   MOCK_RCLONE_CONFIG_DIR=$RCLONE_CONFIG_DIR
-  export MOCK_SYSTEMCTL_LOG MOCK_SYSTEM_UNIT MOCK_OLD_UNIT_FRAGMENT MOCK_RCLONE_CONFIG_DIR
+  export MOCK_SYSTEMCTL_LOG MOCK_RUNUSER_LOG MOCK_SYSTEM_UNIT MOCK_OLD_UNIT_FRAGMENT MOCK_RCLONE_CONFIG_DIR
   : >"$MOCK_SYSTEMCTL_LOG"
+  : >"$MOCK_RUNUSER_LOG"
   printf '0\n' >"$MOCK_STATE/start-rc"
   printf 'no\n' >"$MOCK_STATE/condition-result"
   rm -f "$MOCK_STATE/active"
@@ -168,6 +178,24 @@ reset_case() {
   # These globals are consumed by the dynamically sourced production helper block.
   export CANDIDATE_UNIT_SHA256 SYSTEMD_UNIT_TEMP UNIT_CHANGED \
     CREATED_RCLONE_CONFIG_DIR HAD_SYSTEM_UNIT
+}
+
+test_safety_mode_is_restored_after_precommit_failure() {
+  reset_case restore-safety-mode
+  : >"$MOCK_STATE/active"
+  SAFETY_MODE_CHANGED=true
+  SWITCHED=false
+  DATA_CHANGED=false
+  ORIGINAL_SAFETY_MODE=active
+  RUNNING_BINARY=/opt/qb-manager/current/qb-manager
+  CONFIG=/etc/qb-manager/config.yaml
+  export SWITCHED DATA_CHANGED ORIGINAL_SAFETY_MODE
+
+  restore_original_safety_mode || fail "precommit safety mode restoration failed"
+
+  assert_equal false "$SAFETY_MODE_CHANGED" "successful safety restoration must clear its flag"
+  grep -Fx -- "-u $SERVICE_USER -- $RUNNING_BINARY --config $CONFIG set safety.mode active" \
+    "$MOCK_RUNUSER_LOG" >/dev/null || fail "safety restoration invoked an unexpected command"
 }
 
 set_old_fragment() {
@@ -291,6 +319,7 @@ test_vendor_override_deletion vendor-usr-lib usr/lib/systemd/system
 test_vendor_override_deletion vendor-lib-compat lib/systemd/system
 test_pre_mv_unchanged_state
 test_failed_start_rejects_stale_condition
+test_safety_mode_is_restored_after_precommit_failure
 test_success_resources_are_retained
 
 echo "deploy-atomic unit mock: all scenarios passed"

@@ -234,6 +234,8 @@ SYSTEMD_UNIT_TEMP=
 UNIT_CHANGED=false
 CREATED_RCLONE_CONFIG_DIR=false
 CANDIDATE_UNIT_SHA256=
+ORIGINAL_SAFETY_MODE=
+SAFETY_MODE_CHANGED=false
 
 install_start_inhibitor() {
   if [ ! -e "$SYSTEMD_DROPIN_DIR" ]; then
@@ -400,6 +402,15 @@ restore_previous_unit() {
   systemctl daemon-reload || return 1
   [ "$(systemctl show "$SERVICE" -p FragmentPath --value)" = "$OLD_UNIT_FRAGMENT" ] || return 1
   UNIT_CHANGED=false
+}
+
+restore_original_safety_mode() {
+  [ "$SAFETY_MODE_CHANGED" = true ] || return 0
+  [ "$SWITCHED" = false ] && [ "$DATA_CHANGED" = false ] || return 0
+  systemctl is-active --quiet "$SERVICE" || return 0
+  runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" \
+    set safety.mode "$ORIGINAL_SAFETY_MODE" >/dev/null || return 1
+  SAFETY_MODE_CHANGED=false
 }
 
 install_deployment_gate() {
@@ -639,6 +650,11 @@ cleanup() {
       echo "previous qb-manager service could not be restarted" >&2
     fi
   fi
+  if [ "$SUCCESS" = false ]; then
+    if ! restore_original_safety_mode; then
+      echo "automatic rollback could not restore safety.mode=$ORIGINAL_SAFETY_MODE" >&2
+    fi
+  fi
   if [ "$SUCCESS" = false ] && [ "$SWITCHED" = false ]; then
     rm -rf "$STAGE"
   fi
@@ -699,8 +715,17 @@ file "$STAGE/qb-manager" | grep -Eq 'ELF 64-bit.*x86-64.*GNU/Linux' ||
 # daemon an operator-configurable grace period to observe the hot setting and settle in-flight work,
 # then recheck quiescence before stopping it. A major migration never lets the new binary inspect
 # old state before this gate.
-runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json >/dev/null
-runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" set safety.mode observe
+STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
+ORIGINAL_SAFETY_MODE=$(printf '%s\n' "$STATUS" | awk -F'"' \
+  '$2 == "mode" && ($4 == "active" || $4 == "observe") { print $4; exit }')
+case "$ORIGINAL_SAFETY_MODE" in
+  active)
+    SAFETY_MODE_CHANGED=true
+    runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" set safety.mode observe
+    ;;
+  observe) ;;
+  *) die "running binary status did not report a valid safety mode" ;;
+esac
 sleep "$OBSERVE_SETTLE_SECS"
 STATUS=$(runuser -u "$SERVICE_USER" -- "$RUNNING_BINARY" --config "$CONFIG" status --json)
 printf '%s\n' "$STATUS" | grep -Eq '"mode"[[:space:]]*:[[:space:]]*"observe"' ||

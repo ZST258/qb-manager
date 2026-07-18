@@ -5,6 +5,26 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.0-rc.5] - 2026-07-18
+
+### Changed
+
+- New local and rclone workspace jobs automatically use persisted `hardlink_cow_v1` materialization
+  when the frozen source and workspace are on one hardlink-capable filesystem, otherwise retaining
+  `copy_v1`. Existing jobs never change protocol.
+- Hardlinked workspaces preserve Faststart copy-on-write behavior, rclone's seekable retry source,
+  sampled content gates, and atomic publication while eliminating the initial full data copy.
+
+### Fixed
+
+- Hardlink-induced ctime changes are bounded by a durable job-owned COW marker and a strict
+  post-link source identity; shared inodes are never chmodded, and local permission sanitization is
+  deferred until the source links have been removed.
+- Workspace cleanup now resumes safely after a crash between removing the COW marker and its empty
+  job directory, while still rejecting any unowned residual entry.
+- Atomic deployment restores the original `safety.mode` when a pre-commit quiescence check or
+  rollback aborts the upgrade, so a failed deployment cannot leave an active service in observe.
+
 ## [2.0.0-rc.4] - 2026-07-18
 
 ### Changed

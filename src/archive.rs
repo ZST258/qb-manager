@@ -55,6 +55,8 @@ struct ArchiveTargetSnapshot {
     #[serde(default)]
     publish_protocol: ArchivePublishProtocol,
     #[serde(default)]
+    workspace_transfer_protocol: WorkspaceTransferProtocol,
+    #[serde(default)]
     rclone_manifest: Option<RcloneManifestSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_cleanup_manifest: Option<SourceCleanupManifest>,
@@ -70,6 +72,36 @@ enum ArchivePublishProtocol {
     #[default]
     CopyMarkerV1,
     IncompleteRenameV2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceTransferProtocol {
+    #[default]
+    CopyV1,
+    HardlinkCowV1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkspaceCowPhase {
+    Building,
+    Complete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceCowMarker {
+    version: u32,
+    job_id: String,
+    torrent_hash: String,
+    library_id: String,
+    source_cleanup_sha256: String,
+    phase: WorkspaceCowPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_link_source: Option<SourceCleanupManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optimized_layout: Option<LocalLayoutSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +196,8 @@ struct LocalRootIdentity {
 #[serde(deny_unknown_fields)]
 struct LocalArchiveMarker {
     version: u32,
+    #[serde(default)]
+    workspace_transfer_protocol: WorkspaceTransferProtocol,
     job_id: String,
     torrent_hash: String,
     library_id: String,
@@ -201,11 +235,15 @@ struct LocalJobPaths {
     claim: PathBuf,
 }
 
-const LOCAL_MARKER_VERSION: u32 = 2;
+const LOCAL_MARKER_VERSION_V2: u32 = 2;
+const LOCAL_MARKER_VERSION_V3: u32 = 3;
 const LOCAL_MARKER_NAME: &str = ".qb-manager-archive.json";
 const MAX_LOCAL_MARKER_BYTES: u64 = 16 * 1024 * 1024;
 const EXT4_COMPONENT_MAX_BYTES: usize = 255;
 const LOCAL_METADATA_RESERVE: u64 = 1024 * 1024;
+const WORKSPACE_COW_MARKER_VERSION: u32 = 1;
+const WORKSPACE_COW_MARKER_NAME: &str = ".qb-manager-workspace-cow.json";
+const MAX_WORKSPACE_COW_MARKER_BYTES: u64 = 32 * 1024 * 1024;
 
 type FileLayout = Vec<(PathBuf, u64)>;
 type DirectoryLayout = Vec<PathBuf>;
@@ -365,6 +403,10 @@ pub async fn enqueue_archive_to_library(
     let target_snapshot = ArchiveTargetSnapshot {
         library: library_with_canonical_root(target, &destination_root),
         publish_protocol: ArchivePublishProtocol::IncompleteRenameV2,
+        workspace_transfer_protocol: select_workspace_transfer_protocol(
+            &source,
+            target.workspace_root(),
+        )?,
         rclone_manifest: None,
         source_cleanup_manifest: Some(cleanup),
         local_root_identity: local_root_identity_for_target(target, &destination_root)?,
@@ -546,6 +588,8 @@ pub async fn rebuild_cancelled_planned_fingerprints(
         let new_job_id = Uuid::new_v4().simple().to_string();
         let staging = archive_workspace_payload(&snapshot.library, &new_job_id)?;
         snapshot.rclone_manifest = None;
+        snapshot.workspace_transfer_protocol =
+            select_workspace_transfer_protocol(&source, snapshot.library.workspace_root())?;
         snapshot.source_cleanup_manifest = Some(cleanup.clone());
         snapshot.local_root_identity =
             local_root_identity_for_target(&snapshot.library, &destination_root)?;
@@ -997,6 +1041,10 @@ fn replan_attached_job(
     let target_snapshot = ArchiveTargetSnapshot {
         library: library_with_canonical_root(target, &destination_root),
         publish_protocol: ArchivePublishProtocol::IncompleteRenameV2,
+        workspace_transfer_protocol: select_workspace_transfer_protocol(
+            &source,
+            target.workspace_root(),
+        )?,
         rclone_manifest: None,
         source_cleanup_manifest: Some(cleanup),
         local_root_identity: local_root_identity_for_target(target, &destination_root)?,
@@ -1354,9 +1402,9 @@ fn upgrade_detached_rclone_publish_protocol(
     Ok(Some(upgraded))
 }
 
-/// Layout-v2 never mutates the qBittorrent download tree while preparing an archive. The source
-/// is identity-checked, copied into the library's external workspace, cleaned and remuxed there,
-/// and only then may the durable state advance to `optimized`.
+/// Layout-v2 never changes the qBittorrent file bytes while preparing an archive. Copy-v1 creates
+/// independent workspace files; hardlink-cow-v1 shares frozen inodes until cleanup or Faststart's
+/// temp-file-plus-rename replacement makes a workspace file independent.
 fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobRecord) -> Result<()> {
     let source = PathBuf::from(&job.source);
     let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)
@@ -1366,28 +1414,92 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
         .as_ref()
         .context("layout-v2 archive has no frozen source cleanup identity")?;
     validate_source_cleanup_manifest(cleanup)?;
+    let (workspace_root, workspace_job, payload) = validated_workspace_job_paths(job, &snapshot)?;
+    let cow_marker_path = workspace_cow_marker_path(&workspace_job)?;
+    let cow_marker = if snapshot.workspace_transfer_protocol
+        == WorkspaceTransferProtocol::HardlinkCowV1
+        && path_entry_exists(&workspace_job)?
+    {
+        read_optional_cow_marker(&cow_marker_path)?
+    } else {
+        None
+    };
+    if let Some(marker) = cow_marker.as_ref() {
+        ensure_cow_marker_binding(marker, job, cleanup)?;
+        if marker.phase == WorkspaceCowPhase::Complete {
+            let post = marker
+                .post_link_source
+                .as_ref()
+                .context("complete COW marker lost its post-link source identity")?;
+            let current = capture_cleanup_metadata_for_job(job, &snapshot)?;
+            if !source_cleanup_manifest_metadata_matches(&current, post) {
+                bail!("hardlink source changed after workspace optimization");
+            }
+            validate_archive_directory_root(&payload, "completed hardlink workspace payload")?;
+            let expected_layout = marker
+                .optimized_layout
+                .as_ref()
+                .context("complete COW marker lost its optimized layout")?;
+            if local_layout_summary(&payload, job.library_kind == "local")? != *expected_layout {
+                bail!("completed hardlink workspace payload changed before state recovery");
+            }
+            if job.library_kind == "local" {
+                let paths = validated_local_job_paths(cfg, job)?;
+                let local_marker = require_owned_staging_marker(job, &paths)?;
+                if local_marker.payload != *expected_layout {
+                    bail!("completed hardlink workspace ownership marker has another layout");
+                }
+            }
+            transition_or_confirm(
+                state,
+                &job.hash,
+                ArchiveJobState::Detached,
+                ArchiveJobState::Optimized,
+            )?;
+            record_archive_event(
+                state,
+                job,
+                "workspace_recovery",
+                "info",
+                "durable hardlink workspace recovered at the optimized boundary",
+            );
+            return Ok(());
+        }
+    }
     match job.library_kind.as_str() {
         "local" => {
             validate_local_source(cfg, &source)?;
-            let current =
-                capture_local_cleanup_manifest_metadata(&source, snapshot.library.root())?;
-            if !source_cleanup_manifest_metadata_matches(&current, cleanup) {
+            let current = capture_cleanup_metadata_for_job(job, &snapshot)?;
+            let valid = if cow_marker.is_some() {
+                source_cleanup_manifest_hardlink_build_matches(&current, cleanup)
+            } else {
+                source_cleanup_manifest_metadata_matches(&current, cleanup)
+            };
+            if !valid {
                 bail!("local archive source changed before workspace transfer");
             }
         }
         "rclone_mount" => {
             validate_rclone_cleanup_source(cfg, &source)?;
-            if !source_cleanup_manifest_metadata_matches(
-                &capture_source_cleanup_manifest_metadata(&source)?,
-                cleanup,
-            ) {
+            let current = capture_cleanup_metadata_for_job(job, &snapshot)?;
+            let valid = if cow_marker.is_some() {
+                source_cleanup_manifest_hardlink_build_matches(&current, cleanup)
+            } else {
+                source_cleanup_manifest_metadata_matches(&current, cleanup)
+            };
+            if !valid {
                 bail!("rclone archive source changed before workspace transfer");
             }
         }
         other => bail!("unsupported archive library kind {other:?}"),
     }
 
-    let (workspace_root, workspace_job, payload) = validated_workspace_job_paths(job, &snapshot)?;
+    if cow_marker.is_some() {
+        let content = capture_source_cleanup_manifest_like(&source, false, cleanup)?;
+        if !source_manifest_content_matches(&content, cleanup) {
+            bail!("hardlink source content changed during detached workspace recovery");
+        }
+    }
     if path_entry_exists(&workspace_job)? {
         validate_archive_directory_root(&workspace_job, "archive workspace job")?;
         if job.library_kind == "local" {
@@ -1404,28 +1516,97 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
             remove_path(&payload).context("discard incomplete workspace payload before retry")?;
             sync_parent(&payload)?;
         }
-        if fs::read_dir(&workspace_job)?.next().is_some() {
-            bail!("archive workspace job contains an unexpected entry; refusing rebuild");
+        for entry in fs::read_dir(&workspace_job)? {
+            let entry = entry?;
+            if entry.file_name() != WORKSPACE_COW_MARKER_NAME {
+                bail!("archive workspace job contains an unexpected entry; refusing rebuild");
+            }
         }
     } else {
         fs::create_dir(&workspace_job)
             .with_context(|| format!("create archive workspace job {}", workspace_job.display()))?;
         sync_parent(&workspace_job)?;
     }
+    if snapshot.workspace_transfer_protocol == WorkspaceTransferProtocol::HardlinkCowV1
+        && cow_marker.is_none()
+    {
+        write_cow_marker_atomic(
+            &cow_marker_path,
+            &expected_building_cow_marker(job, cleanup)?,
+        )?;
+    }
     fs::create_dir(&payload)
         .with_context(|| format!("create archive workspace payload {}", payload.display()))?;
     sync_parent(&payload)?;
-    report_archive_activity(
-        state,
-        job,
-        "workspace_transfer",
-        "running",
-        Some("copying the frozen source into the external archive workspace"),
-        Some((0, cleanup.layout.total_bytes, "bytes")),
-        Some(&source),
-    );
-    copy_to_existing_staging_tracked(state, job, &source, &payload, cleanup.layout.total_bytes)
-        .context("copy frozen source into archive workspace")?;
+    match snapshot.workspace_transfer_protocol {
+        WorkspaceTransferProtocol::CopyV1 => {
+            report_archive_activity(
+                state,
+                job,
+                "workspace_transfer",
+                "running",
+                Some("copying the frozen source into the external archive workspace"),
+                Some((0, cleanup.layout.total_bytes, "bytes")),
+                Some(&source),
+            );
+            copy_to_existing_staging_tracked(
+                state,
+                job,
+                &source,
+                &payload,
+                cleanup.layout.total_bytes,
+            )
+            .context("copy frozen source into archive workspace")?;
+        }
+        WorkspaceTransferProtocol::HardlinkCowV1 => {
+            report_archive_activity(
+                state,
+                job,
+                "workspace_transfer",
+                "running",
+                Some("hardlinking the frozen source into the external archive workspace"),
+                Some((0, cleanup.layout.total_bytes, "logical_bytes")),
+                Some(&source),
+            );
+            let mut linked_bytes = 0_u64;
+            let mut linked_files = 0_u64;
+            let report_step = (cleanup.layout.total_bytes / 100)
+                .max(16 * 1024 * 1024)
+                .max(1);
+            let mut next_report = report_step;
+            hardlink_to_existing_staging_with_progress(&source, &payload, &mut |path, bytes| {
+                linked_bytes = linked_bytes.saturating_add(bytes);
+                linked_files = linked_files.saturating_add(1);
+                if linked_bytes >= next_report || linked_bytes >= cleanup.layout.total_bytes {
+                    report_archive_activity(
+                        state,
+                        job,
+                        "workspace_transfer",
+                        "running",
+                        Some("hardlink workspace materialization in progress; data_read_bytes=0"),
+                        Some((
+                            linked_bytes.min(cleanup.layout.total_bytes),
+                            cleanup.layout.total_bytes,
+                            "logical_bytes",
+                        )),
+                        Some(path),
+                    );
+                    next_report = linked_bytes.saturating_add(report_step);
+                }
+            })
+            .context("hardlink frozen source into archive workspace")?;
+            record_archive_event(
+                state,
+                job,
+                "workspace_transfer",
+                "info",
+                &format!(
+                    "hardlink workspace materialized: hardlinked_files={linked_files}, hardlinked_bytes={}, copied_bytes=0, data_read_bytes=0",
+                    cleanup.layout.total_bytes,
+                ),
+            );
+        }
+    }
     report_archive_activity(
         state,
         job,
@@ -1507,7 +1688,34 @@ fn optimize_workspace_job(cfg: &Config, state: &StateStore, job: &ArchiveJobReco
         write_marker_create_new(&payload.join(LOCAL_MARKER_NAME), &marker)?;
         acquire_local_claim(job, &paths, &marker)?;
     }
-    apply_sanitized_payload_permissions(&payload, &source, snapshot.library.root(), cleanup)?;
+    match snapshot.workspace_transfer_protocol {
+        WorkspaceTransferProtocol::CopyV1 => {
+            apply_sanitized_payload_permissions(
+                &payload,
+                &source,
+                snapshot.library.root(),
+                cleanup,
+            )?;
+        }
+        WorkspaceTransferProtocol::HardlinkCowV1 => {
+            set_private_workspace_root_permissions(&payload)?;
+            let post_link_source = attach_original_content_identities(
+                capture_cleanup_metadata_for_job(job, &snapshot)?,
+                cleanup,
+            )?;
+            let complete = WorkspaceCowMarker {
+                version: WORKSPACE_COW_MARKER_VERSION,
+                job_id: job.id.clone(),
+                torrent_hash: job.hash.clone(),
+                library_id: job.library_id.clone(),
+                source_cleanup_sha256: source_cleanup_digest(cleanup)?,
+                phase: WorkspaceCowPhase::Complete,
+                post_link_source: Some(post_link_source),
+                optimized_layout: Some(optimized_layout.clone()),
+            };
+            write_cow_marker_atomic(&cow_marker_path, &complete)?;
+        }
+    }
     // Recheck the workspace mount after all writes so a replacement cannot be smuggled into the
     // immutable job snapshot before the state transition.
     let expected_workspace = snapshot
@@ -1567,7 +1775,15 @@ fn verify_frozen_source_after_workspace_copy(
         "rclone_mount" => capture_source_cleanup_manifest_metadata(source)?,
         other => bail!("unsupported archive library kind {other:?}"),
     };
-    if !source_cleanup_manifest_metadata_matches(&current, expected) {
+    let matches = match snapshot.workspace_transfer_protocol {
+        WorkspaceTransferProtocol::CopyV1 => {
+            source_cleanup_manifest_metadata_matches(&current, expected)
+        }
+        WorkspaceTransferProtocol::HardlinkCowV1 => {
+            source_cleanup_manifest_hardlink_build_matches(&current, expected)
+        }
+    };
+    if !matches {
         bail!(
             "archive source changed during workspace transfer; copied payload will not be published"
         );
@@ -2261,6 +2477,12 @@ fn reconcile_local_job(
     };
     let paths = validated_local_job_paths(cfg, &job)?;
     let cleanup = source_cleanup_manifest_from_job(&job)?;
+    let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
+    let live_cleanup = if path_entry_exists(&paths.source)? {
+        hardlink_post_source_identity(&job, &snapshot, &cleanup)?.unwrap_or_else(|| cleanup.clone())
+    } else {
+        cleanup.clone()
+    };
 
     // Handle this impossible layout before considering either path independently. In particular,
     // never accept a valid-looking final marker while an uncommitted staging tree also exists.
@@ -2292,7 +2514,15 @@ fn reconcile_local_job(
         let marker = read_required_local_marker(&paths.destination.join(LOCAL_MARKER_NAME))?;
         ensure_local_marker_binding(&marker, &job, &paths)?;
         remove_matching_claim(&job, &paths, &marker)?;
-        remove_authorized_local_source(cfg, &paths, &cleanup)?;
+        remove_authorized_local_source(cfg, &paths, &live_cleanup)?;
+        if snapshot.workspace_transfer_protocol == WorkspaceTransferProtocol::HardlinkCowV1 {
+            apply_sanitized_payload_permissions(
+                &paths.destination,
+                &paths.source,
+                &paths.root,
+                &cleanup,
+            )?;
+        }
         record_archive_event(
             state,
             &job,
@@ -2310,7 +2540,7 @@ fn reconcile_local_job(
                 None,
                 Some(&paths.workspace_job),
             );
-            cleanup_workspace_job(&paths)?;
+            cleanup_workspace_job(&job, &snapshot, &cleanup, &paths)?;
             record_archive_event(
                 state,
                 &job,
@@ -2376,7 +2606,7 @@ fn reconcile_local_job(
             }
             let current_cleanup =
                 capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
-            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup) {
+            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &live_cleanup) {
                 bail!(
                     "layout-v2 archive source identity or content changed before publish; source preserved"
                 );
@@ -2466,7 +2696,7 @@ fn reconcile_local_job(
             validate_local_source(cfg, &paths.source)?;
             let current_cleanup =
                 capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
-            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup)
+            if !source_cleanup_manifest_metadata_matches(&current_cleanup, &live_cleanup)
                 || (job.layout_version < 2 && current_cleanup.layout != marker.payload)
             {
                 bail!(
@@ -2791,6 +3021,148 @@ where
     Ok(())
 }
 
+fn hardlink_to_existing_staging_with_progress<F>(
+    source: &Path,
+    staging: &Path,
+    progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Path, u64),
+{
+    if fs::symlink_metadata(source)?.is_file() {
+        let file_name = source.file_name().context("source file has no name")?;
+        hardlink_regular_file(source, &staging.join(file_name))?;
+        progress(source, fs::symlink_metadata(source)?.len());
+    } else {
+        hardlink_tree_contents_with_progress(source, staging, progress)?;
+    }
+    sync_directory_tree(staging)
+}
+
+fn hardlink_tree_contents_with_progress<F>(
+    source: &Path,
+    destination: &Path,
+    progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&Path, u64),
+{
+    validate_archive_directory_root(source, "hardlink archive source directory")?;
+    validate_archive_directory_root(destination, "hardlink archive workspace directory")?;
+    let source_metadata = fs::symlink_metadata(source)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            fs::create_dir(&to)?;
+            hardlink_tree_contents_with_progress(&from, &to, progress)?;
+        } else if file_type.is_file() {
+            let metadata = entry.metadata()?;
+            hardlink_regular_file(&from, &to)?;
+            progress(&from, metadata.len());
+        } else {
+            bail!("archive source contains a symlink or unsupported special file");
+        }
+    }
+    apply_temporary_directory_permissions(destination, &source_metadata)
+}
+
+#[cfg(target_os = "linux")]
+fn hardlink_regular_file(source: &Path, destination: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let before = fs::symlink_metadata(source)?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        bail!(
+            "hardlink source is not a real regular file: {}",
+            source.display()
+        );
+    }
+    let source_parent = source.parent().context("hardlink source has no parent")?;
+    let destination_parent = destination
+        .parent()
+        .context("hardlink destination has no parent")?;
+    let mut directory_options = fs::OpenOptions::new();
+    directory_options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let source_directory = directory_options.open(source_parent)?;
+    let destination_directory = directory_options.open(destination_parent)?;
+    let source_name = CString::new(
+        source
+            .file_name()
+            .context("hardlink source has no file name")?
+            .as_bytes(),
+    )
+    .context("hardlink source name contains a NUL byte")?;
+    let destination_name = CString::new(
+        destination
+            .file_name()
+            .context("hardlink destination has no file name")?
+            .as_bytes(),
+    )
+    .context("hardlink destination name contains a NUL byte")?;
+    // SAFETY: both pointers are live C strings and both directory descriptors stay open for the
+    // syscall. No AT_SYMLINK_FOLLOW flag is supplied, so the kernel links exactly the
+    // lstat-validated source entry instead of following a final symlink.
+    let result = unsafe {
+        libc::linkat(
+            source_directory.as_raw_fd(),
+            source_name.as_ptr(),
+            destination_directory.as_raw_fd(),
+            destination_name.as_ptr(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!("hardlink {} -> {}", source.display(), destination.display())
+        });
+    }
+    let source_after = fs::symlink_metadata(source)?;
+    let destination_after = fs::symlink_metadata(destination)?;
+    if source_after.file_type().is_symlink()
+        || !source_after.is_file()
+        || destination_after.file_type().is_symlink()
+        || !destination_after.is_file()
+        || metadata_device_inode(&before) != metadata_device_inode(&source_after)
+        || metadata_device_inode(&source_after) != metadata_device_inode(&destination_after)
+        || before.len() != source_after.len()
+        || before.len() != destination_after.len()
+        || !metadata_matches_hardlink_stable_fields(&source_after, &before)
+        || !metadata_matches_hardlink_stable_fields(&destination_after, &before)
+    {
+        bail!(
+            "hardlink source or destination changed during creation: {}",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hardlink_regular_file(_source: &Path, _destination: &Path) -> Result<()> {
+    bail!("hardlink_cow_v1 requires Linux linkat")
+}
+
+fn metadata_matches_hardlink_stable_fields(
+    current: &fs::Metadata,
+    expected: &fs::Metadata,
+) -> bool {
+    let (current_mtime_sec, current_mtime_nsec, _, _, current_mode) =
+        metadata_unix_identity(current);
+    let (expected_mtime_sec, expected_mtime_nsec, _, _, expected_mode) =
+        metadata_unix_identity(expected);
+    current_mtime_sec == expected_mtime_sec
+        && current_mtime_nsec == expected_mtime_nsec
+        && current_mode == expected_mode
+}
+
 fn commit_local_staging(
     job: &ArchiveJobRecord,
     paths: &LocalJobPaths,
@@ -2800,18 +3172,23 @@ fn commit_local_staging(
         bail!("destination appeared while local staging was being committed");
     }
     let cleanup = source_cleanup_manifest_from_job(job)?;
+    let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
+    let live_cleanup =
+        hardlink_post_source_identity(job, &snapshot, &cleanup)?.unwrap_or_else(|| cleanup.clone());
     if job.layout_version >= 2 {
         if !path_entry_exists(&paths.source)? {
             bail!("layout-v2 archive source disappeared at the publish boundary");
         }
         let current_cleanup = capture_local_cleanup_manifest_metadata(&paths.source, &paths.root)?;
-        if !source_cleanup_manifest_metadata_matches(&current_cleanup, &cleanup) {
+        if !source_cleanup_manifest_metadata_matches(&current_cleanup, &live_cleanup) {
             bail!(
                 "layout-v2 archive source identity or content changed at the publish boundary; source preserved"
             );
         }
     }
-    apply_sanitized_payload_permissions(&paths.staging, &paths.source, &paths.root, &cleanup)?;
+    if snapshot.workspace_transfer_protocol == WorkspaceTransferProtocol::CopyV1 {
+        apply_sanitized_payload_permissions(&paths.staging, &paths.source, &paths.root, &cleanup)?;
+    }
     require_exact_internal_marker(job, paths, &paths.staging, marker)?;
     let layout = local_layout_summary(&paths.staging, true)?;
     if layout != marker.payload {
@@ -3027,8 +3404,10 @@ fn reconcile_rclone_job(
         validate_rclone_cleanup_source(cfg, &source)?;
         let cleanup = match snapshot.source_cleanup_manifest.as_ref() {
             Some(expected) => {
+                let live_expected = hardlink_post_source_identity(job, &snapshot, expected)?
+                    .unwrap_or_else(|| expected.clone());
                 let current = capture_source_cleanup_manifest_metadata(&source)?;
-                if !source_cleanup_manifest_metadata_matches(&current, expected) {
+                if !source_cleanup_manifest_metadata_matches(&current, &live_expected) {
                     bail!(
                         "persisted rclone cleanup identity no longer matches the optimized source"
                     );
@@ -3084,6 +3463,11 @@ fn reconcile_rclone_job(
     if job.layout_version < 2 && manifest != rclone_manifest_from_cleanup(cleanup)? {
         bail!("persisted rclone manifest is not bound to its source cleanup identity");
     }
+    let live_cleanup = if path_entry_exists(&source)? {
+        hardlink_post_source_identity(job, &snapshot, cleanup)?.unwrap_or_else(|| cleanup.clone())
+    } else {
+        cleanup.clone()
+    };
     if mode == FilesystemPhaseMode::CleanupAuthorized {
         if phase != ArchiveJobState::Cleaning {
             bail!(
@@ -3100,7 +3484,7 @@ fn reconcile_rclone_job(
             Some((0, cleanup.layout.total_bytes, "bytes")),
             Some(&source),
         );
-        remove_authorized_rclone_source(cfg, &source, cleanup)?;
+        remove_authorized_rclone_source(cfg, &source, &live_cleanup)?;
         record_archive_event(
             state,
             job,
@@ -3150,7 +3534,7 @@ fn reconcile_rclone_job(
     if phase == ArchiveJobState::Optimized && path_entry_exists(&source)? {
         // Re-scan after the durable snapshot CAS. The manifest is derived from one capture, while
         // this second pass proves the live tree did not change before rclone starts reading it.
-        verify_complete_rclone_cleanup_source(cfg, &source, cleanup)
+        verify_complete_rclone_cleanup_source(cfg, &source, &live_cleanup)
             .context("optimized rclone source changed before upload; source preserved")?;
     }
 
@@ -3312,8 +3696,8 @@ fn reconcile_rclone_job(
     }
     if phase == ArchiveJobState::Committed {
         match &snapshot.source_cleanup_manifest {
-            Some(cleanup) if path_entry_exists(&source)? => {
-                verify_complete_rclone_cleanup_source(cfg, &source, cleanup)?;
+            Some(_) if path_entry_exists(&source)? => {
+                verify_complete_rclone_cleanup_source(cfg, &source, &live_cleanup)?;
             }
             Some(_) => {}
             None if path_entry_exists(&source)? => {
@@ -3732,6 +4116,70 @@ fn archive_workspace_payload(target: &Library, job_id: &str) -> Result<PathBuf> 
     Ok(payload)
 }
 
+fn select_workspace_transfer_protocol(
+    source: &Path,
+    workspace_root: &Path,
+) -> Result<WorkspaceTransferProtocol> {
+    if !cfg!(target_os = "linux") {
+        return Ok(WorkspaceTransferProtocol::CopyV1);
+    }
+    if !same_filesystem(source, workspace_root)? {
+        return Ok(WorkspaceTransferProtocol::CopyV1);
+    }
+    match probe_workspace_hardlink(workspace_root) {
+        Ok(()) => Ok(WorkspaceTransferProtocol::HardlinkCowV1),
+        Err(error) => {
+            warn!(
+                workspace = %workspace_root.display(),
+                error = %format!("{error:#}"),
+                "workspace hardlink probe failed; new archive will use copy_v1"
+            );
+            Ok(WorkspaceTransferProtocol::CopyV1)
+        }
+    }
+}
+
+fn probe_workspace_hardlink(workspace_root: &Path) -> Result<()> {
+    validate_archive_directory_root(workspace_root, "archive workspace hardlink probe root")?;
+    let id = Uuid::new_v4().simple().to_string();
+    let source = workspace_root.join(format!(".hardlink-probe-{id}"));
+    let linked = workspace_root.join(format!(".hardlink-probe-{id}.link"));
+    validate_direct_child(workspace_root, &source, "archive workspace hardlink probe")?;
+    validate_direct_child(
+        workspace_root,
+        &linked,
+        "archive workspace hardlink probe link",
+    )?;
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&source)?;
+        file.sync_all()?;
+        fs::hard_link(&source, &linked)?;
+        let source_metadata = fs::symlink_metadata(&source)?;
+        let linked_metadata = fs::symlink_metadata(&linked)?;
+        if !source_metadata.is_file()
+            || !linked_metadata.is_file()
+            || metadata_device_inode(&source_metadata) != metadata_device_inode(&linked_metadata)
+        {
+            bail!("workspace hardlink probe did not preserve the regular-file inode");
+        }
+        fs::remove_file(&linked)?;
+        fs::remove_file(&source)?;
+        sync_parent(&source)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&linked);
+        let _ = fs::remove_file(&source);
+    }
+    result
+}
+
 fn validated_workspace_job_paths(
     job: &ArchiveJobRecord,
     snapshot: &ArchiveTargetSnapshot,
@@ -3763,6 +4211,191 @@ fn validated_workspace_job_paths(
         );
     }
     Ok((workspace_root, workspace_job, payload))
+}
+
+fn workspace_cow_marker_path(workspace_job: &Path) -> Result<PathBuf> {
+    let marker = workspace_job.join(WORKSPACE_COW_MARKER_NAME);
+    validate_direct_child(workspace_job, &marker, "archive workspace COW marker")?;
+    Ok(marker)
+}
+
+fn expected_building_cow_marker(
+    job: &ArchiveJobRecord,
+    cleanup: &SourceCleanupManifest,
+) -> Result<WorkspaceCowMarker> {
+    Ok(WorkspaceCowMarker {
+        version: WORKSPACE_COW_MARKER_VERSION,
+        job_id: job.id.clone(),
+        torrent_hash: job.hash.clone(),
+        library_id: job.library_id.clone(),
+        source_cleanup_sha256: source_cleanup_digest(cleanup)?,
+        phase: WorkspaceCowPhase::Building,
+        post_link_source: None,
+        optimized_layout: None,
+    })
+}
+
+fn validate_complete_cow_marker_size(
+    job: &ArchiveJobRecord,
+    cleanup: &SourceCleanupManifest,
+) -> Result<()> {
+    let snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
+    if snapshot.workspace_transfer_protocol != WorkspaceTransferProtocol::HardlinkCowV1 {
+        return Ok(());
+    }
+    let marker = WorkspaceCowMarker {
+        version: WORKSPACE_COW_MARKER_VERSION,
+        job_id: job.id.clone(),
+        torrent_hash: job.hash.clone(),
+        library_id: job.library_id.clone(),
+        source_cleanup_sha256: source_cleanup_digest(cleanup)?,
+        phase: WorkspaceCowPhase::Complete,
+        post_link_source: Some(cleanup_manifest_upper_bound(cleanup.clone())),
+        optimized_layout: Some(cleanup_manifest_encoding_upper_bound(
+            cleanup.layout.clone(),
+        )),
+    };
+    if serde_json::to_vec(&marker)?.len()
+        > usize::try_from(MAX_WORKSPACE_COW_MARKER_BYTES).unwrap_or(usize::MAX)
+    {
+        bail!("worst-case archive workspace COW marker exceeds 32 MiB");
+    }
+    Ok(())
+}
+
+fn ensure_cow_marker_binding(
+    marker: &WorkspaceCowMarker,
+    job: &ArchiveJobRecord,
+    cleanup: &SourceCleanupManifest,
+) -> Result<()> {
+    if marker.version != WORKSPACE_COW_MARKER_VERSION
+        || marker.job_id != job.id
+        || !marker.torrent_hash.eq_ignore_ascii_case(&job.hash)
+        || marker.library_id != job.library_id
+        || marker.source_cleanup_sha256 != source_cleanup_digest(cleanup)?
+    {
+        bail!("archive workspace COW marker does not match its immutable job");
+    }
+    match marker.phase {
+        WorkspaceCowPhase::Building => {
+            if marker.post_link_source.is_some() || marker.optimized_layout.is_some() {
+                bail!("building workspace COW marker contains completion evidence");
+            }
+        }
+        WorkspaceCowPhase::Complete => {
+            let post = marker
+                .post_link_source
+                .as_ref()
+                .context("complete workspace COW marker has no post-link source identity")?;
+            validate_source_cleanup_manifest(post)?;
+            let layout = marker
+                .optimized_layout
+                .as_ref()
+                .context("complete workspace COW marker has no optimized layout")?;
+            validate_layout_summary_integrity(layout)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_optional_cow_marker(path: &Path) -> Result<Option<WorkspaceCowMarker>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_WORKSPACE_COW_MARKER_BYTES
+    {
+        bail!("archive workspace COW marker is not a bounded regular file");
+    }
+    let bytes = fs::read(path)?;
+    serde_json::from_slice(&bytes)
+        .context("parse archive workspace COW marker")
+        .map(Some)
+}
+
+fn write_cow_marker_atomic(path: &Path, marker: &WorkspaceCowMarker) -> Result<()> {
+    let bytes = serde_json::to_vec(marker).context("serialize archive workspace COW marker")?;
+    if bytes.len() > usize::try_from(MAX_WORKSPACE_COW_MARKER_BYTES).unwrap_or(usize::MAX) {
+        bail!("archive workspace COW marker exceeds the 32 MiB safety limit");
+    }
+    let parent = path
+        .parent()
+        .context("workspace COW marker has no parent")?;
+    let temporary = parent.join(format!(
+        ".{WORKSPACE_COW_MARKER_NAME}.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    validate_direct_child(parent, &temporary, "temporary workspace COW marker")?;
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        sync_parent(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn hardlink_post_source_identity(
+    job: &ArchiveJobRecord,
+    snapshot: &ArchiveTargetSnapshot,
+    original: &SourceCleanupManifest,
+) -> Result<Option<SourceCleanupManifest>> {
+    if snapshot.workspace_transfer_protocol != WorkspaceTransferProtocol::HardlinkCowV1 {
+        return Ok(None);
+    }
+    let (_, workspace_job, _) = validated_workspace_job_paths(job, snapshot)?;
+    let marker_path = workspace_cow_marker_path(&workspace_job)?;
+    let marker = read_optional_cow_marker(&marker_path)?
+        .context("hardlink archive has no durable workspace COW marker")?;
+    ensure_cow_marker_binding(&marker, job, original)?;
+    if marker.phase != WorkspaceCowPhase::Complete {
+        bail!("hardlink archive workspace COW marker is not complete");
+    }
+    marker
+        .post_link_source
+        .context("complete hardlink archive has no post-link source identity")
+        .map(Some)
+}
+
+fn remove_matching_cow_marker(
+    job: &ArchiveJobRecord,
+    snapshot: &ArchiveTargetSnapshot,
+    cleanup: &SourceCleanupManifest,
+    workspace_job: &Path,
+) -> Result<()> {
+    if snapshot.workspace_transfer_protocol != WorkspaceTransferProtocol::HardlinkCowV1 {
+        return Ok(());
+    }
+    let path = workspace_cow_marker_path(workspace_job)?;
+    let Some(marker) = read_optional_cow_marker(&path)? else {
+        // Cleanup is intentionally restartable. A crash may happen after the durable marker was
+        // unlinked and its parent synced but before the now-empty job directory was removed. Only
+        // accept that exact terminal shape; an absent marker beside any entry remains suspicious.
+        if fs::read_dir(workspace_job)?.next().is_none() {
+            return Ok(());
+        }
+        bail!("hardlink workspace cleanup has no COW marker");
+    };
+    ensure_cow_marker_binding(&marker, job, cleanup)?;
+    if marker.phase != WorkspaceCowPhase::Complete {
+        bail!("refusing to remove an incomplete hardlink workspace COW marker");
+    }
+    fs::remove_file(&path)?;
+    sync_parent(&path)
 }
 
 fn capture_source_cleanup_for_target(
@@ -4325,6 +4958,11 @@ fn cleanup_rclone_workspace(
         &workspace_job,
         "rclone workspace job cleanup",
     )?;
+    let cleanup = snapshot
+        .source_cleanup_manifest
+        .as_ref()
+        .context("rclone workspace cleanup has no source identity")?;
+    remove_matching_cow_marker(job, snapshot, cleanup, &workspace_job)?;
     if fs::read_dir(&workspace_job)?.next().is_some() {
         bail!("rclone workspace job contains an unexpected entry; refusing cleanup");
     }
@@ -4502,6 +5140,77 @@ fn source_cleanup_manifest_metadata_matches(
             .iter()
             .zip(&expected.directory_identities)
             .all(|(current, expected)| source_path_identity_matches(current, expected))
+}
+
+fn source_cleanup_manifest_hardlink_build_matches(
+    current: &SourceCleanupManifest,
+    expected: &SourceCleanupManifest,
+) -> bool {
+    current.layout == expected.layout
+        && current.local_same_filesystem == expected.local_same_filesystem
+        && source_root_identity_hardlink_build_matches(
+            &current.root_identity,
+            &expected.root_identity,
+        )
+        && current.file_identities.len() == expected.file_identities.len()
+        && current
+            .file_identities
+            .iter()
+            .zip(&expected.file_identities)
+            .all(|(current, expected)| {
+                current.relative_path_hex == expected.relative_path_hex
+                    && current.device == expected.device
+                    && current.inode == expected.inode
+                    && unix_identity_hardlink_build_matches(current, expected)
+            })
+        && current.directory_identities == expected.directory_identities
+}
+
+fn source_root_identity_hardlink_build_matches(
+    current: &SourceRootIdentity,
+    expected: &SourceRootIdentity,
+) -> bool {
+    current.canonical_path == expected.canonical_path
+        && current.source_is_file == expected.source_is_file
+        && current.device == expected.device
+        && current.inode == expected.inode
+        && current.mtime_sec == expected.mtime_sec
+        && current.mtime_nsec == expected.mtime_nsec
+        && current.unix_mode == expected.unix_mode
+}
+
+fn unix_identity_hardlink_build_matches(
+    current: &SourcePathIdentity,
+    expected: &SourcePathIdentity,
+) -> bool {
+    current.mtime_sec == expected.mtime_sec
+        && current.mtime_nsec == expected.mtime_nsec
+        && current.unix_mode == expected.unix_mode
+}
+
+fn attach_original_content_identities(
+    mut current: SourceCleanupManifest,
+    original: &SourceCleanupManifest,
+) -> Result<SourceCleanupManifest> {
+    if current.layout != original.layout
+        || current.file_identities.len() != original.file_identities.len()
+    {
+        bail!("post-link source layout differs from the original content baseline");
+    }
+    current.local_same_filesystem = original.local_same_filesystem;
+    for (current, original) in current
+        .file_identities
+        .iter_mut()
+        .zip(&original.file_identities)
+    {
+        if current.relative_path_hex != original.relative_path_hex {
+            bail!("post-link source file paths differ from the original content baseline");
+        }
+        current.content_sha256 = original.content_sha256.clone();
+        current.content_digest_scheme = original.content_digest_scheme;
+    }
+    validate_source_cleanup_manifest(&current)?;
+    Ok(current)
 }
 
 fn source_manifest_content_matches(
@@ -4697,8 +5406,16 @@ fn local_marker_for_cleanup(
     {
         bail!("local archive destination must have exactly one safe path component");
     }
+    let workspace_transfer_protocol =
+        serde_json::from_str::<ArchiveTargetSnapshot>(&job.target_snapshot_json)?
+            .workspace_transfer_protocol;
     Ok(LocalArchiveMarker {
-        version: LOCAL_MARKER_VERSION,
+        version: if workspace_transfer_protocol == WorkspaceTransferProtocol::HardlinkCowV1 {
+            LOCAL_MARKER_VERSION_V3
+        } else {
+            LOCAL_MARKER_VERSION_V2
+        },
+        workspace_transfer_protocol,
         job_id: job.id.clone(),
         torrent_hash: job.hash.clone(),
         library_id: job.library_id.clone(),
@@ -5595,6 +6312,7 @@ fn preflight_local_archive(cfg: &Config, job: &ArchiveJobRecord) -> Result<()> {
     if pre_optimization_layout.file_count == 0 {
         bail!("local archive source is empty during preflight");
     }
+    validate_complete_cow_marker_size(job, frozen_cleanup)?;
     // Optimization can remove files but cannot add path entries, so this is a conservative upper
     // bound that prevents discovering an oversized durable cleanup manifest only after detach.
     let cleanup_upper_bound = cleanup_manifest_upper_bound(cleanup.clone());
@@ -5713,6 +6431,10 @@ fn preflight_rclone_cleanup_manifest(cfg: &Config, job: &ArchiveJobRecord) -> Re
     if cleanup.layout.file_count == 0 {
         bail!("rclone archive source is empty during cleanup-manifest preflight");
     }
+    let mut snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
+    if let Some(frozen) = snapshot.source_cleanup_manifest.as_ref() {
+        validate_complete_cow_marker_size(job, frozen)?;
+    }
     let manifest_upper_bound = RcloneManifestSnapshot {
         digest_sha256: "f".repeat(64),
         // Optimization can only remove entries, so the current count has at least as many JSON
@@ -5720,7 +6442,6 @@ fn preflight_rclone_cleanup_manifest(cfg: &Config, job: &ArchiveJobRecord) -> Re
         file_count: cleanup.layout.file_count,
         total_bytes: u64::MAX,
     };
-    let mut snapshot: ArchiveTargetSnapshot = serde_json::from_str(&job.target_snapshot_json)?;
     if job.layout_version >= 2
         && snapshot
             .source_cleanup_manifest
@@ -6301,6 +7022,21 @@ fn apply_sanitized_payload_permissions(
 }
 
 #[cfg(unix)]
+fn set_private_workspace_root_permissions(payload: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    validate_archive_directory_root(payload, "private hardlink workspace payload")?;
+    fs::set_permissions(payload, fs::Permissions::from_mode(0o700))?;
+    File::open(payload)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_private_workspace_root_permissions(payload: &Path) -> Result<()> {
+    validate_archive_directory_root(payload, "private hardlink workspace payload")
+}
+
+#[cfg(unix)]
 fn apply_frozen_or_current_mode(
     destination: &Path,
     source_fallback: &Path,
@@ -6486,6 +7222,22 @@ fn sync_tree(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_directory_tree(path: &Path) -> Result<()> {
+    validate_archive_directory_root(path, "archive workspace directory sync root")?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            sync_directory_tree(&child)?;
+        } else if !file_type.is_file() {
+            bail!("archive tree contains a symlink or unsupported special file");
+        }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
 fn tree_layout(path: &Path) -> Result<FileLayout> {
     tree_layout_filtered(path, false)
 }
@@ -6580,7 +7332,12 @@ fn remove_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_workspace_job(paths: &LocalJobPaths) -> Result<()> {
+fn cleanup_workspace_job(
+    job: &ArchiveJobRecord,
+    snapshot: &ArchiveTargetSnapshot,
+    cleanup: &SourceCleanupManifest,
+    paths: &LocalJobPaths,
+) -> Result<()> {
     if !path_entry_exists(&paths.workspace_job)? {
         return Ok(());
     }
@@ -6593,6 +7350,7 @@ fn cleanup_workspace_job(paths: &LocalJobPaths) -> Result<()> {
     if path_entry_exists(&paths.staging)? || path_entry_exists(&paths.claim)? {
         bail!("archive workspace still contains an active payload or claim");
     }
+    remove_matching_cow_marker(job, snapshot, cleanup, &paths.workspace_job)?;
     if fs::read_dir(&paths.workspace_job)?.next().is_some() {
         bail!("archive workspace job contains an unexpected entry; refusing cleanup");
     }
@@ -7302,7 +8060,8 @@ mod tests {
             size: 1,
         };
         let marker = LocalArchiveMarker {
-            version: LOCAL_MARKER_VERSION,
+            version: LOCAL_MARKER_VERSION_V2,
+            workspace_transfer_protocol: WorkspaceTransferProtocol::CopyV1,
             job_id: "jobtest".to_string(),
             torrent_hash: "a".repeat(40),
             library_id: "legacy-local".to_string(),
@@ -7457,6 +8216,47 @@ mod tests {
     }
 
     #[test]
+    fn same_device_workspace_selects_hardlink_without_leaving_probe_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mkv");
+        let workspace = root.path().join("workspace");
+        std::fs::write(&source, b"media").unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+
+        assert_eq!(
+            select_workspace_transfer_protocol(&source, &workspace).unwrap(),
+            WorkspaceTransferProtocol::HardlinkCowV1
+        );
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&source).unwrap(), b"media");
+    }
+
+    #[test]
+    fn hardlink_cow_marker_cleanup_recovers_only_an_empty_terminal_job_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, _, job, source, _, _) = local_test_job(&root, "cleaning");
+        std::fs::write(source.join("video.mkv"), b"media").unwrap();
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        snapshot.workspace_transfer_protocol = WorkspaceTransferProtocol::HardlinkCowV1;
+        let cleanup = capture_source_cleanup_manifest(&source).unwrap();
+        let workspace_job = snapshot.library.workspace_root().join(&job.id);
+        std::fs::create_dir(&workspace_job).unwrap();
+
+        // This is the exact shape left by a crash after unlinking and syncing the COW marker.
+        remove_matching_cow_marker(&job, &snapshot, &cleanup, &workspace_job).unwrap();
+
+        std::fs::write(workspace_job.join("unexpected"), b"do-not-remove").unwrap();
+        let error =
+            remove_matching_cow_marker(&job, &snapshot, &cleanup, &workspace_job).unwrap_err();
+        assert!(error.to_string().contains("has no COW marker"));
+        assert_eq!(
+            std::fs::read(workspace_job.join("unexpected")).unwrap(),
+            b"do-not-remove"
+        );
+    }
+
+    #[test]
     fn layout_v2_optimizes_in_workspace_and_only_publishes_final_payload() {
         let root = tempfile::tempdir().unwrap();
         let (config, state, mut job, source, destination, _) = local_test_job(&root, "detached");
@@ -7466,6 +8266,7 @@ mod tests {
         let workspace_root = snapshot.library.workspace_root().to_path_buf();
         snapshot.workspace_root_identity =
             Some(current_local_root_identity(&workspace_root).unwrap());
+        snapshot.workspace_transfer_protocol = WorkspaceTransferProtocol::HardlinkCowV1;
         let LibraryBackend::Local {
             root: media_root, ..
         } = &snapshot.library.backend
@@ -7497,7 +8298,25 @@ mod tests {
             .iter()
             .any(|event| event.operation == "small_file_cleanup"));
         assert!(source.join("video.mkv").is_file());
-        assert!(Path::new(&optimized.staging).join("video.mkv").is_file());
+        let source_video = source.join("video.mkv");
+        let workspace_video = Path::new(&optimized.staging).join("video.mkv");
+        assert!(workspace_video.is_file());
+        assert_eq!(
+            metadata_device_inode(&std::fs::symlink_metadata(&source_video).unwrap()),
+            metadata_device_inode(&std::fs::symlink_metadata(&workspace_video).unwrap())
+        );
+        let snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&optimized.target_snapshot_json).unwrap();
+        let cow_marker = read_optional_cow_marker(
+            &workspace_cow_marker_path(&workspace_root.join(&job.id)).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cow_marker.phase, WorkspaceCowPhase::Complete);
+        assert_eq!(
+            snapshot.workspace_transfer_protocol,
+            WorkspaceTransferProtocol::HardlinkCowV1
+        );
         assert!(!destination.exists());
         assert_eq!(
             std::fs::read_dir(root.path().join("library"))
@@ -7517,6 +8336,12 @@ mod tests {
         assert_eq!(committed.state, ArchiveJobState::Committed.as_str());
         assert!(destination.join("video.mkv").is_file());
         assert!(source.join("video.mkv").is_file());
+        assert_eq!(
+            metadata_device_inode(&std::fs::symlink_metadata(source.join("video.mkv")).unwrap()),
+            metadata_device_inode(
+                &std::fs::symlink_metadata(destination.join("video.mkv")).unwrap()
+            )
+        );
         assert!(!Path::new(&committed.staging).exists());
 
         assert!(state
@@ -7556,6 +8381,176 @@ mod tests {
                 "missing {operation} telemetry event"
             );
         }
+    }
+
+    #[test]
+    fn hardlink_workspace_recovers_an_owned_partial_materialization() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, state, mut job, source, _, _) = local_test_job(&root, "detached");
+        std::fs::write(source.join("one.mkv"), b"one").unwrap();
+        std::fs::write(source.join("two.mkv"), b"two").unwrap();
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        let workspace_root = snapshot.library.workspace_root().to_path_buf();
+        snapshot.workspace_root_identity =
+            Some(current_local_root_identity(&workspace_root).unwrap());
+        snapshot.workspace_transfer_protocol = WorkspaceTransferProtocol::HardlinkCowV1;
+        let cleanup = capture_local_cleanup_manifest(&source, snapshot.library.root()).unwrap();
+        snapshot.source_cleanup_manifest = Some(cleanup.clone());
+        job.layout_version = 2;
+        job.staging = workspace_root
+            .join(&job.id)
+            .join("payload")
+            .display()
+            .to_string();
+        job.target_snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        let workspace_job = workspace_root.join(&job.id);
+        let payload = workspace_job.join("payload");
+        std::fs::create_dir(&workspace_job).unwrap();
+        write_cow_marker_atomic(
+            &workspace_cow_marker_path(&workspace_job).unwrap(),
+            &expected_building_cow_marker(&job, &cleanup).unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir(&payload).unwrap();
+        hardlink_regular_file(&source.join("one.mkv"), &payload.join("one.mkv")).unwrap();
+        state.create_archive_job(&job).unwrap();
+
+        optimize_detached_job(&config, &state, &job).unwrap();
+
+        let optimized = state.archive_job(&job.hash).unwrap().unwrap();
+        assert_eq!(optimized.state, ArchiveJobState::Optimized.as_str());
+        for name in ["one.mkv", "two.mkv"] {
+            assert_eq!(
+                metadata_device_inode(&std::fs::symlink_metadata(source.join(name)).unwrap()),
+                metadata_device_inode(&std::fs::symlink_metadata(payload.join(name)).unwrap())
+            );
+        }
+        let marker = read_optional_cow_marker(&workspace_cow_marker_path(&workspace_job).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker.phase, WorkspaceCowPhase::Complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_publish_defers_file_permissions_until_source_is_removed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let (config, state, mut job, source, destination, _) = local_test_job(&root, "detached");
+        let video = source.join("video.mkv");
+        std::fs::write(&video, b"complete").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o3750)).unwrap();
+        std::fs::set_permissions(&video, std::fs::Permissions::from_mode(0o6754)).unwrap();
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        let workspace_root = snapshot.library.workspace_root().to_path_buf();
+        snapshot.workspace_root_identity =
+            Some(current_local_root_identity(&workspace_root).unwrap());
+        snapshot.workspace_transfer_protocol = WorkspaceTransferProtocol::HardlinkCowV1;
+        snapshot.source_cleanup_manifest =
+            Some(capture_local_cleanup_manifest(&source, snapshot.library.root()).unwrap());
+        job.layout_version = 2;
+        job.staging = workspace_root
+            .join(&job.id)
+            .join("payload")
+            .display()
+            .to_string();
+        job.target_snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        state.create_archive_job(&job).unwrap();
+
+        optimize_detached_job(&config, &state, &job).unwrap();
+        let optimized = state.archive_job(&job.hash).unwrap().unwrap();
+        assert_eq!(std::fs::metadata(&video).unwrap().mode() & 0o7777, 0o6754);
+        reconcile_local_job(
+            &config,
+            &state,
+            &optimized,
+            FilesystemPhaseMode::AdvanceOrVerify,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(destination.join("video.mkv"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o6754
+        );
+        assert_eq!(
+            std::fs::metadata(&destination).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert!(state
+            .transition_archive_state(
+                &job.hash,
+                ArchiveJobState::Committed,
+                ArchiveJobState::Cleaning,
+            )
+            .unwrap());
+        let cleaning = state.archive_job(&job.hash).unwrap().unwrap();
+        reconcile_local_job(
+            &config,
+            &state,
+            &cleaning,
+            FilesystemPhaseMode::CleanupAuthorized,
+        )
+        .unwrap();
+
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::metadata(destination.join("video.mkv"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o754
+        );
+        assert_eq!(
+            std::fs::metadata(&destination).unwrap().mode() & 0o7777,
+            0o750
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_post_link_metadata_rejects_external_mode_change_before_publish() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (config, state, mut job, source, destination, _) = local_test_job(&root, "detached");
+        let video = source.join("video.mkv");
+        std::fs::write(&video, b"complete").unwrap();
+        let mut snapshot: ArchiveTargetSnapshot =
+            serde_json::from_str(&job.target_snapshot_json).unwrap();
+        let workspace_root = snapshot.library.workspace_root().to_path_buf();
+        snapshot.workspace_root_identity =
+            Some(current_local_root_identity(&workspace_root).unwrap());
+        snapshot.workspace_transfer_protocol = WorkspaceTransferProtocol::HardlinkCowV1;
+        snapshot.source_cleanup_manifest =
+            Some(capture_local_cleanup_manifest(&source, snapshot.library.root()).unwrap());
+        job.layout_version = 2;
+        job.staging = workspace_root
+            .join(&job.id)
+            .join("payload")
+            .display()
+            .to_string();
+        job.target_snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        state.create_archive_job(&job).unwrap();
+        optimize_detached_job(&config, &state, &job).unwrap();
+        let optimized = state.archive_job(&job.hash).unwrap().unwrap();
+        std::fs::set_permissions(&video, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let error = reconcile_local_job(
+            &config,
+            &state,
+            &optimized,
+            FilesystemPhaseMode::AdvanceOrVerify,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("source identity"));
+        assert!(video.exists());
+        assert!(!destination.exists());
     }
 
     #[cfg(unix)]
@@ -7765,6 +8760,7 @@ mod tests {
         let snapshot = ArchiveTargetSnapshot {
             library,
             publish_protocol: ArchivePublishProtocol::CopyMarkerV1,
+            workspace_transfer_protocol: WorkspaceTransferProtocol::HardlinkCowV1,
             rclone_manifest: None,
             source_cleanup_manifest: Some(capture_source_cleanup_manifest(&source).unwrap()),
             local_root_identity: None,
@@ -7789,7 +8785,12 @@ mod tests {
             ArchivePublishProtocol::IncompleteRenameV2
         );
         assert!(source.join("video.mkv").is_file());
-        assert!(Path::new(&optimized.staging).join("video.mkv").is_file());
+        let workspace_video = Path::new(&optimized.staging).join("video.mkv");
+        assert!(workspace_video.is_file());
+        assert_eq!(
+            metadata_device_inode(&std::fs::symlink_metadata(source.join("video.mkv")).unwrap()),
+            metadata_device_inode(&std::fs::symlink_metadata(workspace_video).unwrap())
+        );
         assert_eq!(std::fs::read_dir(&mount_path).unwrap().count(), 0);
 
         let mut legacy_snapshot: ArchiveTargetSnapshot =
@@ -7824,10 +8825,18 @@ mod tests {
         let (_, _, job, _, _, _) = local_test_job(&root, "planned");
         let mut value: serde_json::Value = serde_json::from_str(&job.target_snapshot_json).unwrap();
         value.as_object_mut().unwrap().remove("publish_protocol");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_transfer_protocol");
         let snapshot: ArchiveTargetSnapshot = serde_json::from_value(value).unwrap();
         assert_eq!(
             snapshot.publish_protocol,
             ArchivePublishProtocol::CopyMarkerV1
+        );
+        assert_eq!(
+            snapshot.workspace_transfer_protocol,
+            WorkspaceTransferProtocol::CopyV1
         );
     }
 
@@ -8026,6 +9035,42 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn hardlinked_partial_small_file_cleanup_only_unlinks_the_workspace_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _, _, logical_source, _, _) = local_test_job(&root, "detached");
+        let source_sidecar = logical_source.join("partial.mp4");
+        std::fs::write(&source_sidecar, b"partial-download").unwrap();
+        let workspace = root.path().join("workspace-payload");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace_sidecar = workspace.join("partial.mp4");
+        hardlink_regular_file(&source_sidecar, &workspace_sidecar).unwrap();
+        let frozen_workspace = capture_source_cleanup_manifest(&workspace).unwrap();
+        let manifest = ArchiveManifest {
+            files: vec![TorrentFile {
+                index: Some(0),
+                name: "source/partial.mp4".to_string(),
+                size: 13_890_047,
+                priority: 0,
+                progress: 0.059,
+            }],
+            total_bytes: 13_890_047,
+        };
+
+        let removed = cleanup_workspace_manifest_files(
+            &config,
+            &workspace,
+            &logical_source,
+            &manifest,
+            &frozen_workspace,
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!workspace_sidecar.exists());
+        assert_eq!(std::fs::read(&source_sidecar).unwrap(), b"partial-download");
     }
 
     #[test]
@@ -8919,6 +9964,7 @@ mod tests {
         let snapshot = ArchiveTargetSnapshot {
             library,
             publish_protocol: ArchivePublishProtocol::CopyMarkerV1,
+            workspace_transfer_protocol: WorkspaceTransferProtocol::CopyV1,
             rclone_manifest: None,
             source_cleanup_manifest: None,
             local_root_identity: Some(current_local_root_identity(&library_root).unwrap()),
