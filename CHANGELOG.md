@@ -32,6 +32,11 @@ All notable changes are documented here. The format follows
   is an organization-only change: archive visibility, dispatch, state transitions, and ordering
   are unchanged.
 
+### Fixed
+
+- Reset every in-memory TUI frame before differential rendering so sparse tabs cannot retain
+  progress glyphs from the previously displayed page in Xshell or other terminals.
+
 ### Security
 
 - Terminal capability detection no longer sends RGB colors blindly to terminals that advertise

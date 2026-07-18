@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
@@ -566,6 +566,12 @@ fn render_status_with_depth(
 ) {
     let palette = Palette::new(depth);
     let area = frame.area();
+    // Ratatui reuses a pair of buffers between draws. Styling a borderless Block updates cell
+    // colors but does not reset old symbols, which leaves overview/archive glyphs behind when a
+    // sparse tab such as Libraries is drawn next. Reset the frame buffer first; the backend still
+    // emits only the cells that differ, so this fixes Xshell residuals without a physical
+    // terminal clear or a full-screen I/O burst on every refresh.
+    frame.render_widget(Clear, area);
     frame.render_widget(
         Block::default().style(Style::default().bg(palette.background)),
         area,

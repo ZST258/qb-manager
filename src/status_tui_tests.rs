@@ -248,6 +248,54 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_a_sparse_tab_clears_every_previous_frame_symbol() {
+        let mut switched = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        switched
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &fixture(),
+                    DashboardState {
+                        tab: DashboardTab::Overview,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+        switched
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &fixture(),
+                    DashboardState {
+                        tab: DashboardTab::Libraries,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+
+        let mut fresh = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        fresh
+            .draw(|frame| {
+                render_status_with_depth(
+                    frame,
+                    &fixture(),
+                    DashboardState {
+                        tab: DashboardTab::Libraries,
+                        selected: 0,
+                    },
+                    ColorDepth::Ansi256,
+                )
+            })
+            .unwrap();
+
+        assert_eq!(switched.backend().buffer(), fresh.backend().buffer());
+    }
+
+    #[test]
     fn keyboard_controls_cover_quit_navigation_and_selection() {
         let q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         let upper_q = Event::Key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::NONE));
