@@ -52,5 +52,5 @@ Reader 只能查看；Proposer 的修改会成为持久化提案；Admin 批准�
 - 只有红绿两色：确认终端类型；新版会对普通 `xterm` 使用安全 16 色，而不直接发送 RGB。
 - 中英文边框错位：在 Xshell 使用等宽字体，并避免把 CJK 字符设置为非标准宽度。
 - TUI 未启动：stdin/stdout 必须都是 TTY，且 `TERM` 不能是 `dumb`。
-- 管道中出现颜色：使用 `--color never`，并确认调用的是 2.0.0 二进制。
+- 管道中出现颜色：使用 `--color never`，并确认调用的是 2.0.1 二进制。
 - Telegram 卡片不更新：查看 TUI Issues、Telegram transport 与 durable update queue。

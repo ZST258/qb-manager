@@ -5,6 +5,15 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-07-18
+
+### Fixed
+
+- Invoke Linux `renameat2(RENAME_NOREPLACE)` through the kernel syscall so the release binaries
+  retain atomic no-replace publication without requiring a newer glibc wrapper symbol.
+- Run the required release-consistency build in the same `cross 0.2.5` glibc environment as the
+  tagged Release workflow, preventing host-only CI builds from missing release linker failures.
+
 ## [2.0.0] - 2026-07-18
 
 ### Added

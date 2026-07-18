@@ -310,7 +310,7 @@ Compose 文件中的 RC tag 只是复核默认值。生产必须先验证 Releas
 `deploy/.env` 固定不可变镜像引用；不得部署浮动 tag：
 
 ```dotenv
-QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.0@sha256:VERIFIED_MANIFEST_DIGEST
+QB_MANAGER_IMAGE=ghcr.io/OWNER/qb-manager:2.0.1@sha256:VERIFIED_MANIFEST_DIGEST
 ```
 
 管理器容器内使用与挂载一致的路径：

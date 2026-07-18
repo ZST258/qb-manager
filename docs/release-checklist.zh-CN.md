@@ -3,13 +3,13 @@
 简体中文 · [English](release-checklist.md)
 
 本清单是硬门禁。只要安全扫描失败、仍有 Critical/High 问题、生产依赖基线变化，或 soak
-指标未达标，就不得推进稳定版 2.0.0。
+指标未达标，就不得推进稳定版 2.0.1。
 
 ## 仓库与源码门禁
 
 - [ ] `Cargo.toml`、`Cargo.lock` 中 qb-manager 条目、tag、CLI 版本首行和 Changelog 标题
       完全一致。soak 候选运行 `scripts/check-release.sh v2.0.0-rc.2`，正式提升运行
-      `scripts/check-release.sh v2.0.0`。
+      `scripts/check-release.sh v2.0.1`。
 - [ ] tag 指向已复核的 `main` commit，并禁止移动和删除。
 - [ ] fmt、Clippy `-D warnings`、全部 target/doc/integration tests、MSRV 1.88.0、stable
       前向兼容和 benchmark 全部通过。
@@ -36,7 +36,7 @@
       keyless OCI provenance；所有制品完成后才创建 draft Release。
 - [ ] 发布前重新下载全部上传文件，复核 checksum 与 SBOM 字节。
 - [ ] RC 镜像只推进不可变 RC tag；稳定 Release 成功后才推进 `2.0`、`2`、`latest`；
-      生产记录固定的 `2.0.0@sha256:…` digest。
+      生产记录固定的 `2.0.1@sha256:…` digest。
 
 ## 部署与 soak 门禁
 
